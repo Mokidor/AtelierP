@@ -32,11 +32,14 @@ import com.mokidor.atelierp.domain.repository.DiscoveryRepository
 import com.mokidor.atelierp.domain.repository.DiscoverySiteRepository
 import com.mokidor.atelierp.domain.repository.PromptRepository
 import com.mokidor.atelierp.domain.repository.ServerRepository
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -45,6 +48,8 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ComfyModelSyncEngineTest {
@@ -537,6 +542,7 @@ class ComfyModelSyncEngineTest {
                 dependencySettingsStore = settingsStore,
                 urlResolver = ModelDownloadUrlResolver(StubDiscoveryRepository(), settingsStore),
                 scope = this,
+                computeDispatcher = UnconfinedTestDispatcher(testScheduler),
             )
 
             // Without colab downloader support -> skippedReason set and zero downloads triggered
@@ -869,5 +875,56 @@ class ComfyModelSyncEngineTest {
             assertEquals("ae.safetensors", noDlSummary.failedToTrigger.single().resource.fileName)
             assertEquals(1, noDlSummary.unresolved.size)
             assertEquals("unknown_private.safetensors", noDlSummary.unresolved.single().resource.fileName)
+        }
+
+    @Test
+    fun `inspectPromptDependencies dispatches workflow extraction and merging onto computeDispatcher`() =
+        runTest {
+            val dispatchCount = AtomicInteger(0)
+            val trackingDispatcher = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    dispatchCount.incrementAndGet()
+                    block.run()
+                }
+            }
+
+            val prompt = PromptEntry(
+                id = "prompt-inspect-off-main",
+                title = "Inspect Off Main",
+                positivePrompt = "sunset",
+                workflowApiJson = """
+                    {
+                      "1": { "class_type": "UNETLoader", "inputs": { "unet_name": "z_image_turbo.safetensors" } },
+                      "2": { "class_type": "VAELoader", "inputs": { "vae_name": "ae.safetensors" } }
+                    }
+                """.trimIndent(),
+            )
+            val server = testServer(supportsColabDownloader = true)
+            val settingsStore = FakeDependencySettingsStore()
+            val comfyRepo = FakeComfyUiRepository(
+                fetchResourcesHandler = {
+                    Result.success(ServerResources(diffusionModels = listOf("z_image_turbo.safetensors")))
+                },
+            )
+            val engine = ComfyModelSyncEngine(
+                context = null,
+                serverRepository = FakeServerRepository(server),
+                comfyUiRepository = comfyRepo,
+                promptRepository = FakePromptRepository(listOf(prompt)),
+                discoverySiteRepository = FakeDiscoverySiteRepository(),
+                dependencySettingsStore = settingsStore,
+                urlResolver = ModelDownloadUrlResolver(StubDiscoveryRepository(), settingsStore),
+                scope = this,
+                computeDispatcher = trackingDispatcher,
+            )
+
+            val result = engine.inspectPromptDependencies(prompt = prompt, server = server)
+            assertTrue(result.isSuccess)
+            assertEquals(1, dispatchCount.get())
+            val summary = result.getOrThrow()
+            assertEquals(1, summary.alreadyInstalled.size)
+            assertEquals("z_image_turbo.safetensors", summary.alreadyInstalled.single().resource.fileName)
+            assertEquals(1, summary.unresolved.size)
+            assertEquals("ae.safetensors", summary.unresolved.single().resource.fileName)
         }
 }

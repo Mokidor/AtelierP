@@ -98,7 +98,7 @@ object MetaResourceExtractor {
         for (match in inlineLoraRegex.findAll(promptText)) {
             val rawName = match.groupValues[1].trim()
             if (!isValidModelName(rawName)) continue
-            val weight = match.groupValues[2].toFloatOrNull() ?: 1.0f
+            val weight = match.groupValues[2].toFloatOrNull()?.takeIf { it.isFinite() } ?: 1.0f
             result.add(
                 buildResource(
                     rawName = rawName,
@@ -261,8 +261,9 @@ object MetaResourceExtractor {
             }
             loraIndexStrengthRegex.matchEntire(trimmedKey)?.let { m ->
                 val idx = m.groupValues[1].toIntOrNull() ?: return@let
-                val weight = (value as? JsonPrimitive)?.floatOrNull
-                    ?: (value as? JsonPrimitive)?.contentOrNull?.trim()?.toFloatOrNull()
+                val primitive = value as? JsonPrimitive
+                val weight = primitive?.floatOrNull?.takeIf { it.isFinite() }
+                    ?: primitive?.contentOrNull?.trim()?.toFloatOrNull()?.takeIf { it.isFinite() }
                 if (weight != null) strengthsByIdx[idx] = weight
                 return@let
             }
@@ -391,7 +392,12 @@ object MetaResourceExtractor {
         }
         val finalSubdir = normalizedSubdir
             ?: normalizedType.takeIf { it.isNotBlank() }?.let(ModelDirMapper::defaultDirForModelType)
-        return resource.copy(type = normalizedType, suggestedSubdir = finalSubdir)
+        val safeWeight = resource.weight?.takeIf { it.isFinite() }
+        return resource.copy(
+            type = normalizedType,
+            weight = safeWeight,
+            suggestedSubdir = finalSubdir,
+        )
     }
 
     private fun isSameResource(a: PromptResource, b: PromptResource): Boolean {
@@ -429,7 +435,8 @@ object MetaResourceExtractor {
         }
         val mergedName = chooseBetterName(existing.name, incoming.name)
         val mergedFileName = chooseBetterFileName(existing.fileName, incoming.fileName)
-        val mergedWeight = existing.weight ?: incoming.weight
+        val mergedWeight = existing.weight?.takeIf { it.isFinite() }
+            ?: incoming.weight?.takeIf { it.isFinite() }
         val mergedVersionId = existing.modelVersionId?.takeIf { it.isNotBlank() }
             ?: incoming.modelVersionId?.takeIf { it.isNotBlank() }
         val mergedHash = chooseBetterHash(existing.hash, incoming.hash)
@@ -580,8 +587,10 @@ object MetaResourceExtractor {
     private fun JsonObject.rawPrimitiveField(key: String): String =
         (this[key] as? JsonPrimitive)?.content?.trim().orEmpty()
 
-    private fun JsonObject.floatField(key: String): Float? =
-        (this[key] as? JsonPrimitive)?.floatOrNull
-            ?: (this[key] as? JsonPrimitive)?.doubleOrNull?.toFloat()
-            ?: (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.toFloatOrNull()
+    private fun JsonObject.floatField(key: String): Float? {
+        val primitive = this[key] as? JsonPrimitive ?: return null
+        return primitive.floatOrNull?.takeIf { it.isFinite() }
+            ?: primitive.doubleOrNull?.takeIf { it.isFinite() }?.toFloat()?.takeIf { it.isFinite() }
+            ?: primitive.contentOrNull?.trim()?.toFloatOrNull()?.takeIf { it.isFinite() }
+    }
 }

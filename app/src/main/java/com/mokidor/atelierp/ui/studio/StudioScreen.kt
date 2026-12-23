@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -151,7 +152,7 @@ import com.mokidor.atelierp.domain.model.LoraSpec
 import com.mokidor.atelierp.domain.model.ModelSyncSummary
 import com.mokidor.atelierp.domain.model.PromptImage
 import com.mokidor.atelierp.domain.model.PromptResource
-import com.mokidor.atelierp.domain.model.PromptWithImages
+import com.mokidor.atelierp.domain.model.PromptSummaryWithImages
 import com.mokidor.atelierp.domain.model.UserErrorMapper
 import com.mokidor.atelierp.domain.model.WorkflowTemplate
 import com.mokidor.atelierp.ui.theme.AtelierPMonoTextStyle
@@ -159,9 +160,12 @@ import com.mokidor.atelierp.ui.theme.StudioSuccessDark
 import com.mokidor.atelierp.ui.theme.StudioSuccessLight
 import com.mokidor.atelierp.ui.theme.StudioWarningDark
 import com.mokidor.atelierp.ui.theme.StudioWarningLight
+import kotlinx.coroutines.delay
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private const val SAFE_INLINE_JSON_EDITOR_CHARS = 16_384
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1194,7 +1198,7 @@ private fun MissingLorasWarningBanner(
                                     if (res.name.isNotBlank() && !res.name.equals(displayName, ignoreCase = true)) {
                                         add(res.name.trim())
                                     }
-                                    res.weight?.let { add("权重 ${String.format(Locale.US, "%.2f", it)}") }
+                                    res.weight?.takeIf { it.isFinite() }?.let { add("权重 ${String.format(Locale.US, "%.2f", it)}") }
                                 }
                                 if (subtitleParts.isNotEmpty()) {
                                     Text(
@@ -1679,7 +1683,7 @@ private fun DependencyStatusItemRow(
                         ) {
                             add(item.resource.name.trim())
                         }
-                        item.resource.weight?.let { weight ->
+                        item.resource.weight?.takeIf { it.isFinite() }?.let { weight ->
                             add("权重 ${String.format(Locale.US, "%.2f", weight)}")
                         }
                         when {
@@ -2272,10 +2276,11 @@ private fun ModelPipelineCard(
                         options = state.resources.vaes,
                         onValueChange = onUpdateVae,
                     )
+                    val safeZShift = sanitizeSliderValue(state.shiftValue, 0.5f..10.0f)
                     LabeledSliderRow(
                         label = "AuraFlow Shift (ModelSamplingAuraFlow)",
-                        valueText = String.format(Locale.US, "%.2f", state.shiftValue),
-                        value = state.shiftValue,
+                        valueText = String.format(Locale.US, "%.2f", safeZShift),
+                        value = safeZShift,
                         valueRange = 0.5f..10.0f,
                         onValueChange = onUpdateShiftValue,
                     )
@@ -2307,10 +2312,12 @@ private fun ModelPipelineCard(
                         options = state.resources.vaes,
                         onValueChange = onUpdateVae,
                     )
+                    val safeFluxGuidance = sanitizeSliderValue(state.guidanceValue, 0.0f..10.0f)
+                    val safeFluxShift = sanitizeSliderValue(state.shiftValue, 0.5f..10.0f)
                     LabeledSliderRow(
                         label = "FluxGuidance 引导强度",
-                        valueText = String.format(Locale.US, "%.1f", state.guidanceValue),
-                        value = state.guidanceValue,
+                        valueText = String.format(Locale.US, "%.1f", safeFluxGuidance),
+                        value = safeFluxGuidance,
                         valueRange = 0.0f..10.0f,
                         onValueChange = onUpdateGuidanceValue,
                     )
@@ -2318,8 +2325,8 @@ private fun ModelPipelineCard(
                         title = "启用 AuraFlow Shift",
                         checked = state.shiftEnabled,
                         onCheckedChange = onUpdateShiftEnabled,
-                        valueText = String.format(Locale.US, "%.2f", state.shiftValue),
-                        value = state.shiftValue,
+                        valueText = String.format(Locale.US, "%.2f", safeFluxShift),
+                        value = safeFluxShift,
                         valueRange = 0.5f..10.0f,
                         onValueChange = onUpdateShiftValue,
                     )
@@ -2414,12 +2421,14 @@ private fun ModelPipelineCard(
                         options = state.resources.vaes,
                         onValueChange = onUpdateVae,
                     )
+                    val safeGenericShift = sanitizeSliderValue(state.shiftValue, 0.5f..10.0f)
+                    val safeGenericGuidance = sanitizeSliderValue(state.guidanceValue, 0.0f..10.0f)
                     OptionalSliderToggle(
                         title = "启用 AuraFlow Shift",
                         checked = state.shiftEnabled,
                         onCheckedChange = onUpdateShiftEnabled,
-                        valueText = String.format(Locale.US, "%.2f", state.shiftValue),
-                        value = state.shiftValue,
+                        valueText = String.format(Locale.US, "%.2f", safeGenericShift),
+                        value = safeGenericShift,
                         valueRange = 0.5f..10.0f,
                         onValueChange = onUpdateShiftValue,
                     )
@@ -2427,8 +2436,8 @@ private fun ModelPipelineCard(
                         title = "启用 FluxGuidance",
                         checked = state.guidanceEnabled,
                         onCheckedChange = onUpdateGuidanceEnabled,
-                        valueText = String.format(Locale.US, "%.1f", state.guidanceValue),
-                        value = state.guidanceValue,
+                        valueText = String.format(Locale.US, "%.1f", safeGenericGuidance),
+                        value = safeGenericGuidance,
                         valueRange = 0.0f..10.0f,
                         onValueChange = onUpdateGuidanceValue,
                     )
@@ -2462,9 +2471,11 @@ private fun ModelPipelineCard(
 
                 GenerationMode.CUSTOM_TEMPLATE -> {
                     CustomTemplateSection(
+                        boundPromptId = state.boundPromptId,
                         templates = state.templates,
                         selectedTemplateId = state.selectedTemplateId,
                         customTemplateJson = state.customTemplateJson,
+                        customTemplateByteSize = state.customTemplateByteSize,
                         validationState = state.templateValidation,
                         hasOriginalPromptWorkflow = state.hasOriginalPromptWorkflow,
                         patchOriginalWorkflow = state.patchOriginalWorkflow,
@@ -2485,9 +2496,11 @@ private fun ModelPipelineCard(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomTemplateSection(
+    boundPromptId: String?,
     templates: List<WorkflowTemplate>,
     selectedTemplateId: String?,
     customTemplateJson: String,
+    customTemplateByteSize: Int,
     validationState: TemplateValidationState,
     hasOriginalPromptWorkflow: Boolean,
     patchOriginalWorkflow: Boolean,
@@ -2500,17 +2513,22 @@ private fun CustomTemplateSection(
     onDeleteTemplate: (String) -> Unit,
 ) {
     val selectedTemplate = templates.firstOrNull { it.id == selectedTemplateId }
-    var editorValue by remember {
-        mutableStateOf(TextFieldValue(customTemplateJson, TextRange(customTemplateJson.length)))
+    val isLargeWorkflow = customTemplateJson.length > SAFE_INLINE_JSON_EDITOR_CHARS
+    val effectiveByteSize = if (customTemplateByteSize > 0) customTemplateByteSize else customTemplateJson.length
+    val formattedSize = remember(effectiveByteSize) { formatWorkflowByteSize(effectiveByteSize) }
+    val validNodeCount = (validationState as? TemplateValidationState.Valid)?.nodeCount
+
+    // Collapse inline JSON editor by default when an original workflow is loaded or payload exceeds safe cap.
+    var isInlineEditorExpanded by remember(hasOriginalPromptWorkflow, isLargeWorkflow, selectedTemplateId, boundPromptId) {
+        mutableStateOf(!hasOriginalPromptWorkflow && !isLargeWorkflow)
     }
-    LaunchedEffect(customTemplateJson) {
-        if (editorValue.text != customTemplateJson) {
-            editorValue = TextFieldValue(customTemplateJson, TextRange(customTemplateJson.length))
-        }
-    }
+    var showWorkflowPreviewDialog by remember { mutableStateOf(false) }
+
+    // NEVER mount large raw workflow JSON (> 16 KB) into an inline OutlinedTextField.
+    val showInlineEditor = !isLargeWorkflow && (!hasOriginalPromptWorkflow || isInlineEditorExpanded)
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // Prominent original workflow patching switch card
+        // Lightweight workflow summary & patching switch card
         if (customTemplateJson.isNotBlank()) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -2530,21 +2548,132 @@ private fun CustomTemplateSection(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (hasOriginalPromptWorkflow) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (hasOriginalPromptWorkflow) {
+                            Surface(
+                                shape = MaterialTheme.shapes.extraSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            ) {
+                                Text(
+                                    text = "已载入原图 ComfyUI 工作流",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        } else if (isLargeWorkflow) {
+                            Surface(
+                                shape = MaterialTheme.shapes.extraSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            ) {
+                                Text(
+                                    text = "已载入大型工作流摘要",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+
+                        if (validNodeCount != null && validNodeCount > 0) {
+                            Surface(
+                                shape = MaterialTheme.shapes.extraSmall,
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            ) {
+                                Text(
+                                    text = "$validNodeCount 个节点",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+
                         Surface(
                             shape = MaterialTheme.shapes.extraSmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
                         ) {
                             Text(
-                                text = "已载入原图 ComfyUI 工作流",
+                                text = formattedSize,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                             )
                         }
+
+                        when (validationState) {
+                            is TemplateValidationState.Valid -> {
+                                Surface(
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    color = successColor.copy(alpha = 0.16f),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircleOutline,
+                                            contentDescription = null,
+                                            tint = successColor,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        Text(
+                                            text = "校验通过",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = successColor,
+                                        )
+                                    }
+                                }
+                            }
+                            TemplateValidationState.Validating -> {
+                                Surface(
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                ) {
+                                    Text(
+                                        text = "校验中…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            is TemplateValidationState.UiFormatError -> {
+                                Surface(
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                ) {
+                                    Text(
+                                        text = "非 API 格式",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            is TemplateValidationState.InvalidJson -> {
+                                Surface(
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                ) {
+                                    Text(
+                                        text = "JSON 异常",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            TemplateValidationState.Empty -> Unit
+                        }
                     }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2561,7 +2690,7 @@ private fun CustomTemplateSection(
                             )
                             Text(
                                 text = if (patchOriginalWorkflow) {
-                                    "自动修补原工作流内 KSampler / RandomNoise / CLIPTextEncode / Empty*LatentImage / LoadImage 节点"
+                                    "自动修补原工作流内 KSampler / RandomNoise / Seed / CLIPTextEncode / Empty*LatentImage / LoadImage 节点"
                                 } else {
                                     "100% 原样复刻运行原始工作流 JSON（不修改任何节点参数）"
                                 },
@@ -2573,6 +2702,79 @@ private fun CustomTemplateSection(
                             checked = patchOriginalWorkflow,
                             onCheckedChange = onUpdatePatchOriginalWorkflow,
                         )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { showWorkflowPreviewDialog = true },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Visibility,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("查看 JSON 预览", style = MaterialTheme.typography.labelMedium)
+                        }
+
+                        if (!isLargeWorkflow && hasOriginalPromptWorkflow) {
+                            FilledTonalButton(
+                                onClick = { isInlineEditorExpanded = !isInlineEditorExpanded },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isInlineEditorExpanded) {
+                                        Icons.Rounded.ExpandLess
+                                    } else {
+                                        Icons.Rounded.ExpandMore
+                                    },
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (isInlineEditorExpanded) "收起编辑 JSON" else "展开编辑 JSON",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        } else if (isLargeWorkflow && !hasOriginalPromptWorkflow) {
+                            TextButton(
+                                onClick = { onUpdateJson("") },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("清空重填", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    if (isLargeWorkflow) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "工作流体积较大（$formattedSize），为保障流畅度已切换为摘要模式，生图将提交完整工作流",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2672,58 +2874,239 @@ private fun CustomTemplateSection(
             }
         }
 
-        // Validation status banner
-        TemplateValidationBanner(
-            validationState = validationState,
-            successColor = successColor,
-        )
+        // Validation status banner (always show errors; show full status when inline editor is mounted)
+        val hasValidationError = validationState is TemplateValidationState.UiFormatError ||
+            validationState is TemplateValidationState.InvalidJson
+        if (showInlineEditor || hasValidationError) {
+            TemplateValidationBanner(
+                validationState = validationState,
+                successColor = successColor,
+            )
+        }
 
-        // Inline JSON editor
-        OutlinedTextField(
-            value = editorValue,
-            onValueChange = { updated ->
+        // Inline JSON editor — ONLY mounted for small templates (<= 16 KB) and opt-in for original workflows
+        if (showInlineEditor) {
+            InlineTemplateJsonEditor(
+                customTemplateJson = customTemplateJson,
+                validationState = validationState,
+                onUpdateJson = onUpdateJson,
+            )
+        }
+    }
+
+    if (showWorkflowPreviewDialog && customTemplateJson.isNotBlank()) {
+        StudioWorkflowPreviewDialog(
+            rawJson = customTemplateJson,
+            byteSize = effectiveByteSize,
+            nodeCount = validNodeCount,
+            isOriginalPromptWorkflow = hasOriginalPromptWorkflow,
+            onDismiss = { showWorkflowPreviewDialog = false },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InlineTemplateJsonEditor(
+    customTemplateJson: String,
+    validationState: TemplateValidationState,
+    onUpdateJson: (String) -> Unit,
+) {
+    var editorValue by remember {
+        mutableStateOf(
+            TextFieldValue(
+                text = customTemplateJson.take(SAFE_INLINE_JSON_EDITOR_CHARS),
+                selection = TextRange.Zero,
+            ),
+        )
+    }
+    LaunchedEffect(customTemplateJson) {
+        if (customTemplateJson.length <= SAFE_INLINE_JSON_EDITOR_CHARS &&
+            editorValue.text != customTemplateJson
+        ) {
+            editorValue = TextFieldValue(
+                text = customTemplateJson,
+                selection = TextRange.Zero,
+            )
+        }
+    }
+
+    OutlinedTextField(
+        value = editorValue,
+        onValueChange = { updated ->
+            if (updated.text.length > SAFE_INLINE_JSON_EDITOR_CHARS) {
+                onUpdateJson(updated.text)
+            } else {
                 editorValue = updated
                 onUpdateJson(updated.text)
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 140.dp, max = 260.dp),
-            textStyle = AtelierPMonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
-            label = { Text("ComfyUI API Format JSON") },
-            placeholder = {
-                Text(
-                    text = "粘贴 Save (API Format) 导出的节点 JSON，支持下方 12 个占位符…",
-                    style = AtelierPMonoTextStyle,
-                )
-            },
-            isError = validationState is TemplateValidationState.UiFormatError ||
-                validationState is TemplateValidationState.InvalidJson,
-        )
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 140.dp, max = 260.dp),
+        textStyle = AtelierPMonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+        label = { Text("ComfyUI API Format JSON") },
+        placeholder = {
+            Text(
+                text = "粘贴 Save (API Format) 导出的节点 JSON，支持下方 12 个占位符…",
+                style = AtelierPMonoTextStyle,
+            )
+        },
+        maxLines = 12,
+        isError = validationState is TemplateValidationState.UiFormatError ||
+            validationState is TemplateValidationState.InvalidJson,
+    )
 
-        // All 12 clickable placeholder helper chips
-        Text(
-            text = "点击插入占位符（12 个可用）：",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            StudioViewModel.TEMPLATE_PLACEHOLDERS.forEach { spec ->
-                SuggestionChip(
-                    onClick = {
-                        val inserted = insertAtSelection(editorValue, spec.token)
+    // All 12 clickable placeholder helper chips
+    Text(
+        text = "点击插入占位符（12 个可用）：",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        StudioViewModel.TEMPLATE_PLACEHOLDERS.forEach { spec ->
+            SuggestionChip(
+                onClick = {
+                    val inserted = insertAtSelection(editorValue, spec.token)
+                    if (inserted.text.length > SAFE_INLINE_JSON_EDITOR_CHARS) {
+                        onUpdateJson(inserted.text)
+                    } else {
                         editorValue = inserted
                         onUpdateJson(inserted.text)
-                    },
-                    label = {
+                    }
+                },
+                label = {
+                    Text(
+                        text = "${spec.token} · ${spec.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun StudioWorkflowPreviewDialog(
+    rawJson: String,
+    byteSize: Int,
+    nodeCount: Int?,
+    isOriginalPromptWorkflow: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val isTruncated = rawJson.length > SAFE_INLINE_JSON_EDITOR_CHARS
+    val previewText = remember(rawJson) {
+        if (rawJson.length > SAFE_INLINE_JSON_EDITOR_CHARS) {
+            rawJson.take(SAFE_INLINE_JSON_EDITOR_CHARS)
+        } else {
+            rawJson
+        }
+    }
+    val formattedSize = remember(byteSize, rawJson.length) {
+        formatWorkflowByteSize(if (byteSize > 0) byteSize else rawJson.length)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 24.dp),
+            shape = MaterialTheme.shapes.extraLarge,
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${spec.token} · ${spec.label}",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = if (isOriginalPromptWorkflow) "原图工作流 JSON 预览" else "工作流 JSON 预览",
+                            style = MaterialTheme.typography.titleLarge,
                         )
-                    },
-                )
+                        val meta = buildList {
+                            if (nodeCount != null && nodeCount > 0) add("$nodeCount 个节点")
+                            add(formattedSize)
+                        }.joinToString(" · ")
+                        Text(
+                            text = meta,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭")
+                    }
+                }
+
+                if (isTruncated) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "已截断展示前 16 KB，生图时提交完整工作流（完整大小：$formattedSize）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 420.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp),
+                    ) {
+                        Text(
+                            text = previewText,
+                            style = AtelierPMonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                            softWrap = true,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Button(onClick = onDismiss) {
+                        Text("关闭")
+                    }
+                }
             }
         }
     }
@@ -2736,7 +3119,30 @@ private fun TemplateValidationBanner(
 ) {
     when (validationState) {
         TemplateValidationState.Empty -> Unit
-        TemplateValidationState.Valid -> {
+        TemplateValidationState.Validating -> {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    Text(
+                        text = "正在后台校验 API 工作流 JSON…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        is TemplateValidationState.Valid -> {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.small,
@@ -2754,7 +3160,11 @@ private fun TemplateValidationBanner(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "API 工作流 JSON 校验通过，占位符可正常替换。",
+                        text = if (validationState.nodeCount != null && validationState.nodeCount > 0) {
+                            "API 工作流 JSON 校验通过（共 ${validationState.nodeCount} 个节点）。"
+                        } else {
+                            "API 工作流 JSON 校验通过，占位符可正常替换。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = successColor,
                     )
@@ -3019,24 +3429,27 @@ private fun MultiLoraCard(
                                 }
                             }
 
+                            val safeModelStrength = sanitizeSliderValue(lora.strengthModel, -2.0f..2.0f)
+                            val safeClipStrength = sanitizeSliderValue(lora.strengthClip, -2.0f..2.0f)
+
                             LabeledSliderRow(
                                 label = "Model 权重",
-                                valueText = String.format(Locale.US, "%.2f", lora.strengthModel),
-                                value = lora.strengthModel,
+                                valueText = String.format(Locale.US, "%.2f", safeModelStrength),
+                                value = safeModelStrength,
                                 valueRange = -2.0f..2.0f,
                                 onValueChange = { newModel ->
-                                    onUpdateStrength(index, newModel, lora.strengthClip)
+                                    onUpdateStrength(index, newModel, safeClipStrength)
                                 },
                             )
 
                             LabeledSliderRow(
                                 label = if (isModelOnlyMode) "CLIP 权重（ModelOnly 忽略）" else "CLIP 权重",
-                                valueText = String.format(Locale.US, "%.2f", lora.strengthClip),
-                                value = lora.strengthClip,
+                                valueText = String.format(Locale.US, "%.2f", safeClipStrength),
+                                value = safeClipStrength,
                                 valueRange = -2.0f..2.0f,
                                 enabled = !isModelOnlyMode,
                                 onValueChange = { newClip ->
-                                    onUpdateStrength(index, lora.strengthModel, newClip)
+                                    onUpdateStrength(index, safeModelStrength, newClip)
                                 },
                             )
                         }
@@ -3138,10 +3551,11 @@ private fun Img2ImgCard(
                     )
                 }
 
+                val safeDenoise = sanitizeSliderValue(denoise, 0.05f..1.0f)
                 LabeledSliderRow(
                     label = "重绘幅度 (Denoise)",
-                    valueText = String.format(Locale.US, "%.2f", denoise),
-                    value = denoise,
+                    valueText = String.format(Locale.US, "%.2f", safeDenoise),
+                    value = safeDenoise,
                     valueRange = 0.05f..1.0f,
                     onValueChange = onUpdateDenoise,
                 )
@@ -3316,12 +3730,13 @@ private fun SamplingParametersCard(
 
             // Steps
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val safeSteps = sanitizeSliderValue(state.steps.toFloat(), 1f..100f)
                 LabeledSliderRow(
                     label = "采样步数 (Steps)",
                     valueText = "${state.steps}",
-                    value = state.steps.toFloat().coerceIn(1f, 100f),
+                    value = safeSteps,
                     valueRange = 1f..100f,
-                    onValueChange = { onUpdateSteps(it.roundToInt()) },
+                    onValueChange = { if (it.isFinite()) onUpdateSteps(it.roundToInt()) },
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(listOf(8, 12, 20, 28, 40)) { presetSteps ->
@@ -3336,13 +3751,15 @@ private fun SamplingParametersCard(
 
             // CFG
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val safeEffectiveCfg = state.effectiveCfg.takeIf { it.isFinite() }?.coerceIn(0.5, 30.0) ?: 7.0
+                val safeCfgSlider = sanitizeSliderValue(safeEffectiveCfg.toFloat(), 1.0f..20.0f)
                 LabeledSliderRow(
                     label = if (state.isCfgLocked) "CFG（已锁定）" else "引导系数 (CFG)",
-                    valueText = String.format(Locale.US, "%.1f", state.effectiveCfg),
-                    value = state.effectiveCfg.toFloat().coerceIn(1.0f, 20.0f),
+                    valueText = String.format(Locale.US, "%.1f", safeEffectiveCfg),
+                    value = safeCfgSlider,
                     valueRange = 1.0f..20.0f,
                     enabled = !state.isCfgLocked,
-                    onValueChange = { onUpdateCfg((it * 2f).roundToInt() / 2.0) },
+                    onValueChange = { if (it.isFinite()) onUpdateCfg((it * 2f).roundToInt() / 2.0) },
                 )
                 if (state.isCfgLocked) {
                     LockedCfgInfoChip()
@@ -3350,7 +3767,7 @@ private fun SamplingParametersCard(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(listOf(1.0, 3.5, 5.0, 7.0, 9.0)) { presetCfg ->
                             FilterChip(
-                                selected = kotlin.math.abs(state.cfg - presetCfg) < 0.05,
+                                selected = state.cfg.isFinite() && kotlin.math.abs(state.cfg - presetCfg) < 0.05,
                                 onClick = { onUpdateCfg(presetCfg) },
                                 label = { Text(String.format(Locale.US, "%.1f", presetCfg)) },
                             )
@@ -3540,8 +3957,9 @@ private fun StickyGenerateBar(
                     )
                     Text(
                         text = buildString {
+                            val safeCfg = state.effectiveCfg.takeIf { it.isFinite() }?.coerceIn(0.5, 30.0) ?: 7.0
                             append("${state.steps} 步 · CFG ")
-                            append(String.format(Locale.US, "%.1f", state.effectiveCfg))
+                            append(String.format(Locale.US, "%.1f", safeCfg))
                             append(" · ×${state.batchSize}")
                             if (state.inputImageLocalPath != null) append(" · 图生图")
                         },
@@ -3700,6 +4118,7 @@ private fun LabeledSliderRow(
     enabled: Boolean = true,
     onValueChange: (Float) -> Unit,
 ) {
+    val safeValue = sanitizeSliderValue(value, valueRange)
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -3726,8 +4145,12 @@ private fun LabeledSliderRow(
             )
         }
         Slider(
-            value = value.coerceIn(valueRange.start, valueRange.endInclusive),
-            onValueChange = onValueChange,
+            value = safeValue,
+            onValueChange = { next ->
+                if (next.isFinite()) {
+                    onValueChange(next)
+                }
+            },
             valueRange = valueRange,
             enabled = enabled,
         )
@@ -3829,7 +4252,7 @@ private fun ModeHintChip(text: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PromptPickerSheet(
-    prompts: List<PromptWithImages>,
+    prompts: List<PromptSummaryWithImages>,
     boundPromptId: String?,
     onDismiss: () -> Unit,
     onPrefillPrompt: (String) -> Unit,
@@ -3951,7 +4374,7 @@ private fun PromptPickerSheet(
 private fun PromptImagePickerSheet(
     boundPromptTitle: String?,
     boundImages: List<PromptImage>,
-    allPrompts: List<PromptWithImages>,
+    allPrompts: List<PromptSummaryWithImages>,
     onDismiss: () -> Unit,
     onSelectImage: (String) -> Unit,
 ) {
@@ -4039,6 +4462,9 @@ private fun AddLoraDialog(
     var strengthModel by rememberSaveable { mutableFloatStateOf(1.0f) }
     var strengthClip by rememberSaveable { mutableFloatStateOf(1.0f) }
 
+    val safeModel = sanitizeSliderValue(strengthModel, -2.0f..2.0f)
+    val safeClip = sanitizeSliderValue(strengthClip, -2.0f..2.0f)
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("添加 LoRA") },
@@ -4057,24 +4483,24 @@ private fun AddLoraDialog(
                 )
                 LabeledSliderRow(
                     label = "Model 权重",
-                    valueText = String.format(Locale.US, "%.2f", strengthModel),
-                    value = strengthModel,
+                    valueText = String.format(Locale.US, "%.2f", safeModel),
+                    value = safeModel,
                     valueRange = -2.0f..2.0f,
-                    onValueChange = { strengthModel = it },
+                    onValueChange = { if (it.isFinite()) strengthModel = it },
                 )
                 LabeledSliderRow(
                     label = if (isModelOnlyMode) "CLIP 权重（ModelOnly 忽略）" else "CLIP 权重",
-                    valueText = String.format(Locale.US, "%.2f", strengthClip),
-                    value = strengthClip,
+                    valueText = String.format(Locale.US, "%.2f", safeClip),
+                    value = safeClip,
                     valueRange = -2.0f..2.0f,
                     enabled = !isModelOnlyMode,
-                    onValueChange = { strengthClip = it },
+                    onValueChange = { if (it.isFinite()) strengthClip = it },
                 )
             }
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(loraName, strengthModel, strengthClip) },
+                onClick = { onConfirm(loraName, safeModel, safeClip) },
                 enabled = loraName.isNotBlank(),
             ) {
                 Text("添加")
@@ -4093,7 +4519,7 @@ private fun AddLoraDialog(
 private fun CustomTemplateEditorDialog(
     initialTemplate: WorkflowTemplate?,
     initialJsonFallback: String?,
-    validateJson: (String) -> TemplateValidationState,
+    validateJson: suspend (String) -> TemplateValidationState,
     onDismiss: () -> Unit,
     onDelete: (() -> Unit)?,
     onSave: (name: String, description: String, apiPromptJson: String, onError: (String) -> Unit) -> Unit,
@@ -4105,12 +4531,28 @@ private fun CustomTemplateEditorDialog(
     var description by rememberSaveable { mutableStateOf(initialTemplate?.description.orEmpty()) }
     val seedJson = initialJsonFallback?.takeIf { it.isNotBlank() }
         ?: initialTemplate?.apiPromptJson.orEmpty()
-    var jsonField by remember {
-        mutableStateOf(TextFieldValue(seedJson, TextRange(seedJson.length)))
-    }
+    var fullJson by remember(seedJson) { mutableStateOf(seedJson) }
     var saveError by remember { mutableStateOf<String?>(null) }
+    var showLargePreviewDialog by remember { mutableStateOf(false) }
 
-    val validation = remember(jsonField.text) { validateJson(jsonField.text) }
+    val isLargeJson = fullJson.length > SAFE_INLINE_JSON_EDITOR_CHARS
+    var validation by remember(seedJson) {
+        mutableStateOf<TemplateValidationState>(
+            if (seedJson.isBlank()) TemplateValidationState.Empty else TemplateValidationState.Validating,
+        )
+    }
+
+    LaunchedEffect(fullJson) {
+        if (fullJson.isBlank()) {
+            validation = TemplateValidationState.Empty
+            return@LaunchedEffect
+        }
+        validation = TemplateValidationState.Validating
+        if (fullJson != seedJson) {
+            delay(150L)
+        }
+        validation = validateJson(fullJson)
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -4186,49 +4628,146 @@ private fun CustomTemplateEditorDialog(
                     }
                 }
 
-                OutlinedTextField(
-                    value = jsonField,
-                    onValueChange = {
-                        jsonField = it
-                        saveError = null
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 180.dp, max = 300.dp),
-                    textStyle = AtelierPMonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
-                    label = { Text("API Format JSON") },
-                    placeholder = {
-                        Text(
-                            text = "请在 ComfyUI 开启 Dev Mode 后使用 Save (API Format) 导出…",
-                            style = AtelierPMonoTextStyle,
-                        )
-                    },
-                    isError = validation is TemplateValidationState.UiFormatError ||
-                        validation is TemplateValidationState.InvalidJson,
-                )
-
-                Text(
-                    text = "快捷插入占位符：",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    StudioViewModel.TEMPLATE_PLACEHOLDERS.forEach { spec ->
-                        SuggestionChip(
-                            onClick = {
-                                jsonField = insertAtSelection(jsonField, spec.token)
-                                saveError = null
-                            },
-                            label = {
-                                Text(
-                                    text = spec.token,
-                                    style = MaterialTheme.typography.labelSmall,
+                if (isLargeJson) {
+                    val formattedSize = remember(fullJson.length) {
+                        formatWorkflowByteSize(fullJson.length)
+                    }
+                    val nodeCount = (validation as? TemplateValidationState.Valid)?.nodeCount
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
                                 )
-                            },
+                                Text(
+                                    text = buildString {
+                                        append("工作流体积较大（$formattedSize")
+                                        if (nodeCount != null && nodeCount > 0) {
+                                            append(" · $nodeCount 个节点")
+                                        }
+                                        append("），为保障流畅度已切换为摘要模式，保存将提交完整工作流")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { showLargePreviewDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Visibility,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("查看 JSON 预览", style = MaterialTheme.typography.labelMedium)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        fullJson = ""
+                                        saveError = null
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text("清空重填", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    var jsonField by remember(seedJson) {
+                        mutableStateOf(
+                            TextFieldValue(
+                                text = fullJson.take(SAFE_INLINE_JSON_EDITOR_CHARS),
+                                selection = TextRange.Zero,
+                            ),
                         )
+                    }
+                    LaunchedEffect(fullJson) {
+                        if (fullJson.length <= SAFE_INLINE_JSON_EDITOR_CHARS && jsonField.text != fullJson) {
+                            jsonField = TextFieldValue(
+                                text = fullJson,
+                                selection = TextRange.Zero,
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = jsonField,
+                        onValueChange = { updated ->
+                            saveError = null
+                            if (updated.text.length > SAFE_INLINE_JSON_EDITOR_CHARS) {
+                                fullJson = updated.text
+                            } else {
+                                jsonField = updated
+                                fullJson = updated.text
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 180.dp, max = 300.dp),
+                        textStyle = AtelierPMonoTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                        label = { Text("API Format JSON") },
+                        placeholder = {
+                            Text(
+                                text = "请在 ComfyUI 开启 Dev Mode 后使用 Save (API Format) 导出…",
+                                style = AtelierPMonoTextStyle,
+                            )
+                        },
+                        maxLines = 12,
+                        isError = validation is TemplateValidationState.UiFormatError ||
+                            validation is TemplateValidationState.InvalidJson,
+                    )
+
+                    Text(
+                        text = "快捷插入占位符：",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        StudioViewModel.TEMPLATE_PLACEHOLDERS.forEach { spec ->
+                            SuggestionChip(
+                                onClick = {
+                                    val inserted = insertAtSelection(jsonField, spec.token)
+                                    saveError = null
+                                    if (inserted.text.length > SAFE_INLINE_JSON_EDITOR_CHARS) {
+                                        fullJson = inserted.text
+                                    } else {
+                                        jsonField = inserted
+                                        fullJson = inserted.text
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        text = spec.token,
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -4256,7 +4795,7 @@ private fun CustomTemplateEditorDialog(
                         }
                         Button(
                             onClick = {
-                                onSave(name, description, jsonField.text) { err ->
+                                onSave(name, description, fullJson) { err ->
                                     saveError = err
                                 }
                             },
@@ -4268,6 +4807,31 @@ private fun CustomTemplateEditorDialog(
                 }
             }
         }
+    }
+
+    if (showLargePreviewDialog && fullJson.isNotBlank()) {
+        StudioWorkflowPreviewDialog(
+            rawJson = fullJson,
+            byteSize = fullJson.length,
+            nodeCount = (validation as? TemplateValidationState.Valid)?.nodeCount,
+            isOriginalPromptWorkflow = false,
+            onDismiss = { showLargePreviewDialog = false },
+        )
+    }
+}
+
+private fun sanitizeSliderValue(
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+): Float = (if (value.isFinite()) value else valueRange.start)
+    .coerceIn(valueRange.start, valueRange.endInclusive)
+
+private fun formatWorkflowByteSize(bytes: Int): String {
+    val safeBytes = bytes.coerceAtLeast(0)
+    return when {
+        safeBytes >= 1_024 * 1_024 -> String.format(Locale.US, "%.2f MB", safeBytes / (1024.0 * 1024.0))
+        safeBytes >= 1_024 -> String.format(Locale.US, "%.1f KB", safeBytes / 1024.0)
+        else -> "$safeBytes B"
     }
 }
 

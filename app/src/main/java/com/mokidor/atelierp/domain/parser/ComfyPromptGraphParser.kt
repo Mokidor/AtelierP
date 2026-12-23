@@ -298,8 +298,8 @@ object ComfyPromptGraphParser {
                 }
                 "LoraLoader" -> {
                     val name = resolveString(nodes, inputs["lora_name"])
-                    val strengthModel = resolveDouble(nodes, inputs["strength_model"])?.toFloat() ?: 1.0f
-                    val strengthClip = resolveDouble(nodes, inputs["strength_clip"])?.toFloat() ?: strengthModel
+                    val strengthModel = resolveFloat(nodes, inputs["strength_model"]) ?: 1.0f
+                    val strengthClip = resolveFloat(nodes, inputs["strength_clip"]) ?: strengthModel
                     if (name.isNotBlank() && !name.equals("none", ignoreCase = true)) {
                         collectedLorasReversed.add(
                             LoraSpec(name = name, strengthModel = strengthModel, strengthClip = strengthClip),
@@ -309,7 +309,7 @@ object ComfyPromptGraphParser {
                 }
                 "LoraLoaderModelOnly" -> {
                     val name = resolveString(nodes, inputs["lora_name"])
-                    val strengthModel = resolveDouble(nodes, inputs["strength_model"])?.toFloat() ?: 1.0f
+                    val strengthModel = resolveFloat(nodes, inputs["strength_model"]) ?: 1.0f
                     if (name.isNotBlank() && !name.equals("none", ignoreCase = true)) {
                         collectedLorasReversed.add(
                             LoraSpec(name = name, strengthModel = strengthModel, strengthClip = strengthModel),
@@ -348,8 +348,8 @@ object ComfyPromptGraphParser {
     private fun extractPowerLoras(inputs: JsonObject, target: MutableList<LoraSpec>) {
         val simpleName = (inputs["lora_name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         if (simpleName.isNotBlank() && !simpleName.equals("none", ignoreCase = true)) {
-            val sm = (inputs["strength_model"] as? JsonPrimitive)?.floatOrNull ?: 1.0f
-            val sc = (inputs["strength_clip"] as? JsonPrimitive)?.floatOrNull ?: sm
+            val sm = inputs["strength_model"].finiteFloatOrNull() ?: 1.0f
+            val sc = inputs["strength_clip"].finiteFloatOrNull() ?: sm
             target.add(LoraSpec(name = simpleName, strengthModel = sm, strengthClip = sc))
             return
         }
@@ -367,8 +367,8 @@ object ComfyPromptGraphParser {
             if (!enabled) continue
             val name = (obj["lora"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             if (name.isBlank() || name.equals("none", ignoreCase = true)) continue
-            val strength = (obj["strength"] as? JsonPrimitive)?.floatOrNull ?: 1.0f
-            val strengthTwo = (obj["strengthTwo"] as? JsonPrimitive)?.floatOrNull ?: strength
+            val strength = obj["strength"].finiteFloatOrNull() ?: 1.0f
+            val strengthTwo = obj["strengthTwo"].finiteFloatOrNull() ?: strength
             target.add(LoraSpec(name = name, strengthModel = strength, strengthClip = strengthTwo))
         }
     }
@@ -479,15 +479,15 @@ object ComfyPromptGraphParser {
                 "LoraLoader" -> {
                     val name = resolveString(nodes, inputs["lora_name"])
                     if (name.isNotBlank() && !name.equals("none", ignoreCase = true)) {
-                        val sm = resolveDouble(nodes, inputs["strength_model"])?.toFloat() ?: 1.0f
-                        val sc = resolveDouble(nodes, inputs["strength_clip"])?.toFloat() ?: sm
+                        val sm = resolveFloat(nodes, inputs["strength_model"]) ?: 1.0f
+                        val sc = resolveFloat(nodes, inputs["strength_clip"]) ?: sm
                         result.add(LoraSpec(name = name, strengthModel = sm, strengthClip = sc))
                     }
                 }
                 "LoraLoaderModelOnly" -> {
                     val name = resolveString(nodes, inputs["lora_name"])
                     if (name.isNotBlank() && !name.equals("none", ignoreCase = true)) {
-                        val sm = resolveDouble(nodes, inputs["strength_model"])?.toFloat() ?: 1.0f
+                        val sm = resolveFloat(nodes, inputs["strength_model"]) ?: 1.0f
                         result.add(LoraSpec(name = name, strengthModel = sm, strengthClip = sm))
                     }
                 }
@@ -593,8 +593,8 @@ object ComfyPromptGraphParser {
                 }
                 "LoraLoader" -> {
                     val name = (widgets.getOrNull(0) as? JsonPrimitive)?.contentOrNull.orEmpty()
-                    val sm = (widgets.getOrNull(1) as? JsonPrimitive)?.floatOrNull ?: 1.0f
-                    val sc = (widgets.getOrNull(2) as? JsonPrimitive)?.floatOrNull ?: sm
+                    val sm = widgets.getOrNull(1).finiteFloatOrNull() ?: 1.0f
+                    val sc = widgets.getOrNull(2).finiteFloatOrNull() ?: sm
                     if (name.isNotBlank()) {
                         loras.add(LoraSpec(name, sm, sc))
                         resources.add(
@@ -610,7 +610,7 @@ object ComfyPromptGraphParser {
                 }
                 "LoraLoaderModelOnly" -> {
                     val name = (widgets.getOrNull(0) as? JsonPrimitive)?.contentOrNull.orEmpty()
-                    val sm = (widgets.getOrNull(1) as? JsonPrimitive)?.floatOrNull ?: 1.0f
+                    val sm = widgets.getOrNull(1).finiteFloatOrNull() ?: 1.0f
                     if (name.isNotBlank()) {
                         loras.add(LoraSpec(name, sm, sm))
                         resources.add(
@@ -634,13 +634,13 @@ object ComfyPromptGraphParser {
                 }
                 "KSampler" -> {
                     if (seed.isBlank()) {
-                        seed = (widgets.getOrNull(0) as? JsonPrimitive)?.content.orEmpty()
+                        seed = (widgets.getOrNull(0) as? JsonPrimitive)?.contentOrNull.orEmpty()
                     }
                     if (steps == null) {
                         steps = (widgets.getOrNull(2) as? JsonPrimitive)?.intOrNull
                     }
                     if (cfg == null) {
-                        cfg = (widgets.getOrNull(3) as? JsonPrimitive)?.doubleOrNull
+                        cfg = widgets.getOrNull(3).finiteDoubleOrNull()
                     }
                     if (sampler.isBlank()) {
                         sampler = (widgets.getOrNull(4) as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -691,7 +691,7 @@ object ComfyPromptGraphParser {
         val arr = element as? JsonArray ?: return null
         if (arr.size < 2) return null
         val first = arr[0] as? JsonPrimitive ?: return null
-        return first.content.takeIf { it.isNotBlank() }
+        return first.contentOrNull?.takeIf { it.isNotBlank() }
     }
 
     private fun resolveRawScalar(
@@ -700,7 +700,7 @@ object ComfyPromptGraphParser {
         visited: MutableSet<String> = mutableSetOf(),
     ): String {
         if (element == null) return ""
-        if (element is JsonPrimitive) return element.content
+        if (element is JsonPrimitive) return element.contentOrNull.orEmpty()
         val linkedId = extractLinkNodeId(element) ?: return ""
         if (!visited.add(linkedId)) return ""
         val node = nodes[linkedId] as? JsonObject ?: return ""
@@ -720,11 +720,20 @@ object ComfyPromptGraphParser {
 
     private fun resolveInt(nodes: JsonObject, element: JsonElement?): Int? {
         val raw = resolveRawScalar(nodes, element)
-        return raw.toIntOrNull() ?: raw.toDoubleOrNull()?.toInt()
+        return raw.toIntOrNull() ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()
     }
 
     private fun resolveDouble(nodes: JsonObject, element: JsonElement?): Double? =
-        resolveRawScalar(nodes, element).toDoubleOrNull()
+        resolveRawScalar(nodes, element).toDoubleOrNull()?.takeIf { it.isFinite() }
+
+    private fun resolveFloat(nodes: JsonObject, element: JsonElement?): Float? =
+        resolveDouble(nodes, element)?.toFloat()?.takeIf { it.isFinite() }
+
+    private fun JsonElement?.finiteFloatOrNull(): Float? =
+        (this as? JsonPrimitive)?.floatOrNull?.takeIf { it.isFinite() }
+
+    private fun JsonElement?.finiteDoubleOrNull(): Double? =
+        (this as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }
 
     private fun JsonObject.classType(): String =
         (this["class_type"] as? JsonPrimitive)?.contentOrNull.orEmpty()

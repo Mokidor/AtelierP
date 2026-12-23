@@ -28,6 +28,7 @@ import com.mokidor.atelierp.domain.repository.DiscoverySiteRepository
 import com.mokidor.atelierp.domain.repository.PromptRepository
 import com.mokidor.atelierp.domain.repository.ServerRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,6 +40,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.ConcurrentHashMap
 
@@ -56,6 +58,7 @@ class ComfyModelSyncEngine(
     private val dependencySettingsStore: DependencySettingsStore,
     private val urlResolver: ModelDownloadUrlResolver,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : DependencySyncGateway {
 
     private val _latestSyncNotice = MutableStateFlow<ModelSyncNotice?>(null)
@@ -84,7 +87,9 @@ class ComfyModelSyncEngine(
         prompt: PromptEntry,
         server: ComfyServerConfig?,
     ): Result<ModelSyncSummary> {
-        val mergedDeps = extractMergedDependencies(prompt)
+        val mergedDeps = withContext(computeDispatcher) {
+            extractMergedDependencies(prompt)
+        }
         val targetServer = server
             ?: safeOrNull { serverRepository.observeActiveServer().firstOrNull() }
 
@@ -160,7 +165,9 @@ class ComfyModelSyncEngine(
         }
 
         val hasWorkflow = !prompt.workflowApiJson.isNullOrBlank() || !prompt.workflowUiJson.isNullOrBlank()
-        val mergedDeps = extractMergedDependencies(prompt)
+        val mergedDeps = withContext(computeDispatcher) {
+            extractMergedDependencies(prompt)
+        }
         if (mergedDeps.isEmpty()) {
             val emptySummary = ModelSyncSummary()
             if (forceTriggerDownloads) {
@@ -433,7 +440,9 @@ class ComfyModelSyncEngine(
         promptMutex(promptId).withLock {
             safeOrNull {
                 val prompt = promptRepository.getPromptWithImages(promptId)?.prompt ?: return@safeOrNull
-                val existingResources = extractMergedDependencies(prompt)
+                val existingResources = withContext(computeDispatcher) {
+                    extractMergedDependencies(prompt)
+                }
                 var replaced = false
                 val updatedList = existingResources.map { existing ->
                     if (!replaced && matchesSameResource(existing, resource)) {

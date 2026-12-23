@@ -10,7 +10,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -149,7 +148,7 @@ private enum class WorkflowJsonTab {
     UI,
 }
 
-private const val MAX_WORKFLOW_PREVIEW_CHARS = 32_768
+private const val MAX_WORKFLOW_PREVIEW_CHARS = 16_384
 
 private val StatusInstalledGreen = Color(0xFF10B981)
 private val StatusQueuedBlue = Color(0xFF3B82F6)
@@ -675,8 +674,14 @@ fun PromptDetailScreen(
             workflowUiJson = prompt.workflowUiJson,
             onDismiss = { showWorkflowPreviewDialog = false },
             onCopyJson = { label, json ->
-                copyTextToClipboard(context, label, json)
-                viewModel.showMessage("已复制 $label JSON")
+                val copied = runCatching {
+                    copyTextToClipboard(context, label, json)
+                }.isSuccess
+                if (copied) {
+                    viewModel.showMessage("已复制 $label JSON")
+                } else {
+                    viewModel.showMessage("工作流过大无法直接写入剪贴板，请使用导出或系统分享 .json")
+                }
             },
             onShareJson = { fileName, json ->
                 scope.launch {
@@ -840,11 +845,17 @@ private fun PromptDetailContent(
         // Embedded Original ComfyUI Workflow Card
         if (hasAnyWorkflow) {
             item(key = "original_workflow") {
+                val apiJsonSizeBytes = remember(prompt.workflowApiJson) {
+                    prompt.workflowApiJson?.toByteArray(StandardCharsets.UTF_8)?.size?.toLong() ?: 0L
+                }
+                val uiJsonSizeBytes = remember(prompt.workflowUiJson) {
+                    prompt.workflowUiJson?.toByteArray(StandardCharsets.UTF_8)?.size?.toLong() ?: 0L
+                }
                 DetailOriginalWorkflowCard(
                     hasApiWorkflow = hasApiWorkflow,
                     hasUiWorkflow = hasUiWorkflow,
-                    apiJsonSizeBytes = prompt.workflowApiJson?.toByteArray(StandardCharsets.UTF_8)?.size?.toLong() ?: 0L,
-                    uiJsonSizeBytes = prompt.workflowUiJson?.toByteArray(StandardCharsets.UTF_8)?.size?.toLong() ?: 0L,
+                    apiJsonSizeBytes = apiJsonSizeBytes,
+                    uiJsonSizeBytes = uiJsonSizeBytes,
                     activeComfyServer = activeComfyServer,
                     isBusy = isBusy,
                     onGenerateWithWorkflow = onGenerateTxt2Img,
@@ -1110,18 +1121,37 @@ private fun DetailOriginalWorkflowCard(
         )
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = onGenerateWithWorkflow,
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.small,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    modifier = Modifier.size(17.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("用原工作流直接生图")
+            if (hasApiWorkflow) {
+                Button(
+                    onClick = onGenerateWithWorkflow,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("用原工作流直接生图")
+                }
+            } else if (hasUiWorkflow) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "当前仅含 UI 工作流（支持推送到 ComfyUI 侧边栏或导出 .json）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
             }
 
             FilledTonalButton(
@@ -1943,6 +1973,9 @@ private fun WorkflowJsonPreviewDialog(
             .removeSuffix(".json")
         "${base}_${suffixTag}.json"
     }
+    val activeJsonSizeBytes = remember(activeJson) {
+        activeJson.toByteArray(StandardCharsets.UTF_8).size.toLong()
+    }
     val isTruncated = activeJson.length > MAX_WORKFLOW_PREVIEW_CHARS
     val previewText = remember(activeJson) {
         if (activeJson.length > MAX_WORKFLOW_PREVIEW_CHARS) {
@@ -1950,6 +1983,10 @@ private fun WorkflowJsonPreviewDialog(
         } else {
             activeJson
         }
+    }
+    val previewScrollState = rememberScrollState()
+    LaunchedEffect(activeTab) {
+        previewScrollState.scrollTo(0)
     }
 
     AlertDialog(
@@ -1985,13 +2022,12 @@ private fun WorkflowJsonPreviewDialog(
                             label = { Text("UI 工作流") },
                         )
                     }
-                } else {
-                    Text(
-                        text = "当前格式：$activeLabel（${formatFileSize(activeJson.toByteArray(StandardCharsets.UTF_8).size.toLong())}）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
+                Text(
+                    text = "当前格式：$activeLabel（${formatFileSize(activeJsonSizeBytes)}）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
 
                 Surface(
                     shape = MaterialTheme.shapes.small,
@@ -2004,16 +2040,17 @@ private fun WorkflowJsonPreviewDialog(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState())
+                            .verticalScroll(previewScrollState)
                             .padding(10.dp),
                     ) {
                         SelectionContainer {
                             Text(
                                 text = previewText,
+                                softWrap = true,
                                 style = AtelierPMonoTextStyle.copy(
                                     color = MaterialTheme.colorScheme.onSurface,
                                 ),
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
@@ -2021,7 +2058,7 @@ private fun WorkflowJsonPreviewDialog(
 
                 if (isTruncated) {
                     Text(
-                        text = "完整大小 ${formatFileSize(activeJson.toByteArray(StandardCharsets.UTF_8).size.toLong())}，点击下方按钮可完整复制或导出。",
+                        text = "为防止大图卡顿仅预览前 16 KB，复制或导出将保存完整 JSON",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -152,59 +152,64 @@ class DomainSecurityHardeningTest {
     }
 
     @Test
-    fun `WorkflowStorageGuard caps combined API plus UI UTF-8 bytes at 1_200_000 dropping larger column first with notice`() {
+    fun `WorkflowStorageGuard caps combined API plus UI UTF-8 bytes at 900_000 dropping larger column first with notice`() {
+        assertEquals(900_000, WorkflowStorageGuard.MAX_COMBINED_WORKFLOW_UTF8_BYTES)
         assertNull(WorkflowStorageGuard.capOrNull(null))
         assertNull(WorkflowStorageGuard.capOrNull("   "))
 
-        // 512,000 CJK chars = 1,536,000 UTF-8 bytes > 1,200,000 byte limit (must NOT pass!)
-        val cjk512k = "中".repeat(512_000)
-        assertEquals(1_536_000, WorkflowStorageGuard.utf8ByteLength(cjk512k))
-        assertNull(WorkflowStorageGuard.capOrNull(cjk512k))
+        // 350,000 CJK chars = 1,050,000 UTF-8 bytes > 900,000 byte limit (must NOT pass!)
+        val cjk350k = "中".repeat(350_000)
+        assertEquals(1_050_000, WorkflowStorageGuard.utf8ByteLength(cjk350k))
+        assertNull(WorkflowStorageGuard.capOrNull(cjk350k))
 
-        // 400,000 CJK chars = exactly 1,200,000 UTF-8 bytes -> passes alone
-        val cjk400k = "中".repeat(400_000)
-        assertEquals(WorkflowStorageGuard.MAX_COMBINED_WORKFLOW_UTF8_BYTES, WorkflowStorageGuard.utf8ByteLength(cjk400k))
-        assertEquals(cjk400k, WorkflowStorageGuard.capOrNull(cjk400k))
+        // 1,000,000 ASCII bytes (previously allowed at 1.2 MB) must now be rejected under 900 KB cap
+        val ascii1000k = "x".repeat(1_000_000)
+        assertNull(WorkflowStorageGuard.capOrNull(ascii1000k))
 
-        // Pair within 1.2 MB combined budget keeps both columns with null warningNotice
-        val api500k = "a".repeat(500_000)
-        val ui600k = "u".repeat(600_000)
-        val bothFit = WorkflowStorageGuard.capPair(api500k, ui600k)
-        assertEquals(api500k, bothFit.workflowApiJson)
-        assertEquals(ui600k, bothFit.workflowUiJson)
+        // 300,000 CJK chars = exactly 900,000 UTF-8 bytes -> passes alone
+        val cjk300k = "中".repeat(300_000)
+        assertEquals(WorkflowStorageGuard.MAX_COMBINED_WORKFLOW_UTF8_BYTES, WorkflowStorageGuard.utf8ByteLength(cjk300k))
+        assertEquals(cjk300k, WorkflowStorageGuard.capOrNull(cjk300k))
+
+        // Pair within 900 KB combined budget keeps both columns with null warningNotice
+        val api400k = "a".repeat(400_000)
+        val ui450k = "u".repeat(450_000)
+        val bothFit = WorkflowStorageGuard.capPair(api400k, ui450k)
+        assertEquals(api400k, bothFit.workflowApiJson)
+        assertEquals(ui450k, bothFit.workflowUiJson)
         assertFalse(bothFit.anyDropped)
         assertNull(bothFit.warningNotice)
 
-        // Combined > 1.2 MB where UI (512k CJK = 1.536 MB) > API (500 KB): drops UI first, keeps API, emits notice
-        val uiTooBig = WorkflowStorageGuard.capPair(api500k, cjk512k)
-        assertEquals(api500k, uiTooBig.workflowApiJson)
+        // Combined > 900 KB where UI (350k CJK = 1.05 MB) > API (400 KB): drops UI first, keeps API, emits notice
+        val uiTooBig = WorkflowStorageGuard.capPair(api400k, cjk350k)
+        assertEquals(api400k, uiTooBig.workflowApiJson)
         assertNull(uiTooBig.workflowUiJson)
         assertFalse(uiTooBig.droppedApi)
         assertTrue(uiTooBig.droppedUi)
         assertTrue(uiTooBig.warningNotice!!.contains("工作流过大，未保存"))
 
-        // Combined > 1.2 MB with equal sizes (700 KB each = 1.4 MB): drops UI first to preserve executable API
-        val api700k = "a".repeat(700_000)
-        val ui700k = "u".repeat(700_000)
-        val tieBreak = WorkflowStorageGuard.capPair(api700k, ui700k)
-        assertEquals(api700k, tieBreak.workflowApiJson)
+        // Combined > 900 KB with equal sizes (500 KB each = 1.0 MB): drops UI first to preserve executable API
+        val api500k = "a".repeat(500_000)
+        val ui500k = "u".repeat(500_000)
+        val tieBreak = WorkflowStorageGuard.capPair(api500k, ui500k)
+        assertEquals(api500k, tieBreak.workflowApiJson)
         assertNull(tieBreak.workflowUiJson)
         assertFalse(tieBreak.droppedApi)
         assertTrue(tieBreak.droppedUi)
         assertTrue(tieBreak.warningNotice!!.contains("工作流过大，未保存"))
 
-        // Combined > 1.2 MB where API > UI (1.3 MB API + 300 KB UI): drops API first, keeps UI
-        val api1300k = "a".repeat(1_300_000)
+        // Combined > 900 KB where API > UI (950 KB API + 300 KB UI): drops API first, keeps UI
+        val api950k = "a".repeat(950_000)
         val ui300k = "u".repeat(300_000)
-        val apiLarger = WorkflowStorageGuard.capPair(api1300k, ui300k)
+        val apiLarger = WorkflowStorageGuard.capPair(api950k, ui300k)
         assertNull(apiLarger.workflowApiJson)
         assertEquals(ui300k, apiLarger.workflowUiJson)
         assertTrue(apiLarger.droppedApi)
         assertFalse(apiLarger.droppedUi)
         assertEquals("工作流过大，未保存", apiLarger.warningNotice)
 
-        // Both > 1.2 MB individually -> drops both with "工作流过大，未保存"
-        val bothTooBig = WorkflowStorageGuard.capPair(cjk512k, cjk512k)
+        // Both > 900 KB individually -> drops both with "工作流过大，未保存"
+        val bothTooBig = WorkflowStorageGuard.capPair(cjk350k, cjk350k)
         assertNull(bothTooBig.workflowApiJson)
         assertNull(bothTooBig.workflowUiJson)
         assertTrue(bothTooBig.droppedApi)

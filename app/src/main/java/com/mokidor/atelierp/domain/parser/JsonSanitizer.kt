@@ -153,7 +153,7 @@ data class CappedWorkflowJson(
  * BOTH `workflowApiJson` and `workflowUiJson` combined.
  */
 object WorkflowStorageGuard {
-    const val MAX_COMBINED_WORKFLOW_UTF8_BYTES: Int = 1_200_000
+    const val MAX_COMBINED_WORKFLOW_UTF8_BYTES: Int = 900_000
     const val MAX_STORED_WORKFLOW_CHARS: Int = 512_000
     const val WORKFLOW_TOO_LARGE_NOTICE: String = "工作流过大，未保存"
 
@@ -203,7 +203,8 @@ object WorkflowStorageGuard {
 
     /**
      * Caps the combined UTF-8 byte size of [apiJson] + [uiJson] to [maxCombinedUtf8Bytes]
-     * (default `1_200_000` bytes ≈ 1.2 MB).
+     * (default `900_000` bytes ≈ 900 KB) so the full Room row stays well below Android's 2 MB
+     * `CursorWindow` limit even alongside `resourcesJson`, prompts, and notes.
      *
      * When the combined size exceeds the budget, drops the larger column first (preferring to
      * preserve the executable [apiJson] on a tie). Drops both if neither fits individually.

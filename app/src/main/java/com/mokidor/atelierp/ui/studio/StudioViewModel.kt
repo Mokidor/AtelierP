@@ -23,7 +23,7 @@ import com.mokidor.atelierp.domain.model.ModelSyncSummary
 import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.PromptImage
 import com.mokidor.atelierp.domain.model.PromptResource
-import com.mokidor.atelierp.domain.model.PromptWithImages
+import com.mokidor.atelierp.domain.model.PromptSummaryWithImages
 import com.mokidor.atelierp.domain.model.QueueStatus
 import com.mokidor.atelierp.domain.model.RemoteDownloadTask
 import com.mokidor.atelierp.domain.model.ServerResources
@@ -69,7 +69,8 @@ data class TemplatePlaceholderSpec(
 
 sealed interface TemplateValidationState {
     data object Empty : TemplateValidationState
-    data object Valid : TemplateValidationState
+    data object Validating : TemplateValidationState
+    data class Valid(val nodeCount: Int? = null) : TemplateValidationState
     data class UiFormatError(val message: String) : TemplateValidationState
     data class InvalidJson(val message: String) : TemplateValidationState
 }
@@ -105,7 +106,7 @@ data class StudioUiState(
     val boundPromptTitle: String? = null,
     val boundPromptIsNsfw: Boolean = false,
     val boundPromptImages: List<PromptImage> = emptyList(),
-    val availablePrompts: List<PromptWithImages> = emptyList(),
+    val availablePrompts: List<PromptSummaryWithImages> = emptyList(),
 
     val mode: GenerationMode = GenerationMode.Z_IMAGE_TURBO,
     val unetName: String = "",
@@ -128,6 +129,7 @@ data class StudioUiState(
     val templates: List<WorkflowTemplate> = emptyList(),
     val selectedTemplateId: String? = null,
     val customTemplateJson: String = "",
+    val customTemplateByteSize: Int = 0,
     val templateValidation: TemplateValidationState = TemplateValidationState.Empty,
     val hasOriginalPromptWorkflow: Boolean = false,
     val patchOriginalWorkflow: Boolean = true,
@@ -173,7 +175,7 @@ data class StudioUiState(
         get() = if (mode == GenerationMode.Z_IMAGE_TURBO) {
             ComfyWorkflowBuilder.Z_IMAGE_TURBO_LOCKED_CFG
         } else {
-            cfg
+            cfg.takeIf { it.isFinite() }?.coerceIn(0.5, 30.0) ?: 7.0
         }
 
     val isCfgLocked: Boolean
@@ -224,6 +226,8 @@ class StudioViewModel(
     private var dependencyInspectJob: Job? = null
     private var dependencySyncJob: Job? = null
     private var remoteWorkflowsJob: Job? = null
+    private var prefillJob: Job? = null
+    private var templateValidationJob: Job? = null
 
     init {
         observeServers()
@@ -248,65 +252,83 @@ class StudioViewModel(
 
     private fun observeServers() {
         viewModelScope.launch {
-            serverRepository.observeServers().collect { servers ->
-                _uiState.update { it.copy(servers = servers) }
-            }
+            serverRepository.observeServers()
+                .catch { err ->
+                    _uiState.update {
+                        it.copy(workbenchError = "读取服务器配置失败：${UserErrorMapper.toUserMessage(err)}")
+                    }
+                }
+                .collect { servers ->
+                    _uiState.update { it.copy(servers = servers) }
+                }
         }
     }
 
     private fun observeActiveServer() {
         viewModelScope.launch {
-            serverRepository.observeActiveServer().collect { server ->
-                val signature = server?.let { "${it.id}|${it.baseUrl}|${it.authType}" }
-                val serverChanged = signature != lastResourceServerSignature
-                lastResourceServerSignature = signature
+            serverRepository.observeActiveServer()
+                .catch { err ->
+                    _uiState.update {
+                        it.copy(workbenchError = "读取当前服务器失败：${UserErrorMapper.toUserMessage(err)}")
+                    }
+                }
+                .collect { server ->
+                    val signature = server?.let { "${it.id}|${it.baseUrl}|${it.authType}" }
+                    val serverChanged = signature != lastResourceServerSignature
+                    lastResourceServerSignature = signature
 
-                _uiState.update { state ->
-                    val updatedConsole = if (serverChanged) {
-                        ServerConsoleState(
-                            isVisible = state.console.isVisible && server != null,
-                            remoteDownloadDirs = server?.capabilities?.colabDownloadDirs.orEmpty(),
+                    _uiState.update { state ->
+                        val updatedConsole = if (serverChanged) {
+                            ServerConsoleState(
+                                isVisible = state.console.isVisible && server != null,
+                                remoteDownloadDirs = server?.capabilities?.colabDownloadDirs.orEmpty(),
+                            )
+                        } else {
+                            val dirs = state.console.remoteDownloadDirs.ifEmpty {
+                                server?.capabilities?.colabDownloadDirs.orEmpty()
+                            }
+                            state.console.copy(remoteDownloadDirs = dirs)
+                        }
+                        state.copy(
+                            activeServer = server,
+                            resources = if (server == null) ServerResources() else state.resources,
+                            resourceError = if (server == null) null else state.resourceError,
+                            console = updatedConsole,
                         )
-                    } else {
-                        val dirs = state.console.remoteDownloadDirs.ifEmpty {
-                            server?.capabilities?.colabDownloadDirs.orEmpty()
-                        }
-                        state.console.copy(remoteDownloadDirs = dirs)
                     }
-                    state.copy(
-                        activeServer = server,
-                        resources = if (server == null) ServerResources() else state.resources,
-                        resourceError = if (server == null) null else state.resourceError,
-                        console = updatedConsole,
-                    )
-                }
 
-                if (server != null && serverChanged) {
-                    refreshResources()
-                    if (_uiState.value.console.isVisible) {
-                        refreshConsole()
-                        refreshRemoteWorkflows()
-                        if (server.capabilities.supportsColabDownloader) {
-                            refreshRemoteDownloads()
+                    if (server != null && serverChanged) {
+                        refreshResources()
+                        if (_uiState.value.console.isVisible) {
+                            refreshConsole()
+                            refreshRemoteWorkflows()
+                            if (server.capabilities.supportsColabDownloader) {
+                                refreshRemoteDownloads()
+                            }
+                        }
+                    } else if (server == null) {
+                        resourceFetchJob?.cancel()
+                        consoleAutoRefreshJob?.cancel()
+                        remoteWorkflowsJob?.cancel()
+                        if (boundPromptEntry?.let(::promptHasInspectableDependencies) == true) {
+                            inspectBoundPromptDependencies()
                         }
                     }
-                } else if (server == null) {
-                    resourceFetchJob?.cancel()
-                    consoleAutoRefreshJob?.cancel()
-                    remoteWorkflowsJob?.cancel()
-                    if (boundPromptEntry?.let(::promptHasInspectableDependencies) == true) {
-                        inspectBoundPromptDependencies()
-                    }
                 }
-            }
         }
     }
 
     private fun observePrompts() {
         viewModelScope.launch {
-            promptRepository.observeAllPromptsWithImages().collect { prompts ->
-                _uiState.update { it.copy(availablePrompts = prompts) }
-            }
+            promptRepository.observePromptSummariesWithImages()
+                .catch { err ->
+                    _uiState.update {
+                        it.copy(workbenchError = "加载提示词列表失败：${UserErrorMapper.toUserMessage(err)}")
+                    }
+                }
+                .collect { prompts ->
+                    _uiState.update { it.copy(availablePrompts = prompts) }
+                }
         }
     }
 
@@ -314,8 +336,25 @@ class StudioViewModel(
         viewModelScope.launch {
             boundPromptIdFlow
                 .flatMapLatest { promptId ->
-                    if (promptId == null) flowOf(null)
-                    else promptRepository.observePromptWithImages(promptId)
+                    if (promptId == null) {
+                        flowOf(null)
+                    } else {
+                        promptRepository.observePromptWithImages(promptId)
+                            .catch { err ->
+                                _uiState.update {
+                                    it.copy(
+                                        workbenchError = "读取关联提示词失败：${UserErrorMapper.toUserMessage(err)}",
+                                    )
+                                }
+                            }
+                    }
+                }
+                .catch { err ->
+                    _uiState.update {
+                        it.copy(
+                            workbenchError = "监听关联提示词异常：${UserErrorMapper.toUserMessage(err)}",
+                        )
+                    }
                 }
                 .collect { promptWithImages ->
                     val previousEntry = boundPromptEntry
@@ -380,30 +419,47 @@ class StudioViewModel(
 
     private fun observeTemplates() {
         viewModelScope.launch {
-            templateRepository.observeTemplates().collect { templates ->
-                _uiState.update { state ->
-                    val currentSelected = state.selectedTemplateId?.let { id ->
-                        templates.firstOrNull { it.id == id }
-                    }
-                    when {
-                        currentSelected != null -> state.copy(templates = templates)
-                        state.selectedTemplateId != null -> state.copy(
-                            templates = templates,
-                            selectedTemplateId = null,
-                        )
-                        state.customTemplateJson.isBlank() && templates.isNotEmpty() -> {
-                            val first = templates.first()
-                            state.copy(
-                                templates = templates,
-                                selectedTemplateId = first.id,
-                                customTemplateJson = first.apiPromptJson,
-                                templateValidation = validateTemplateJson(first.apiPromptJson),
-                            )
-                        }
-                        else -> state.copy(templates = templates)
+            templateRepository.observeTemplates()
+                .catch { err ->
+                    _uiState.update {
+                        it.copy(workbenchError = "加载工作流模板失败：${UserErrorMapper.toUserMessage(err)}")
                     }
                 }
-            }
+                .collect { templates ->
+                    var pendingValidationJson: String? = null
+                    _uiState.update { state ->
+                        pendingValidationJson = null
+                        val currentSelected = state.selectedTemplateId?.let { id ->
+                            templates.firstOrNull { it.id == id }
+                        }
+                        when {
+                            currentSelected != null -> state.copy(templates = templates)
+                            state.selectedTemplateId != null -> state.copy(
+                                templates = templates,
+                                selectedTemplateId = null,
+                            )
+                            state.customTemplateJson.isBlank() && templates.isNotEmpty() -> {
+                                val first = templates.first()
+                                pendingValidationJson = first.apiPromptJson
+                                state.copy(
+                                    templates = templates,
+                                    selectedTemplateId = first.id,
+                                    customTemplateJson = first.apiPromptJson,
+                                    customTemplateByteSize = first.apiPromptJson.length,
+                                    templateValidation = if (first.apiPromptJson.isBlank()) {
+                                        TemplateValidationState.Empty
+                                    } else {
+                                        TemplateValidationState.Validating
+                                    },
+                                )
+                            }
+                            else -> state.copy(templates = templates)
+                        }
+                    }
+                    pendingValidationJson?.let { json ->
+                        scheduleTemplateValidation(json = json, debounceMs = 0L)
+                    }
+                }
         }
     }
 
@@ -473,28 +529,40 @@ class StudioViewModel(
     }
 
     fun prefillFromPrompt(promptId: String, img2imgLocalPath: String? = null) {
-        viewModelScope.launch {
-            val loaded = runCatching { promptRepository.getPromptWithImages(promptId) }
-                .onFailure { err ->
-                    _uiState.update {
-                        it.copy(workbenchError = UserErrorMapper.toUserMessage(err))
-                    }
+        prefillJob?.cancel()
+        prefillJob = viewModelScope.launch {
+            val loaded = runCatching {
+                withContext(Dispatchers.IO) {
+                    promptRepository.getPromptWithImages(promptId)
                 }
-                .getOrNull() ?: return@launch
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(workbenchError = UserErrorMapper.toUserMessage(err))
+                }
+            }.getOrNull() ?: return@launch
 
             val entry = loaded.prompt
+            val originalWorkflow = entry.workflowApiJson?.trim().orEmpty()
+            val hasOriginalWorkflow = originalWorkflow.isNotEmpty()
+
+            val validatedWorkflow: Pair<TemplateValidationState, Int>? = if (hasOriginalWorkflow) {
+                withContext(Dispatchers.Default) {
+                    validateTemplateJsonInternal(originalWorkflow) to utf8ByteLength(originalWorkflow)
+                }
+            } else {
+                null
+            }
+
+            val sanitizedEntryLoras = entry.loras.map { it.sanitized() }
             val promptChanged = boundPromptEntry?.id != entry.id
+            templateValidationJob?.cancel()
             boundPromptEntry = entry
-            boundPromptIdFlow.value = entry.id
 
             _uiState.update { state ->
                 val trimmedSeed = entry.seed.trim()
                 val hasFixedSeed = trimmedSeed.isNotEmpty() &&
                     trimmedSeed != "-1" &&
                     !trimmedSeed.equals("random", ignoreCase = true)
-
-                val originalWorkflow = entry.workflowApiJson?.trim().orEmpty()
-                val hasOriginalWorkflow = originalWorkflow.isNotEmpty()
 
                 val inferred = inferModeAndModel(
                     baseModel = entry.baseModel.trim(),
@@ -518,6 +586,11 @@ class StudioViewModel(
                         "已从「${entry.title}」载入提示词与参数"
                 }
 
+                val safeCfg = entry.cfg
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(0.5, 30.0)
+                    ?: state.cfg.sanitizeIn(0.5, 30.0, 7.0)
+
                 val updated = state.copy(
                     boundPromptId = entry.id,
                     boundPromptTitle = entry.title,
@@ -530,22 +603,20 @@ class StudioViewModel(
                     negativePrompt = entry.negativePrompt,
                     selectedTemplateId = if (hasOriginalWorkflow) null else state.selectedTemplateId,
                     customTemplateJson = if (hasOriginalWorkflow) originalWorkflow else state.customTemplateJson,
-                    templateValidation = if (hasOriginalWorkflow) {
-                        validateTemplateJson(originalWorkflow)
-                    } else {
-                        state.templateValidation
-                    },
+                    customTemplateByteSize = validatedWorkflow?.second ?: state.customTemplateByteSize,
+                    templateValidation = validatedWorkflow?.first ?: state.templateValidation,
                     hasOriginalPromptWorkflow = hasOriginalWorkflow,
-                    loras = entry.loras,
+                    patchOriginalWorkflow = if (hasOriginalWorkflow && promptChanged) true else state.patchOriginalWorkflow,
+                    loras = sanitizedEntryLoras,
                     dependencySummary = if (promptChanged || !promptHasInspectableDependencies(entry)) {
                         null
                     } else {
                         state.dependencySummary
                     },
                     seed = if (hasFixedSeed) trimmedSeed else "",
-                    isRandomSeed = !hasFixedSeed,
+                    isRandomSeed = if (hasOriginalWorkflow) true else !hasFixedSeed,
                     steps = entry.steps?.coerceIn(1, 150) ?: state.steps,
-                    cfg = entry.cfg?.coerceIn(0.5, 30.0) ?: state.cfg,
+                    cfg = safeCfg,
                     sampler = entry.sampler.trim().ifBlank { state.sampler },
                     scheduler = entry.scheduler.trim().ifBlank { state.scheduler },
                     width = entry.width?.coerceIn(64, 4096) ?: state.width,
@@ -566,17 +637,25 @@ class StudioViewModel(
                 )
             }
 
+            boundPromptIdFlow.value = entry.id
             inspectBoundPromptDependencies()
         }
     }
 
     fun bindPromptOnly(promptId: String) {
         viewModelScope.launch {
-            val loaded = runCatching { promptRepository.getPromptWithImages(promptId) }.getOrNull()
-                ?: return@launch
+            val loaded = runCatching {
+                withContext(Dispatchers.IO) {
+                    promptRepository.getPromptWithImages(promptId)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(workbenchError = UserErrorMapper.toUserMessage(err))
+                }
+            }.getOrNull() ?: return@launch
+
             val promptChanged = boundPromptEntry?.id != loaded.prompt.id
             boundPromptEntry = loaded.prompt
-            boundPromptIdFlow.value = loaded.prompt.id
             _uiState.update { state ->
                 val base = state.copy(
                     boundPromptId = loaded.prompt.id,
@@ -596,6 +675,7 @@ class StudioViewModel(
                     overwriteActiveLoras = false,
                 )
             }
+            boundPromptIdFlow.value = loaded.prompt.id
             inspectBoundPromptDependencies()
         }
     }
@@ -716,8 +796,11 @@ class StudioViewModel(
                             )
                         }
                         if (boundPromptIdFlow.value == promptId) {
-                            runCatching { promptRepository.getPromptWithImages(promptId)?.prompt }
-                                .getOrNull()
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    promptRepository.getPromptWithImages(promptId)?.prompt
+                                }
+                            }.getOrNull()
                                 ?.let { refreshed -> boundPromptEntry = refreshed }
                         }
                         if (_uiState.value.activeServer?.capabilities?.supportsColabDownloader == true) {
@@ -924,8 +1007,11 @@ class StudioViewModel(
                         )
                     }
                     if (!promptId.isNullOrBlank() && boundPromptIdFlow.value == promptId) {
-                        runCatching { promptRepository.getPromptWithImages(promptId)?.prompt }
-                            .getOrNull()
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                promptRepository.getPromptWithImages(promptId)?.prompt
+                            }
+                        }.getOrNull()
                             ?.let { refreshed -> boundPromptEntry = refreshed }
                     }
                     refreshRemoteDownloads(silent = true)
@@ -948,12 +1034,12 @@ class StudioViewModel(
             !prompt.workflowUiJson.isNullOrBlank() ||
             prompt.resources.isNotEmpty()
 
-    private fun buildFallbackDependencySummary(
+    private suspend fun buildFallbackDependencySummary(
         prompt: PromptEntry,
         serverResources: ServerResources,
         activeTasks: List<RemoteDownloadTask>,
         skippedReason: String? = null,
-    ): ModelSyncSummary? {
+    ): ModelSyncSummary? = withContext(Dispatchers.Default) {
         val extracted = WorkflowDependencyExtractor.extract(
             workflowApiJson = prompt.workflowApiJson,
             workflowUiJson = prompt.workflowUiJson,
@@ -962,13 +1048,13 @@ class StudioViewModel(
             externalResources = prompt.resources,
             workflowResources = extracted,
         )
-        if (merged.isEmpty()) return null
+        if (merged.isEmpty()) return@withContext null
         val classified = ComfyDependencyComparator.classify(
             resources = merged,
             serverResources = serverResources,
             activeTasks = activeTasks,
         )
-        return if (!skippedReason.isNullOrBlank() && classified.skippedReason.isNullOrBlank()) {
+        if (!skippedReason.isNullOrBlank() && classified.skippedReason.isNullOrBlank()) {
             classified.copy(skippedReason = skippedReason)
         } else {
             classified
@@ -1059,7 +1145,9 @@ class StudioViewModel(
     }
 
     fun selectMode(mode: GenerationMode) {
+        var pendingValidationJson: String? = null
         _uiState.update { state ->
+            pendingValidationJson = null
             val next = state.copy(mode = mode, workbenchError = null)
             val withTemplate = if (
                 mode == GenerationMode.CUSTOM_TEMPLATE &&
@@ -1068,15 +1156,24 @@ class StudioViewModel(
                 next.templates.isNotEmpty()
             ) {
                 val first = next.templates.first()
+                pendingValidationJson = first.apiPromptJson
                 next.copy(
                     selectedTemplateId = first.id,
                     customTemplateJson = first.apiPromptJson,
-                    templateValidation = validateTemplateJson(first.apiPromptJson),
+                    customTemplateByteSize = first.apiPromptJson.length,
+                    templateValidation = if (first.apiPromptJson.isBlank()) {
+                        TemplateValidationState.Empty
+                    } else {
+                        TemplateValidationState.Validating
+                    },
                 )
             } else {
                 next
             }
             applyAutoDefaultsFromResources(withTemplate)
+        }
+        pendingValidationJson?.let { json ->
+            scheduleTemplateValidation(json = json, debounceMs = 0L)
         }
     }
 
@@ -1098,10 +1195,16 @@ class StudioViewModel(
     }
 
     fun updateShiftEnabled(enabled: Boolean) = _uiState.update { it.copy(shiftEnabled = enabled) }
-    fun updateShiftValue(value: Float) = _uiState.update { it.copy(shiftValue = value.coerceIn(0.5f, 10.0f)) }
+    fun updateShiftValue(value: Float) {
+        val safe = value.takeIf { it.isFinite() }?.coerceIn(0.5f, 10.0f) ?: return
+        _uiState.update { it.copy(shiftValue = safe) }
+    }
 
     fun updateGuidanceEnabled(enabled: Boolean) = _uiState.update { it.copy(guidanceEnabled = enabled) }
-    fun updateGuidanceValue(value: Float) = _uiState.update { it.copy(guidanceValue = value.coerceIn(0.0f, 10.0f)) }
+    fun updateGuidanceValue(value: Float) {
+        val safe = value.takeIf { it.isFinite() }?.coerceIn(0.0f, 10.0f) ?: return
+        _uiState.update { it.copy(guidanceValue = safe) }
+    }
 
     fun updateGenericUseNegativePrompt(enabled: Boolean) =
         _uiState.update { it.copy(genericUseNegativePrompt = enabled) }
@@ -1111,31 +1214,91 @@ class StudioViewModel(
 
     fun selectTemplate(templateId: String) {
         val template = _uiState.value.templates.firstOrNull { it.id == templateId } ?: return
+        templateValidationJob?.cancel()
         _uiState.update {
             it.copy(
                 selectedTemplateId = template.id,
                 customTemplateJson = template.apiPromptJson,
-                templateValidation = validateTemplateJson(template.apiPromptJson),
+                customTemplateByteSize = template.apiPromptJson.length,
+                templateValidation = if (template.apiPromptJson.isBlank()) {
+                    TemplateValidationState.Empty
+                } else {
+                    TemplateValidationState.Validating
+                },
                 hasOriginalPromptWorkflow = false,
                 workbenchError = null,
             )
         }
+        scheduleTemplateValidation(json = template.apiPromptJson, debounceMs = 0L)
     }
 
     fun updateCustomTemplateJson(json: String) {
+        templateValidationJob?.cancel()
+        if (json.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    customTemplateJson = json,
+                    customTemplateByteSize = 0,
+                    templateValidation = TemplateValidationState.Empty,
+                )
+            }
+            return
+        }
         _uiState.update {
             it.copy(
                 customTemplateJson = json,
-                templateValidation = validateTemplateJson(json),
+                customTemplateByteSize = json.length,
+                templateValidation = TemplateValidationState.Validating,
             )
+        }
+        scheduleTemplateValidation(json = json, debounceMs = TEMPLATE_VALIDATION_DEBOUNCE_MS)
+    }
+
+    private fun scheduleTemplateValidation(json: String, debounceMs: Long) {
+        templateValidationJob?.cancel()
+        if (json.isBlank()) {
+            _uiState.update { current ->
+                if (current.customTemplateJson == json) {
+                    current.copy(
+                        customTemplateByteSize = 0,
+                        templateValidation = TemplateValidationState.Empty,
+                    )
+                } else {
+                    current
+                }
+            }
+            return
+        }
+        templateValidationJob = viewModelScope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            val (validation, byteSize) = withContext(Dispatchers.Default) {
+                validateTemplateJsonInternal(json) to utf8ByteLength(json)
+            }
+            _uiState.update { current ->
+                if (current.customTemplateJson == json) {
+                    current.copy(
+                        customTemplateByteSize = byteSize,
+                        templateValidation = validation,
+                    )
+                } else {
+                    current
+                }
+            }
         }
     }
 
-    fun validateTemplateJson(rawJson: String): TemplateValidationState {
+    suspend fun validateTemplateJson(rawJson: String): TemplateValidationState =
+        withContext(Dispatchers.Default) {
+            validateTemplateJsonInternal(rawJson)
+        }
+
+    private fun validateTemplateJsonInternal(rawJson: String): TemplateValidationState {
         if (rawJson.isBlank()) return TemplateValidationState.Empty
         val result = validateWorkflowOrTemplate(rawJson)
         return result.fold(
-            onSuccess = { TemplateValidationState.Valid },
+            onSuccess = { nodeCount -> TemplateValidationState.Valid(nodeCount = nodeCount) },
             onFailure = { err ->
                 when (err) {
                     is AppError.UiWorkflowFormatError -> TemplateValidationState.UiFormatError(err.userMessage)
@@ -1145,31 +1308,29 @@ class StudioViewModel(
         )
     }
 
-    private fun validateWorkflowOrTemplate(rawJson: String): Result<Unit> {
-        val builderResult = ComfyWorkflowBuilder.validateCustomTemplate(rawJson)
-        if (builderResult.isSuccess) return builderResult
-        val err = builderResult.exceptionOrNull()
-        if (err is AppError.UiWorkflowFormatError) return builderResult
-        if (!rawJson.contains("{{")) {
-            val patchResult = runCatching {
-                ComfyWorkflowPatcher.patch(
-                    workflowApiJson = rawJson,
-                    request = GenerationRequest(
-                        serverId = "validation",
-                        mode = GenerationMode.CUSTOM_TEMPLATE,
-                        positivePrompt = "test",
-                        seed = "1",
-                        patchOriginalWorkflow = false,
-                    ),
-                )
-                Unit
-            }
-            if (patchResult.isSuccess || patchResult.exceptionOrNull() is AppError.UiWorkflowFormatError) {
-                return patchResult
-            }
+    private fun validateWorkflowOrTemplate(rawJson: String): Result<Int?> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) {
+            return Result.failure(AppError.InvalidWorkflowJson(details = "工作流 JSON 内容为空"))
         }
-        return builderResult
+        if (!containsKnownTemplatePlaceholder(trimmed)) {
+            return ComfyWorkflowPatcher.validateWorkflowGraph(trimmed).map { it }
+        }
+        return runCatching {
+            val dummyRequest = GenerationRequest(
+                serverId = "validation",
+                mode = GenerationMode.CUSTOM_TEMPLATE,
+                positivePrompt = "test",
+                negativePrompt = "",
+                seed = "1",
+                customTemplateJson = trimmed,
+            )
+            ComfyWorkflowBuilder.build(dummyRequest).promptGraph.size
+        }
     }
+
+    private fun containsKnownTemplatePlaceholder(rawJson: String): Boolean =
+        KNOWN_TEMPLATE_PLACEHOLDERS.any { rawJson.contains(it) }
 
     private fun applyLoraMatching(
         state: StudioUiState,
@@ -1182,7 +1343,7 @@ class StudioViewModel(
             !overwriteActiveLoras -> state.loras
             state.resources.loras.isEmpty() -> prompt.loras
             else -> matchResult.matchedLoras
-        }
+        }.map { it.sanitized() }
         return state.copy(
             loras = nextLoras,
             matchedLoraCount = if (state.resources.loras.isEmpty()) 0 else matchResult.matchedLoras.size,
@@ -1218,18 +1379,25 @@ class StudioViewModel(
             return
         }
         val trimmedJson = apiPromptJson.trim()
-        val validationError = validateWorkflowOrTemplate(trimmedJson).exceptionOrNull()
-        if (validationError != null) {
-            onResult(Result.failure(validationError))
-            return
-        }
 
         viewModelScope.launch {
+            val (validationResult, byteSize) = withContext(Dispatchers.Default) {
+                validateWorkflowOrTemplate(trimmedJson) to utf8ByteLength(trimmedJson)
+            }
+            val validationError = validationResult.exceptionOrNull()
+            if (validationError != null) {
+                onResult(Result.failure(validationError))
+                return@launch
+            }
+            val validatedNodeCount = validationResult.getOrNull()
+
             val duplicate = runCatching {
-                templateRepository.findDuplicateByContent(
-                    apiPromptJson = trimmedJson,
-                    excludeId = existingId,
-                )
+                withContext(Dispatchers.IO) {
+                    templateRepository.findDuplicateByContent(
+                        apiPromptJson = trimmedJson,
+                        excludeId = existingId,
+                    )
+                }
             }.getOrNull()
             if (duplicate != null) {
                 val duplicateMessage = "已存在相同内容的本地模板：「${duplicate.name}」，禁止重复保存"
@@ -1248,13 +1416,19 @@ class StudioViewModel(
                 createdAt = existing?.createdAt?.takeIf { it > 0L } ?: now,
                 updatedAt = now,
             )
-            val result = runCatching { templateRepository.saveTemplate(template) }
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    templateRepository.saveTemplate(template)
+                }
+            }
             result.onSuccess { saved ->
+                templateValidationJob?.cancel()
                 _uiState.update {
                     it.copy(
                         selectedTemplateId = saved.id,
                         customTemplateJson = saved.apiPromptJson,
-                        templateValidation = TemplateValidationState.Valid,
+                        customTemplateByteSize = byteSize,
+                        templateValidation = TemplateValidationState.Valid(nodeCount = validatedNodeCount),
                         workbenchError = null,
                         statusNotice = "已保存模板「${saved.name}」",
                     )
@@ -1286,9 +1460,11 @@ class StudioViewModel(
                             state.console
                         }
                         if (state.selectedTemplateId == templateId) {
+                            templateValidationJob?.cancel()
                             state.copy(
                                 selectedTemplateId = null,
                                 customTemplateJson = "",
+                                customTemplateByteSize = 0,
                                 templateValidation = TemplateValidationState.Empty,
                                 statusNotice = message,
                                 console = updatedConsole,
@@ -1324,12 +1500,14 @@ class StudioViewModel(
     ) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
+        val safeModel = strengthModel.sanitizeIn(-2.0f, 2.0f, 1.0f)
+        val safeClip = strengthClip.sanitizeIn(-2.0f, 2.0f, 1.0f)
         _uiState.update { state ->
             state.copy(
                 loras = state.loras + LoraSpec(
                     name = trimmed,
-                    strengthModel = strengthModel.coerceIn(-2.0f, 2.0f),
-                    strengthClip = strengthClip.coerceIn(-2.0f, 2.0f),
+                    strengthModel = safeModel,
+                    strengthClip = safeClip,
                 ),
             )
         }
@@ -1339,9 +1517,12 @@ class StudioViewModel(
         _uiState.update { state ->
             if (index !in state.loras.indices) return@update state
             val updated = state.loras.toMutableList()
-            updated[index] = updated[index].copy(
-                strengthModel = strengthModel.coerceIn(-2.0f, 2.0f),
-                strengthClip = strengthClip.coerceIn(-2.0f, 2.0f),
+            val current = updated[index]
+            updated[index] = current.copy(
+                strengthModel = strengthModel.takeIf { it.isFinite() }?.coerceIn(-2.0f, 2.0f)
+                    ?: current.strengthModel.sanitizeIn(-2.0f, 2.0f, 1.0f),
+                strengthClip = strengthClip.takeIf { it.isFinite() }?.coerceIn(-2.0f, 2.0f)
+                    ?: current.strengthClip.sanitizeIn(-2.0f, 2.0f, 1.0f),
             )
             state.copy(loras = updated)
         }
@@ -1393,7 +1574,8 @@ class StudioViewModel(
     }
 
     fun updateDenoise(value: Float) {
-        _uiState.update { it.copy(denoise = value.coerceIn(0.05f, 1.0f)) }
+        val safe = value.takeIf { it.isFinite() }?.coerceIn(0.05f, 1.0f) ?: return
+        _uiState.update { it.copy(denoise = safe) }
     }
 
     fun updateSeed(value: String) {
@@ -1429,7 +1611,8 @@ class StudioViewModel(
 
     fun updateCfg(cfg: Double) {
         if (_uiState.value.mode == GenerationMode.Z_IMAGE_TURBO) return
-        _uiState.update { it.copy(cfg = cfg.coerceIn(0.5, 30.0)) }
+        val safe = cfg.takeIf { it.isFinite() }?.coerceIn(0.5, 30.0) ?: return
+        _uiState.update { it.copy(cfg = safe) }
     }
 
     fun updateSampler(value: String) = _uiState.update { it.copy(sampler = value) }
@@ -1465,15 +1648,10 @@ class StudioViewModel(
 
     fun submitGeneration() {
         val state = _uiState.value
+        if (state.isSubmitting) return
         val server = state.activeServer
         if (server == null) {
             _uiState.update { it.copy(workbenchError = "请先配置并启用一个 ComfyUI 服务器。") }
-            return
-        }
-
-        val validationError = validateRequestState(state)
-        if (validationError != null) {
-            _uiState.update { it.copy(workbenchError = validationError) }
             return
         }
 
@@ -1491,6 +1669,17 @@ class StudioViewModel(
                 )
             }
 
+            val validationError = validateRequestState(state)
+            if (validationError != null) {
+                _uiState.update {
+                    it.copy(
+                        isSubmitting = false,
+                        workbenchError = validationError,
+                    )
+                }
+                return@launch
+            }
+
             val targetPromptId = state.boundPromptId ?: run {
                 val now = System.currentTimeMillis()
                 val autoEntry = PromptEntry(
@@ -1499,7 +1688,7 @@ class StudioViewModel(
                     positivePrompt = state.positivePrompt,
                     negativePrompt = if (state.usesNegativePrompt) state.negativePrompt else "",
                     baseModel = activeBaseModelName(state),
-                    loras = state.loras.filter { it.name.isNotBlank() },
+                    loras = state.loras.filter { it.name.isNotBlank() }.map { it.sanitized() },
                     seed = if (state.isRandomSeed) "" else state.seed.trim(),
                     steps = state.steps,
                     cfg = state.effectiveCfg,
@@ -1628,7 +1817,7 @@ class StudioViewModel(
                 onSuccess = { workflows ->
                     val sorted = workflows.sortedWith(
                         compareByDescending<ComfyRemoteWorkflowInfo> {
-                            it.modifiedAtEpochSec ?: Double.NEGATIVE_INFINITY
+                            it.modifiedAtEpochSec?.takeIf { ts -> ts.isFinite() } ?: Double.NEGATIVE_INFINITY
                         }.thenBy { it.name.lowercase() },
                     )
                     _uiState.update { state ->
@@ -1974,7 +2163,7 @@ class StudioViewModel(
         }
     }
 
-    private fun validateRequestState(state: StudioUiState): String? {
+    private suspend fun validateRequestState(state: StudioUiState): String? {
         if (state.width < 64 || state.height < 64) {
             return "图像宽高不能小于 64 px。"
         }
@@ -2010,7 +2199,9 @@ class StudioViewModel(
                 if (state.customTemplateJson.isBlank()) {
                     "请先选择或编写自定义 API 工作流模板 JSON。"
                 } else {
-                    val result = validateWorkflowOrTemplate(state.customTemplateJson)
+                    val result = withContext(Dispatchers.Default) {
+                        validateWorkflowOrTemplate(state.customTemplateJson)
+                    }
                     result.exceptionOrNull()?.let { UserErrorMapper.toUserMessage(it) }
                 }
             }
@@ -2022,15 +2213,17 @@ class StudioViewModel(
         serverId: String,
         promptId: String,
     ): GenerationRequest {
+        val safeShift = state.shiftValue.sanitizeIn(0.5f, 10.0f, ComfyWorkflowBuilder.DEFAULT_Z_IMAGE_SHIFT)
+        val safeGuidance = state.guidanceValue.sanitizeIn(0.0f, 10.0f, ComfyWorkflowBuilder.DEFAULT_FLUX_GUIDANCE)
         val effectiveShift: Float? = when (state.mode) {
-            GenerationMode.Z_IMAGE_TURBO -> state.shiftValue
+            GenerationMode.Z_IMAGE_TURBO -> safeShift
             GenerationMode.FLUX_KREA, GenerationMode.GENERIC_DIT ->
-                if (state.shiftEnabled) state.shiftValue else null
+                if (state.shiftEnabled) safeShift else null
             else -> null
         }
         val effectiveGuidance: Float? = when (state.mode) {
-            GenerationMode.FLUX_KREA -> state.guidanceValue
-            GenerationMode.GENERIC_DIT -> if (state.guidanceEnabled) state.guidanceValue else null
+            GenerationMode.FLUX_KREA -> safeGuidance
+            GenerationMode.GENERIC_DIT -> if (state.guidanceEnabled) safeGuidance else null
             else -> null
         }
         val effectiveClipType = when (state.mode) {
@@ -2057,7 +2250,7 @@ class StudioViewModel(
             clipType = effectiveClipType,
             vaeName = state.vaeName.trim(),
             clipSkip = state.clipSkip,
-            loras = state.loras.filter { it.name.isNotBlank() },
+            loras = state.loras.filter { it.name.isNotBlank() }.map { it.sanitized() },
             seed = if (state.isRandomSeed) "" else state.seed.trim(),
             steps = state.steps.coerceAtLeast(1),
             cfg = state.effectiveCfg,
@@ -2069,7 +2262,7 @@ class StudioViewModel(
             shift = effectiveShift,
             guidance = effectiveGuidance,
             inputImageLocalPath = state.inputImageLocalPath,
-            denoise = state.denoise.coerceIn(0.05f, 1.0f),
+            denoise = state.denoise.sanitizeIn(0.05f, 1.0f, 0.75f),
             customTemplateId = if (state.mode == GenerationMode.CUSTOM_TEMPLATE) state.selectedTemplateId else null,
             customTemplateJson = if (state.mode == GenerationMode.CUSTOM_TEMPLATE) state.customTemplateJson else null,
             writeBackSeed = state.writeBackSeed,
@@ -2272,6 +2465,23 @@ class StudioViewModel(
     }
 
     companion object {
+        private const val TEMPLATE_VALIDATION_DEBOUNCE_MS = 220L
+
+        private val KNOWN_TEMPLATE_PLACEHOLDERS: List<String> = listOf(
+            ComfyWorkflowBuilder.PLACEHOLDER_POSITIVE,
+            ComfyWorkflowBuilder.PLACEHOLDER_NEGATIVE,
+            ComfyWorkflowBuilder.PLACEHOLDER_SEED,
+            ComfyWorkflowBuilder.PLACEHOLDER_WIDTH,
+            ComfyWorkflowBuilder.PLACEHOLDER_HEIGHT,
+            ComfyWorkflowBuilder.PLACEHOLDER_STEPS,
+            ComfyWorkflowBuilder.PLACEHOLDER_CFG,
+            ComfyWorkflowBuilder.PLACEHOLDER_BATCH_SIZE,
+            ComfyWorkflowBuilder.PLACEHOLDER_SAMPLER,
+            ComfyWorkflowBuilder.PLACEHOLDER_SCHEDULER,
+            ComfyWorkflowBuilder.PLACEHOLDER_IMAGE,
+            ComfyWorkflowBuilder.PLACEHOLDER_DENOISE,
+        )
+
         val ASPECT_RATIO_PRESETS: List<AspectRatioPreset> = listOf(
             AspectRatioPreset("1:1", 1024, 1024),
             AspectRatioPreset("3:4", 896, 1152),
@@ -2341,4 +2551,35 @@ class StudioViewModel(
             }
         }
     }
+}
+
+private fun Double.sanitizeIn(min: Double, max: Double, fallback: Double): Double =
+    takeIf { it.isFinite() }?.coerceIn(min, max) ?: fallback
+
+private fun Float.sanitizeIn(min: Float, max: Float, fallback: Float): Float =
+    takeIf { it.isFinite() }?.coerceIn(min, max) ?: fallback
+
+private fun LoraSpec.sanitized(): LoraSpec = copy(
+    strengthModel = strengthModel.sanitizeIn(-2.0f, 2.0f, 1.0f),
+    strengthClip = strengthClip.sanitizeIn(-2.0f, 2.0f, 1.0f),
+)
+
+private fun utf8ByteLength(text: String): Int {
+    var count = 0
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        val code = text[i].code
+        when {
+            code <= 0x7F -> count += 1
+            code <= 0x7FF -> count += 2
+            Character.isHighSurrogate(text[i]) && i + 1 < len && Character.isLowSurrogate(text[i + 1]) -> {
+                count += 4
+                i++
+            }
+            else -> count += 3
+        }
+        i++
+    }
+    return count
 }

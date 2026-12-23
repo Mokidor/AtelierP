@@ -199,7 +199,7 @@ fun AtelierNavHost(
                     },
                     onQuickGenerate = { promptId ->
                         studioViewModel.prefillFromPrompt(promptId, null)
-                        navigateToTopLevelTab(navController, AtelierRoutes.STUDIO)
+                        navigateToStudioForGeneration(navController)
                     },
                 )
             }
@@ -231,7 +231,7 @@ fun AtelierNavHost(
                     },
                     onCollectAndGenerate = { promptId ->
                         studioViewModel.prefillFromPrompt(promptId, null)
-                        navigateToTopLevelTab(navController, AtelierRoutes.STUDIO)
+                        navigateToStudioForGeneration(navController)
                     },
                 )
             }
@@ -270,7 +270,7 @@ fun AtelierNavHost(
                     },
                     onGenerateTxt2Img = { id ->
                         studioViewModel.prefillFromPrompt(id, null)
-                        navigateToTopLevelTab(navController, AtelierRoutes.STUDIO)
+                        navigateToStudioForGeneration(navController)
                     },
                     onOpenLightbox = { id, initialIndex ->
                         navController.navigate(AtelierRoutes.lightbox(id, initialIndex)) {
@@ -332,7 +332,7 @@ fun AtelierNavHost(
                     onNavigateBack = { navController.popBackStack() },
                     onImg2Img = { id, localImagePath ->
                         studioViewModel.prefillFromPrompt(id, localImagePath)
-                        navigateToTopLevelTab(navController, AtelierRoutes.STUDIO)
+                        navigateToStudioForGeneration(navController)
                     },
                 )
             }
@@ -340,6 +340,16 @@ fun AtelierNavHost(
     }
 
     AppUpdateDialogHost(viewModel = appUpdateViewModel)
+}
+
+private fun navigateToStudioForGeneration(navController: NavHostController) {
+    navController.navigate(AtelierRoutes.STUDIO) {
+        popUpTo(navController.graph.findStartDestination().id) {
+            saveState = false
+        }
+        launchSingleTop = true
+        restoreState = false
+    }
 }
 
 private fun navigateToTopLevelTab(navController: NavHostController, route: String) {

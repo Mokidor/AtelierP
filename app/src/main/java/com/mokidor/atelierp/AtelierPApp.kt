@@ -8,6 +8,7 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import com.mokidor.atelierp.data.local.CrashLogStore
 import com.mokidor.atelierp.data.network.AtelierHttpClientFactory
 import com.mokidor.atelierp.data.sync.ModelSyncWorkerDependencies
 import com.mokidor.atelierp.data.worker.GenerationNotificationHelper
@@ -22,6 +23,7 @@ class AtelierPApp : Application(), SingletonImageLoader.Factory {
         private set
 
     override fun onCreate() {
+        CrashLogStore.install(this)
         super.onCreate()
         appContainer = AppContainer(this)
         GenerationWorkerDependencies.init(appContainer)

@@ -1,5 +1,8 @@
 package com.mokidor.atelierp.ui.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,14 +18,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -39,6 +47,7 @@ import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -82,6 +91,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mokidor.atelierp.BuildConfig
+import com.mokidor.atelierp.data.local.CrashLogStore
 import com.mokidor.atelierp.domain.comfyui.NsfwContentDetector
 import com.mokidor.atelierp.domain.comfyui.OpenWeightsStandardCatalog
 import com.mokidor.atelierp.domain.model.AuthType
@@ -129,6 +139,14 @@ fun SettingsScreen(
 
     var showCatalogDialog by remember { mutableStateOf(false) }
     var showLicenseDialog by remember { mutableStateOf(false) }
+    var lastCrashLog by remember { mutableStateOf<String?>(null) }
+    var showCrashLogDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        lastCrashLog = withContext(Dispatchers.IO) {
+            CrashLogStore.readLastCrashLog(context)
+        }
+    }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -760,6 +778,46 @@ fun SettingsScreen(
                                     Text("协议摘要")
                                 }
                             }
+
+                            if (!lastCrashLog.isNullOrBlank()) {
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.BugReport,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Column {
+                                            Text(
+                                                text = "最近崩溃诊断日志",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            Text(
+                                                text = "仅记录设备与堆栈，不含任何密钥或提示词",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    TextButton(onClick = { showCrashLogDialog = true }) {
+                                        Text("查看日志")
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -847,6 +905,29 @@ fun SettingsScreen(
 
     if (showLicenseDialog) {
         LicenseDetailDialog(onDismiss = { showLicenseDialog = false })
+    }
+
+    val activeCrashLog = lastCrashLog
+    if (showCrashLogDialog && !activeCrashLog.isNullOrBlank()) {
+        CrashLogViewerDialog(
+            crashLog = activeCrashLog,
+            onCopy = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("AtelierP 崩溃诊断日志", activeCrashLog))
+                viewModel.postStatusMessage("已复制崩溃诊断日志（不含任何密钥与提示词）")
+            },
+            onClear = {
+                coroutineScope.launch {
+                    withContext(Dispatchers.IO) {
+                        CrashLogStore.clearLastCrashLog(context)
+                    }
+                    lastCrashLog = null
+                    showCrashLogDialog = false
+                    viewModel.postStatusMessage("已清除最近崩溃诊断日志")
+                }
+            },
+            onDismiss = { showCrashLogDialog = false },
+        )
     }
 }
 
@@ -1491,3 +1572,90 @@ private fun CapabilityBadge(label: String) {
         )
     }
 }
+
+@Composable
+private fun CrashLogViewerDialog(
+    crashLog: String,
+    onCopy: () -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var copied by remember(crashLog) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "最近崩溃诊断日志",
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "仅记录崩溃时间、应用版本、设备系统与异常堆栈（上限 16 KB），严格不含任何密钥、Token 或提示词。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = crashLog,
+                                style = AtelierPMonoTextStyle,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                softWrap = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+                if (copied) {
+                    Text(
+                        text = "已复制到剪贴板",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onCopy()
+                    copied = true
+                },
+            ) {
+                Text("复制日志")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onClear) {
+                    Text(
+                        text = "清除",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("关闭")
+                }
+            }
+        },
+    )
+}
+

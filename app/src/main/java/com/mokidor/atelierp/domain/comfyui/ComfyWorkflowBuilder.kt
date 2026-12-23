@@ -172,7 +172,7 @@ object ComfyWorkflowBuilder {
         modelRef = g.link(
             g.addNode("ModelSamplingAuraFlow") {
                 put("model", modelRef)
-                put("shift", (request.shift ?: DEFAULT_Z_IMAGE_SHIFT).toDouble())
+                put("shift", (request.shift?.takeIf { it.isFinite() } ?: DEFAULT_Z_IMAGE_SHIFT).toDouble())
             },
             0,
         )
@@ -252,7 +252,7 @@ object ComfyWorkflowBuilder {
         modelRef = chained.first
         clipRef = chained.second
 
-        request.shift?.let { shiftVal ->
+        request.shift?.takeIf { it.isFinite() }?.let { shiftVal ->
             modelRef = g.link(
                 g.addNode("ModelSamplingAuraFlow") {
                     put("model", modelRef)
@@ -272,7 +272,7 @@ object ComfyWorkflowBuilder {
         val positiveRef = g.link(
             g.addNode("FluxGuidance") {
                 put("conditioning", posEncodedRef)
-                put("guidance", (request.guidance ?: DEFAULT_FLUX_GUIDANCE).toDouble())
+                put("guidance", (request.guidance?.takeIf { it.isFinite() } ?: DEFAULT_FLUX_GUIDANCE).toDouble())
             },
             0,
         )
@@ -298,7 +298,7 @@ object ComfyWorkflowBuilder {
                 put("latent_image", latentRef)
                 put("seed", numericLiteral(actualSeed))
                 put("steps", request.steps.coerceAtLeast(1))
-                put("cfg", request.cfg)
+                put("cfg", finiteDouble(request.cfg, 1.0))
                 put("sampler_name", request.sampler)
                 put("scheduler", request.scheduler)
                 put("denoise", effectiveDenoise)
@@ -376,7 +376,7 @@ object ComfyWorkflowBuilder {
                 put("latent_image", latentRef)
                 put("seed", numericLiteral(actualSeed))
                 put("steps", request.steps.coerceAtLeast(1))
-                put("cfg", request.cfg)
+                put("cfg", finiteDouble(request.cfg, 7.0))
                 put("sampler_name", request.sampler)
                 put("scheduler", request.scheduler)
                 put("denoise", effectiveDenoise)
@@ -438,7 +438,7 @@ object ComfyWorkflowBuilder {
         modelRef = chained.first
         clipRef = chained.second
 
-        request.shift?.let { shiftVal ->
+        request.shift?.takeIf { it.isFinite() }?.let { shiftVal ->
             modelRef = g.link(
                 g.addNode("ModelSamplingAuraFlow") {
                     put("model", modelRef)
@@ -456,11 +456,12 @@ object ComfyWorkflowBuilder {
             0,
         )
 
-        val positiveRef = if (request.guidance != null) {
+        val validGuidance = request.guidance?.takeIf { it.isFinite() }
+        val positiveRef = if (validGuidance != null) {
             g.link(
                 g.addNode("FluxGuidance") {
                     put("conditioning", posEncodedRef)
-                    put("guidance", request.guidance.toDouble())
+                    put("guidance", validGuidance.toDouble())
                 },
                 0,
             )
@@ -500,7 +501,7 @@ object ComfyWorkflowBuilder {
                 put("latent_image", latentRef)
                 put("seed", numericLiteral(actualSeed))
                 put("steps", request.steps.coerceAtLeast(1))
-                put("cfg", request.cfg)
+                put("cfg", finiteDouble(request.cfg, 1.0))
                 put("sampler_name", request.sampler)
                 put("scheduler", request.scheduler)
                 put("denoise", effectiveDenoise)
@@ -522,6 +523,26 @@ object ComfyWorkflowBuilder {
             throw AppError.InvalidWorkflowJson(details = "自定义模板内容为空")
         }
 
+        if (!rawTemplate.contains("{{")) {
+            val parsed = try {
+                strictJson.parseToJsonElement(rawTemplate)
+            } catch (e: Exception) {
+                throw AppError.InvalidWorkflowJson(
+                    details = e.message?.take(160).orEmpty(),
+                    cause = e,
+                )
+            }
+            val rootObj = parsed as? JsonObject
+                ?: throw AppError.InvalidWorkflowJson(details = "根节点必须是 JSON 对象（以节点 ID 为键）")
+            if (isUiWorkflowObject(rootObj)) {
+                throw AppError.UiWorkflowFormatError()
+            }
+            if (rootObj.isEmpty()) {
+                throw AppError.InvalidWorkflowJson(details = "工作流模板不包含任何节点")
+            }
+            return rootObj
+        }
+
         // Fast-check when raw template is already parseable JSON to catch UI format immediately.
         runCatching { strictJson.parseToJsonElement(rawTemplate) }.getOrNull()?.let { preParsed ->
             if (preParsed is JsonObject && isUiWorkflowObject(preParsed)) {
@@ -537,6 +558,7 @@ object ComfyWorkflowBuilder {
             PLACEHOLDER_IMAGE to request.uploadedImageName.orEmpty(),
         )
 
+        val safeDenoise = finiteDouble(request.denoise.toDouble(), 1.0).coerceIn(0.0, 1.0)
         val numericValues = mapOf(
             PLACEHOLDER_SEED to actualSeed,
             PLACEHOLDER_WIDTH to request.width.toString(),
@@ -544,7 +566,7 @@ object ComfyWorkflowBuilder {
             PLACEHOLDER_STEPS to request.steps.coerceAtLeast(1).toString(),
             PLACEHOLDER_CFG to formatJsonDouble(request.cfg),
             PLACEHOLDER_BATCH_SIZE to request.batchSize.coerceAtLeast(1).toString(),
-            PLACEHOLDER_DENOISE to formatJsonDouble(request.denoise.toDouble().coerceIn(0.0, 1.0)),
+            PLACEHOLDER_DENOISE to formatJsonDouble(safeDenoise),
         )
 
         val substituted = substitutePlaceholdersJsonAware(
@@ -700,8 +722,8 @@ object ComfyWorkflowBuilder {
                 put("model", modelRef)
                 put("clip", clipRef)
                 put("lora_name", name)
-                put("strength_model", lora.strengthModel.toDouble())
-                put("strength_clip", lora.strengthClip.toDouble())
+                put("strength_model", finiteDouble(lora.strengthModel.toDouble(), 1.0))
+                put("strength_clip", finiteDouble(lora.strengthClip.toDouble(), 1.0))
             }
             modelRef = g.link(nodeId, 0)
             clipRef = g.link(nodeId, 1)
@@ -721,7 +743,7 @@ object ComfyWorkflowBuilder {
             val nodeId = g.addNode("LoraLoaderModelOnly") {
                 put("model", modelRef)
                 put("lora_name", name)
-                put("strength_model", lora.strengthModel.toDouble())
+                put("strength_model", finiteDouble(lora.strengthModel.toDouble(), 1.0))
             }
             modelRef = g.link(nodeId, 0)
         }
@@ -755,7 +777,7 @@ object ComfyWorkflowBuilder {
             } else {
                 g.link(encodeId, 0)
             }
-            latentRef to request.denoise.toDouble().coerceIn(0.0, 1.0)
+            latentRef to finiteDouble(request.denoise.toDouble(), 1.0).coerceIn(0.0, 1.0)
         } else {
             val nodeClass = if (useSd3Latent) "EmptySD3LatentImage" else "EmptyLatentImage"
             val emptyId = g.addNode(nodeClass) {
@@ -788,10 +810,11 @@ object ComfyWorkflowBuilder {
     private fun numericLiteral(rawNumber: String): JsonElement =
         strictJson.parseToJsonElement(rawNumber)
 
-    private fun formatJsonDouble(value: Double): String {
-        val safe = if (value.isFinite()) value else 1.0
-        return safe.toString()
-    }
+    private fun finiteDouble(value: Double, fallback: Double): Double =
+        if (value.isFinite()) value else fallback
+
+    private fun formatJsonDouble(value: Double): String =
+        finiteDouble(value, 1.0).toString()
 
     private class GraphBuilder {
         private var nextId = 1

@@ -160,14 +160,21 @@ private val EditableLoraRowListSaver: Saver<SnapshotStateList<EditableLoraRow>, 
     },
 )
 
-private val PromptResourceListSaver: Saver<List<PromptResource>, String> = Saver(
+private const val MAX_SAVEABLE_RESOURCES_JSON_CHARS = 32_768
+
+private val PromptResourceListSaver: Saver<List<PromptResource>?, String> = Saver(
     save = { list ->
-        runCatching {
-            editorSaveableJson.encodeToString(
-                ListSerializer(PromptResource.serializer()),
-                list,
-            )
-        }.getOrDefault("[]")
+        if (list == null) {
+            null
+        } else {
+            val encoded = runCatching {
+                editorSaveableJson.encodeToString(
+                    ListSerializer(PromptResource.serializer()),
+                    list,
+                )
+            }.getOrNull()
+            encoded?.takeIf { it.length <= MAX_SAVEABLE_RESOURCES_JSON_CHARS }
+        }
     },
     restore = { rawJson ->
         runCatching {
@@ -175,7 +182,7 @@ private val PromptResourceListSaver: Saver<List<PromptResource>, String> = Saver
                 ListSerializer(PromptResource.serializer()),
                 rawJson,
             )
-        }.getOrDefault(emptyList())
+        }.getOrNull()
     },
 )
 
@@ -232,6 +239,7 @@ fun PromptEditorScreen(
 
     val isEditMode = !promptId.isNullOrBlank()
     var isInitialized by rememberSaveable(promptId) { mutableStateOf(!isEditMode) }
+    var hasRehydratedNonSaveables by remember(promptId) { mutableStateOf(!isEditMode) }
     var hasScannedPrefill by rememberSaveable(promptId) { mutableStateOf(false) }
     var existingEntry by remember(promptId) { mutableStateOf<PromptEntry?>(null) }
 
@@ -277,10 +285,14 @@ fun PromptEditorScreen(
     var heightText by rememberSaveable(promptId) { mutableStateOf(prefill?.height?.toString().orEmpty()) }
     var sourceUrl by rememberSaveable(promptId) { mutableStateOf(prefill?.sourceUrl.orEmpty()) }
     var notes by rememberSaveable(promptId) { mutableStateOf(prefill?.notes.orEmpty()) }
-    var workflowApiJson by rememberSaveable(promptId) { mutableStateOf(prefill?.workflowApiJson) }
-    var workflowUiJson by rememberSaveable(promptId) { mutableStateOf(prefill?.workflowUiJson) }
+    // Keep large workflow JSON payloads in memory only (never in Android's 1 MB onSaveInstanceState Bundle).
+    // Edit mode cleanly re-hydrates them from DB / existingPromptState after process recreation.
+    var workflowApiJson by remember(promptId) { mutableStateOf(prefill?.workflowApiJson) }
+    var workflowUiJson by remember(promptId) { mutableStateOf(prefill?.workflowUiJson) }
     var resources by rememberSaveable(promptId, stateSaver = PromptResourceListSaver) {
-        mutableStateOf(prefill?.resources.orEmpty())
+        mutableStateOf<List<PromptResource>?>(
+            if (isEditMode) prefill?.resources else prefill?.resources.orEmpty(),
+        )
     }
     var isNsfw by rememberSaveable(promptId) { mutableStateOf(prefill?.isNsfw ?: false) }
 
@@ -346,10 +358,11 @@ fun PromptEditorScreen(
             workflowUiJson = meta.workflowUiJson
         }
         if (meta.resources.isNotEmpty()) {
+            val currentResources = resources.orEmpty()
             resources = if (overwriteExisting) {
-                MetaResourceExtractor.mergeResources(meta.resources + resources)
+                MetaResourceExtractor.mergeResources(meta.resources + currentResources)
             } else {
-                MetaResourceExtractor.mergeResources(resources + meta.resources)
+                MetaResourceExtractor.mergeResources(currentResources + meta.resources)
             }
         }
         if (title.isBlank() && meta.positivePrompt.isNotBlank()) {
@@ -393,6 +406,8 @@ fun PromptEditorScreen(
 
     // Load existing prompt metadata in Edit mode; only populate editable fields on first load so
     // unsaved drafts restored via rememberSaveable survive rotation / theme switches intact.
+    // Non-saveable large fields (workflowApiJson, workflowUiJson, and oversized resources) are
+    // re-hydrated cleanly from DB without overwriting user edits after process recreation.
     LaunchedEffect(promptId) {
         if (!promptId.isNullOrBlank()) {
             val loaded = viewModel.loadPrompt(promptId)
@@ -429,9 +444,29 @@ fun PromptEditorScreen(
                     workflowUiJson = p.workflowUiJson
                     resources = p.resources
                     isNsfw = p.isNsfw
+                } else if (!hasRehydratedNonSaveables) {
+                    if (workflowApiJson == null) workflowApiJson = p.workflowApiJson
+                    if (workflowUiJson == null) workflowUiJson = p.workflowUiJson
+                    if (resources == null) resources = p.resources
                 }
             }
+            hasRehydratedNonSaveables = true
             isInitialized = true
+        }
+    }
+
+    // Re-hydrate non-saveable large fields immediately from live existingPromptState after process
+    // recreation in Edit mode, leaving all user-edited saveable form fields untouched.
+    LaunchedEffect(existingPromptState?.prompt, isInitialized) {
+        val persisted = existingPromptState?.prompt ?: return@LaunchedEffect
+        if (existingEntry == null) {
+            existingEntry = persisted
+        }
+        if (isEditMode && isInitialized && !hasRehydratedNonSaveables) {
+            if (workflowApiJson == null) workflowApiJson = persisted.workflowApiJson
+            if (workflowUiJson == null) workflowUiJson = persisted.workflowUiJson
+            if (resources == null) resources = persisted.resources
+            hasRehydratedNonSaveables = true
         }
     }
 
@@ -501,12 +536,27 @@ fun PromptEditorScreen(
         val parsedLoras = loraRows.mapNotNull { row ->
             val name = row.name.trim()
             if (name.isEmpty()) return@mapNotNull null
-            val mWeight = row.strengthModelText.trim().toFloatOrNull() ?: 1.0f
-            val cWeight = row.strengthClipText.trim().toFloatOrNull() ?: mWeight
+            val mWeight = row.strengthModelText.trim().toFloatOrNull()?.takeIf { it.isFinite() } ?: 1.0f
+            val cWeight = row.strengthClipText.trim().toFloatOrNull()?.takeIf { it.isFinite() } ?: mWeight
             LoraSpec(name = name, strengthModel = mWeight, strengthClip = cWeight)
         }
 
-        val base = existingEntry
+        val base = existingEntry ?: existingPromptState?.prompt
+        val resolvedWorkflowApiJson = workflowApiJson ?: if (isEditMode && !hasRehydratedNonSaveables) {
+            base?.workflowApiJson
+        } else {
+            null
+        }
+        val resolvedWorkflowUiJson = workflowUiJson ?: if (isEditMode && !hasRehydratedNonSaveables) {
+            base?.workflowUiJson
+        } else {
+            null
+        }
+        val resolvedResources = resources ?: if (isEditMode) {
+            base?.resources.orEmpty()
+        } else {
+            emptyList()
+        }
         val entry = PromptEntry(
             id = base?.id ?: promptId.orEmpty(),
             title = title.trim(),
@@ -517,7 +567,7 @@ fun PromptEditorScreen(
             loras = parsedLoras,
             seed = seed.trim(),
             steps = stepsText.trim().toIntOrNull(),
-            cfg = cfgText.trim().toDoubleOrNull(),
+            cfg = cfgText.trim().toDoubleOrNull()?.takeIf { it.isFinite() },
             sampler = sampler.trim(),
             scheduler = scheduler.trim(),
             width = widthText.trim().toIntOrNull(),
@@ -527,9 +577,9 @@ fun PromptEditorScreen(
             coverImageId = existingPromptState?.prompt?.coverImageId ?: base?.coverImageId,
             createdAt = base?.createdAt ?: existingPromptState?.prompt?.createdAt ?: 0L,
             updatedAt = System.currentTimeMillis(),
-            workflowApiJson = workflowApiJson?.takeIf { it.isNotBlank() },
-            workflowUiJson = workflowUiJson?.takeIf { it.isNotBlank() },
-            resources = resources,
+            workflowApiJson = resolvedWorkflowApiJson?.takeIf { it.isNotBlank() },
+            workflowUiJson = resolvedWorkflowUiJson?.takeIf { it.isNotBlank() },
+            resources = resolvedResources,
             isNsfw = isNsfw,
         )
 
@@ -559,6 +609,7 @@ fun PromptEditorScreen(
     }
 
     val isSavingOrChecking = libraryUiState.isBusy || isCheckingDuplicate
+    val isReadyToSave = isInitialized && (!isEditMode || hasRehydratedNonSaveables)
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -597,7 +648,7 @@ fun PromptEditorScreen(
                     }
                     Button(
                         onClick = ::performSave,
-                        enabled = isInitialized && !isSavingOrChecking,
+                        enabled = isReadyToSave && !isSavingOrChecking,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         modifier = Modifier.padding(end = 8.dp),
                     ) {
@@ -720,8 +771,9 @@ fun PromptEditorScreen(
                         )
                     }
 
+                    val currentResources = resources.orEmpty()
                     val hasStoredWorkflow = !workflowApiJson.isNullOrBlank() || !workflowUiJson.isNullOrBlank()
-                    if (hasStoredWorkflow || resources.isNotEmpty()) {
+                    if (hasStoredWorkflow || currentResources.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Surface(
                             shape = MaterialTheme.shapes.small,
@@ -744,7 +796,7 @@ fun PromptEditorScreen(
                                 val statusItems = buildList {
                                     if (!workflowApiJson.isNullOrBlank()) add("API 工作流")
                                     if (!workflowUiJson.isNullOrBlank()) add("UI 工作流")
-                                    if (resources.isNotEmpty()) add("${resources.size} 个关联资源")
+                                    if (currentResources.isNotEmpty()) add("${currentResources.size} 个关联资源")
                                 }
                                 Text(
                                     text = "已保留：${statusItems.joinToString(" · ")}（保存时自动保留）",
@@ -1219,7 +1271,7 @@ fun PromptEditorScreen(
                 // Bottom Save CTA
                 Button(
                     onClick = ::performSave,
-                    enabled = !isSavingOrChecking,
+                    enabled = isReadyToSave && !isSavingOrChecking,
                     shape = MaterialTheme.shapes.medium,
                     contentPadding = PaddingValues(vertical = 14.dp),
                     modifier = Modifier.fillMaxWidth(),

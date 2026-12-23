@@ -234,4 +234,99 @@ class MetaResourceExtractorTest {
         assertTrue(parsed.loras.any { it.name == "ink_style" })
         assertTrue(parsed.loras.any { it.name == "moonlight" })
     }
+
+    @Test
+    fun `rejects NaN and Infinity strings in ComfyPromptGraphParser cfg and LoRA strengths and MetaResourceExtractor weights`() {
+        val nanApiGraph = """
+            {
+              "1": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "base.safetensors" } },
+              "2": {
+                "class_type": "LoraLoader",
+                "inputs": {
+                  "model": ["1", 0],
+                  "clip": ["1", 1],
+                  "lora_name": "nan_lora.safetensors",
+                  "strength_model": "NaN",
+                  "strength_clip": "Infinity"
+                }
+              },
+              "3": {
+                "class_type": "Power Lora Loader (rgthree)",
+                "inputs": {
+                  "model": ["2", 0],
+                  "lora_1": { "on": true, "lora": "inf_rgthree.safetensors", "strength": "-Infinity", "strengthTwo": "NaN" }
+                }
+              },
+              "4": { "class_type": "CLIPTextEncode", "inputs": { "text": "test prompt", "clip": ["2", 1] } },
+              "5": {
+                "class_type": "KSampler",
+                "inputs": {
+                  "model": ["3", 0],
+                  "positive": ["4", 0],
+                  "seed": 42,
+                  "steps": "NaN",
+                  "cfg": "NaN",
+                  "sampler_name": "euler",
+                  "scheduler": "normal"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsedApi = ComfyPromptGraphParser.parsePromptJson(nanApiGraph)
+        assertNotNull(parsedApi)
+        parsedApi!!
+        assertEquals(null, parsedApi.cfg)
+        assertEquals(null, parsedApi.steps)
+        assertEquals(2, parsedApi.loras.size)
+        for (lora in parsedApi.loras) {
+            assertTrue("strengthModel must be finite for ${lora.name}", lora.strengthModel.isFinite())
+            assertTrue("strengthClip must be finite for ${lora.name}", lora.strengthClip.isFinite())
+            assertEquals(1.0f, lora.strengthModel, 0.0001f)
+            assertEquals(1.0f, lora.strengthClip, 0.0001f)
+        }
+
+        val nanUiWorkflow = """
+            {
+              "nodes": [
+                { "id": 1, "type": "LoraLoader", "widgets_values": ["ui_nan.safetensors", "NaN", "Infinity"] },
+                { "id": 2, "type": "KSampler", "widgets_values": [1234, "fixed", 20, "Infinity", "euler", "normal", 1] }
+              ],
+              "links": []
+            }
+        """.trimIndent()
+        val parsedUi = ComfyPromptGraphParser.parseWorkflowJson(nanUiWorkflow)
+        assertNotNull(parsedUi)
+        parsedUi!!
+        assertEquals(null, parsedUi.cfg)
+        assertEquals(1, parsedUi.loras.size)
+        assertEquals(1.0f, parsedUi.loras.single().strengthModel, 0.0001f)
+        assertEquals(1.0f, parsedUi.loras.single().strengthClip, 0.0001f)
+
+        val nanMeta = Json.parseToJsonElement(
+            """
+            {
+              "civitaiResources": [
+                { "type": "lora", "modelVersionId": 1001, "modelName": "nan_civitai", "weight": "NaN" },
+                { "type": "lora", "modelVersionId": 1002, "modelName": "inf_civitai", "weight": "Infinity" }
+              ],
+              "additionalResources": [
+                { "name": "neg_inf_add.safetensors", "type": "lora", "strength": "-Infinity" }
+              ],
+              "Lora_0 Model name": "nan_meta_key.safetensors",
+              "Lora_0 Strength model": "NaN"
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val resources = MetaResourceExtractor.extractAll(nanMeta)
+        assertEquals(4, resources.size)
+        for (res in resources) {
+            assertTrue(
+                "Resource ${res.name} weight must be null or finite, got ${res.weight}",
+                res.weight == null || res.weight!!.isFinite(),
+            )
+            assertEquals(null, res.weight)
+        }
+    }
 }
