@@ -28,6 +28,7 @@ import com.mokidor.atelierp.ui.settings.SettingsViewModel
 import com.mokidor.atelierp.ui.studio.StudioViewModel
 import com.mokidor.atelierp.ui.theme.AtelierPTheme
 import com.mokidor.atelierp.ui.theme.ThemeMode
+import com.mokidor.atelierp.ui.update.AppUpdateViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
@@ -46,6 +47,9 @@ class MainActivity : ComponentActivity() {
     }
     private val settingsViewModel: SettingsViewModel by viewModels {
         appContainer.settingsViewModelFactory
+    }
+    private val appUpdateViewModel: AppUpdateViewModel by viewModels {
+        appContainer.appUpdateViewModelFactory
     }
 
     private val pendingOpenPromptId = MutableStateFlow<String?>(null)
@@ -102,6 +106,7 @@ class MainActivity : ComponentActivity() {
                     studioViewModel = studioViewModel,
                     discoverViewModel = discoverViewModel,
                     settingsViewModel = settingsViewModel,
+                    appUpdateViewModel = appUpdateViewModel,
                     themeMode = themeMode,
                     dynamicColor = dynamicColor,
                     globalPrivacyBlur = globalPrivacyBlur,

@@ -3,9 +3,13 @@ package com.mokidor.atelierp.ui.library
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,16 +43,20 @@ import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FilterAltOff
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -59,6 +67,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -86,9 +95,11 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -119,11 +130,21 @@ fun LibraryScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val focusManager = LocalFocusManager.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var pendingSingleDelete by remember { mutableStateOf<PromptSummaryWithImages?>(null) }
+
+    BackHandler(enabled = uiState.isSelectionMode) {
+        viewModel.exitSelectionMode()
+    }
 
     LaunchedEffect(uiState.userMessage) {
         val msg = uiState.userMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.clearMessage()
+    }
+
+    val allVisibleSelected = remember(uiState.prompts, uiState.selectedPromptIds) {
+        uiState.prompts.isNotEmpty() && uiState.prompts.all { it.prompt.id in uiState.selectedPromptIds }
     }
 
     Scaffold(
@@ -132,120 +153,190 @@ fun LibraryScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "提示词库",
-                            style = MaterialTheme.typography.headlineSmall,
-                        )
-                        if (uiState.totalCount > 0) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ) {
-                                val countLabel = if (uiState.hasActiveFilters) {
-                                    "${uiState.prompts.size}/${uiState.totalCount}"
-                                } else {
-                                    "${uiState.totalCount}"
-                                }
-                                Text(
-                                    text = countLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                )
-                            }
+            if (uiState.isSelectionMode) {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = viewModel::exitSelectionMode) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "退出多选",
+                            )
                         }
-                    }
-                },
-                actions = {
-                    IconButton(onClick = viewModel::toggleHideNsfw) {
-                        if (uiState.hideNsfw) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Shield,
-                                        contentDescription = "关闭 NSFW 隐藏开关（当前安全模式已开启）",
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(19.dp),
+                    },
+                    title = {
+                        Text(
+                            text = "已选 ${uiState.selectedPromptIds.size} 项",
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    actions = {
+                        TextButton(
+                            onClick = {
+                                if (allVisibleSelected) {
+                                    viewModel.clearSelection()
+                                } else {
+                                    viewModel.selectAllVisible()
+                                }
+                            },
+                            enabled = uiState.prompts.isNotEmpty() && !uiState.isBusy,
+                        ) {
+                            Text(if (allVisibleSelected) "取消全选" else "全选")
+                        }
+                        TextButton(
+                            onClick = { showBatchDeleteConfirm = true },
+                            enabled = uiState.selectedPromptIds.isNotEmpty() && !uiState.isBusy,
+                        ) {
+                            val tint = if (uiState.selectedPromptIds.isNotEmpty() && !uiState.isBusy) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = tint,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "批量删除",
+                                color = tint,
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ),
+                )
+            } else {
+                TopAppBar(
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "提示词库",
+                                style = MaterialTheme.typography.headlineSmall,
+                            )
+                            if (uiState.totalCount > 0) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                ) {
+                                    val countLabel = if (uiState.hasActiveFilters) {
+                                        "${uiState.prompts.size}/${uiState.totalCount}"
+                                    } else {
+                                        "${uiState.totalCount}"
+                                    }
+                                    Text(
+                                        text = countLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                     )
                                 }
                             }
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Visibility,
-                                contentDescription = "开启 NSFW 隐藏开关",
-                            )
                         }
-                    }
-
-                    Box {
-                        IconButton(onClick = { sortMenuExpanded = true }) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Sort,
-                                contentDescription = "排序方式",
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = sortMenuExpanded,
-                            onDismissRequest = { sortMenuExpanded = false },
-                        ) {
-                            PromptSortOrder.entries.forEach { order ->
-                                val selected = uiState.sortOrder == order
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = sortOrderLabel(order),
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        )
-                                    },
-                                    trailingIcon = if (selected) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                            )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    onClick = {
-                                        viewModel.onSortOrderChange(order)
-                                        sortMenuExpanded = false
-                                    },
+                    },
+                    actions = {
+                        if (uiState.totalCount > 0) {
+                            IconButton(onClick = { viewModel.enterSelectionMode() }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Checklist,
+                                    contentDescription = "多选",
                                 )
                             }
                         }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                ),
-            )
+
+                        IconButton(onClick = viewModel::toggleHideNsfw) {
+                            if (uiState.hideNsfw) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Shield,
+                                            contentDescription = "关闭 NSFW 隐藏开关（当前安全模式已开启）",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                }
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Visibility,
+                                    contentDescription = "开启 NSFW 隐藏开关",
+                                )
+                            }
+                        }
+
+                        Box {
+                            IconButton(onClick = { sortMenuExpanded = true }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Sort,
+                                    contentDescription = "排序方式",
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = sortMenuExpanded,
+                                onDismissRequest = { sortMenuExpanded = false },
+                            ) {
+                                PromptSortOrder.entries.forEach { order ->
+                                    val selected = uiState.sortOrder == order
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = sortOrderLabel(order),
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            viewModel.onSortOrderChange(order)
+                                            sortMenuExpanded = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
+                )
+            }
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = onCreatePrompt,
-                icon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                    )
-                },
-                text = { Text("新建提示词") },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-            )
+            if (!uiState.isSelectionMode) {
+                ExtendedFloatingActionButton(
+                    onClick = onCreatePrompt,
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                        )
+                    },
+                    text = { Text("新建提示词") },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                )
+            }
         },
     ) { innerPadding ->
         Column(
@@ -380,17 +471,81 @@ fun LibraryScreen(
                             items = uiState.prompts,
                             key = { it.prompt.id },
                         ) { item ->
+                            val isSelected = item.prompt.id in uiState.selectedPromptIds
                             PromptLibraryCard(
                                 item = item,
                                 privacyBlurEnabled = privacyBlurEnabled,
+                                isSelectionMode = uiState.isSelectionMode,
+                                isSelected = isSelected,
                                 onClick = { onPromptClick(item.prompt.id) },
+                                onLongClick = { viewModel.enterSelectionMode(item.prompt.id) },
+                                onToggleSelect = { viewModel.toggleSelection(item.prompt.id) },
                                 onQuickGenerate = { onQuickGenerate(item.prompt.id) },
+                                onRequestDelete = { pendingSingleDelete = item },
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showBatchDeleteConfirm && uiState.selectedPromptIds.isNotEmpty()) {
+        val count = uiState.selectedPromptIds.size
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            title = { Text("确认批量删除 $count 项？") },
+            text = {
+                Text("删除所选 $count 个提示词后将无法恢复，关联的本地图片文件也会一并清理（被其他条目引用的图片除外）。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showBatchDeleteConfirm = false
+                        viewModel.deleteSelectedPrompts()
+                    },
+                ) {
+                    Text(
+                        text = "确认批量删除",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    pendingSingleDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingSingleDelete = null },
+            title = { Text("确认删除提示词？") },
+            text = {
+                Text("删除「${target.prompt.title.ifBlank { "未命名提示词" }}」后将无法恢复，关联的本地图片文件也会一并清理。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = target.prompt.id
+                        pendingSingleDelete = null
+                        viewModel.deletePrompt(id)
+                    },
+                ) {
+                    Text(
+                        text = "确认删除",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSingleDelete = null }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 
@@ -599,27 +754,59 @@ private fun LibraryFilterRow(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun PromptLibraryCard(
     item: PromptSummaryWithImages,
     privacyBlurEnabled: Boolean,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onToggleSelect: () -> Unit,
     onQuickGenerate: () -> Unit,
+    onRequestDelete: () -> Unit,
 ) {
     val prompt = item.prompt
     val cover = item.coverImage
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
 
     Card(
-        onClick = onClick,
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
         ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = Modifier.fillMaxWidth(),
+        border = if (isSelected) {
+            BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+        },
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 3.dp else 1.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .combinedClickable(
+                onClick = {
+                    if (isSelectionMode) {
+                        onToggleSelect()
+                    } else {
+                        onClick()
+                    }
+                },
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (isSelectionMode) {
+                        onToggleSelect()
+                    } else {
+                        onLongClick()
+                    }
+                },
+            ),
     ) {
         if (cover != null) {
             val ratio = if (cover.width > 0 && cover.height > 0) {
@@ -678,6 +865,14 @@ private fun PromptLibraryCard(
                     }
                 }
 
+                if (isSelected) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+                    )
+                }
+
                 // Bottom gradient scrim for crisp action icon legibility
                 Box(
                     modifier = Modifier
@@ -691,8 +886,16 @@ private fun PromptLibraryCard(
                         ),
                 )
 
-                // Top-start workflow badge over cover image
-                if (item.hasWorkflow) {
+                // Top-start: selection check badge in multi-select mode, or workflow badge in normal mode
+                if (isSelectionMode) {
+                    SelectionCheckBadge(
+                        isSelected = isSelected,
+                        onCoverImage = true,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp),
+                    )
+                } else if (item.hasWorkflow) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
@@ -749,25 +952,27 @@ private fun PromptLibraryCard(
                     }
                 }
 
-                // Quick generate button
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    shadowElevation = 2.dp,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onQuickGenerate),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "快捷生图",
-                            modifier = Modifier.size(17.dp),
-                        )
+                // Quick generate button (hidden during multi-select to prevent accidental navigation)
+                if (!isSelectionMode) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onQuickGenerate),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = "快捷生图",
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -779,6 +984,10 @@ private fun PromptLibraryCard(
                 hasWorkflow = false, // Already displayed as top-start overlay badge
                 resourceCount = item.resourceCount,
                 isNsfw = prompt.isNsfw,
+                showOverflowMenu = !isSelectionMode,
+                onQuickGenerate = onQuickGenerate,
+                onEnterSelection = onLongClick,
+                onRequestDelete = onRequestDelete,
             )
         } else {
             // Editorial typography card for prompts without cover images
@@ -810,6 +1019,7 @@ private fun PromptLibraryCard(
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f),
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
@@ -829,20 +1039,37 @@ private fun PromptLibraryCard(
                                 NsfwMicroBadge()
                             }
                         }
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onQuickGenerate),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
-                                    contentDescription = "快捷生图",
-                                    modifier = Modifier.size(15.dp),
+                        if (isSelectionMode) {
+                            SelectionCheckBadge(
+                                isSelected = isSelected,
+                                onCoverImage = false,
+                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .clickable(onClick = onQuickGenerate),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.AutoAwesome,
+                                            contentDescription = "快捷生图",
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
+                                }
+                                CardOverflowMenuButton(
+                                    onQuickGenerate = onQuickGenerate,
+                                    onEnterSelection = onLongClick,
+                                    onRequestDelete = onRequestDelete,
                                 )
                             }
                         }
@@ -899,6 +1126,116 @@ private fun PromptLibraryCard(
     }
 }
 
+@Composable
+private fun SelectionCheckBadge(
+    isSelected: Boolean,
+    onCoverImage: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val bgColor = when {
+        isSelected -> MaterialTheme.colorScheme.primary
+        onCoverImage -> Color.Black.copy(alpha = 0.52f)
+        else -> MaterialTheme.colorScheme.surfaceContainerHighest
+    }
+    val borderColor = when {
+        isSelected -> MaterialTheme.colorScheme.primary
+        onCoverImage -> Color.White.copy(alpha = 0.9f)
+        else -> MaterialTheme.colorScheme.outline
+    }
+    Box(
+        modifier = modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .background(bgColor)
+            .border(width = 1.5.dp, color = borderColor, shape = CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (isSelected) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "已选中",
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CardOverflowMenuButton(
+    onQuickGenerate: () -> Unit,
+    onEnterSelection: () -> Unit,
+    onRequestDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        IconButton(
+            onClick = { expanded = true },
+            modifier = Modifier.size(28.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MoreVert,
+                contentDescription = "卡片操作",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            DropdownMenuItem(
+                text = { Text("去生图") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onQuickGenerate()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("多选管理") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Checklist,
+                        contentDescription = null,
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onEnterSelection()
+                },
+            )
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "删除",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onRequestDelete()
+                },
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CardMetaFooter(
@@ -908,21 +1245,41 @@ private fun CardMetaFooter(
     hasWorkflow: Boolean,
     resourceCount: Int,
     isNsfw: Boolean,
+    showOverflowMenu: Boolean,
+    onQuickGenerate: () -> Unit,
+    onEnterSelection: () -> Unit,
+    onRequestDelete: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            text = title.ifBlank { "未命名提示词" },
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title.ifBlank { "未命名提示词" },
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(top = 2.dp),
+            )
+            if (showOverflowMenu) {
+                CardOverflowMenuButton(
+                    onQuickGenerate = onQuickGenerate,
+                    onEnterSelection = onEnterSelection,
+                    onRequestDelete = onRequestDelete,
+                )
+            }
+        }
 
         if (baseModel.isNotBlank() || hasWorkflow || resourceCount > 0 || isNsfw) {
             FlowRow(

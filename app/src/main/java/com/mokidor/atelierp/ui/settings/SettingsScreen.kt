@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Download
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -47,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -73,13 +77,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mokidor.atelierp.BuildConfig
 import com.mokidor.atelierp.domain.comfyui.NsfwContentDetector
+import com.mokidor.atelierp.domain.comfyui.OpenWeightsStandardCatalog
 import com.mokidor.atelierp.domain.model.AuthType
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
+import com.mokidor.atelierp.domain.model.DependencySyncSettings
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
 import com.mokidor.atelierp.domain.model.UserErrorMapper
 import com.mokidor.atelierp.ui.theme.AtelierPMonoTextStyle
@@ -103,9 +110,11 @@ fun SettingsScreen(
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    updateSectionSlot: (@Composable () -> Unit)? = null,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val hideNsfw by viewModel.hideNsfw.collectAsStateWithLifecycle()
+    val dependencySettings by viewModel.dependencySettings.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -118,6 +127,7 @@ fun SettingsScreen(
     var editingSite by remember { mutableStateOf<DiscoverySiteConfig?>(null) }
     var deletingSite by remember { mutableStateOf<DiscoverySiteConfig?>(null) }
 
+    var showCatalogDialog by remember { mutableStateOf(false) }
     var showLicenseDialog by remember { mutableStateOf(false) }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
@@ -445,7 +455,18 @@ fun SettingsScreen(
                 }
             }
 
-            // 3. Backup & Restore
+            // 3. Workflow Dependency & Open Weights Sync
+            item(key = "section_dependency_sync") {
+                DependencySyncSection(
+                    settings = dependencySettings,
+                    onToggleAutoDownload = viewModel::setAutoDownloadOnCollect,
+                    onSaveOpenWeightsHubUrl = viewModel::setOpenWeightsHubBaseUrl,
+                    onSaveWeightsIndexHubUrl = viewModel::setWeightsIndexHubBaseUrl,
+                    onOpenCatalogManager = { showCatalogDialog = true },
+                )
+            }
+
+            // 4. Backup & Restore
             item(key = "section_backup") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SettingsSectionHeader(
@@ -645,7 +666,14 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. About & Open Source License
+            // Optional App Update section slot (plugged in by navigation/DI without cross-feature imports)
+            if (updateSectionSlot != null) {
+                item(key = "section_app_update") {
+                    updateSectionSlot()
+                }
+            }
+
+            // 6. About & Open Source License
             item(key = "section_about") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SettingsSectionHeader(
@@ -808,8 +836,232 @@ fun SettingsScreen(
         )
     }
 
+    if (showCatalogDialog) {
+        OpenWeightsCatalogDialog(
+            customOverrides = dependencySettings.customCatalogOverrides,
+            onDismiss = { showCatalogDialog = false },
+            onUpsertOverride = viewModel::upsertCatalogOverride,
+            onRemoveOverride = viewModel::removeCatalogOverride,
+        )
+    }
+
     if (showLicenseDialog) {
         LicenseDetailDialog(onDismiss = { showLicenseDialog = false })
+    }
+}
+
+@Composable
+private fun DependencySyncSection(
+    settings: DependencySyncSettings,
+    onToggleAutoDownload: (Boolean) -> Unit,
+    onSaveOpenWeightsHubUrl: (String) -> Unit,
+    onSaveWeightsIndexHubUrl: (String) -> Unit,
+    onOpenCatalogManager: () -> Unit,
+) {
+    var openWeightsUrlInput by remember(settings.openWeightsHubBaseUrl) {
+        mutableStateOf(settings.openWeightsHubBaseUrl)
+    }
+    var weightsIndexUrlInput by remember(settings.weightsIndexHubBaseUrl) {
+        mutableStateOf(settings.weightsIndexHubBaseUrl)
+    }
+
+    val openWeightsDirty = openWeightsUrlInput.trim().trimEnd('/') !=
+        settings.openWeightsHubBaseUrl.trim().trimEnd('/')
+    val weightsIndexDirty = weightsIndexUrlInput.trim().trimEnd('/') !=
+        settings.weightsIndexHubBaseUrl.trim().trimEnd('/')
+    val isDefaultOpenWeightsHub = settings.openWeightsHubBaseUrl.trim().trimEnd('/') ==
+        DependencySyncSettings.DEFAULT_OPEN_WEIGHTS_HUB_BASE_URL
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SettingsSectionHeader(
+            icon = Icons.Outlined.CloudDownload,
+            title = "工作流依赖与开放权重同步",
+            subtitle = "自动检测并同步 ComfyUI 缺失底模、文本编码器、VAE 与扩展权重",
+        )
+
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                // Default-ON auto-download switch
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = "收录带工作流作品时自动下载缺失模型与文本编码器",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "收录后自动对比当前 ComfyUI 模型目录，后台推送缺失的底模、扩散模型、文本编码器、VAE、ControlNet、放大模型与 CLIP Vision",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoDownloadOnCollect,
+                        onCheckedChange = onToggleAutoDownload,
+                    )
+                }
+
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                )
+
+                // Tier 2 Open Weights Hub Base URL
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "开放权重 Hub 地址（Tier 2 标准开源权重）",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "用于拼接内置标准文本编码器、VAE 与放大模型等相对仓库路径，可按需切换为镜像站地址。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = openWeightsUrlInput,
+                        onValueChange = { openWeightsUrlInput = it },
+                        singleLine = true,
+                        placeholder = { Text("例如镜像或 Hub Base URL") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        textStyle = AtelierPMonoTextStyle,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (!isDefaultOpenWeightsHub || openWeightsUrlInput.trim().trimEnd('/') != DependencySyncSettings.DEFAULT_OPEN_WEIGHTS_HUB_BASE_URL) {
+                            TextButton(
+                                onClick = {
+                                    openWeightsUrlInput = DependencySyncSettings.DEFAULT_OPEN_WEIGHTS_HUB_BASE_URL
+                                    onSaveOpenWeightsHubUrl(DependencySyncSettings.DEFAULT_OPEN_WEIGHTS_HUB_BASE_URL)
+                                },
+                            ) {
+                                Text("恢复默认")
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        FilledTonalButton(
+                            onClick = { onSaveOpenWeightsHubUrl(openWeightsUrlInput) },
+                            enabled = openWeightsDirty,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text("保存地址")
+                        }
+                    }
+                }
+
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                )
+
+                // Tier 4 Public Weights Index Hub Base URL
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "公开权重索引源地址（Tier 4 文件名检索）",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "当内置目录与发现站均未命中时，按精确文件名检索公开权重仓库（expand[]=siblings）；留空即关闭。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = weightsIndexUrlInput,
+                        onValueChange = { weightsIndexUrlInput = it },
+                        singleLine = true,
+                        placeholder = { Text("例如镜像或 Hub Base URL（留空则关闭）") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        textStyle = AtelierPMonoTextStyle,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (weightsIndexUrlInput.isNotBlank() || settings.weightsIndexHubBaseUrl.isNotBlank()) {
+                            TextButton(
+                                onClick = {
+                                    weightsIndexUrlInput = ""
+                                    onSaveWeightsIndexHubUrl("")
+                                },
+                            ) {
+                                Text("留空关闭")
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        FilledTonalButton(
+                            onClick = { onSaveWeightsIndexHubUrl(weightsIndexUrlInput) },
+                            enabled = weightsIndexDirty,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text("保存地址")
+                        }
+                    }
+                }
+
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                )
+
+                // Built-in & Custom Open Weights Catalog Manager
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "标准与自定义权重目录",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "内置 ${OpenWeightsStandardCatalog.builtInEntries.size} 项 · 自定义 ${settings.customCatalogOverrides.size} 项",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenCatalogManager,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Storage,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("管理内置/自定义权重目录")
+                    }
+                }
+            }
+        }
     }
 }
 

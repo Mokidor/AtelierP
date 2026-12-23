@@ -139,6 +139,7 @@
   async function loadLatestRelease() {
     const badgeEl = document.getElementById("release-version-badge");
     const dateEl = document.getElementById("release-date-text");
+    const manifestLink = document.getElementById("release-manifest-link");
     const checksumLink = document.getElementById("release-checksum-link");
     const heroPrimaryBtn = document.getElementById("hero-primary-download");
 
@@ -156,6 +157,7 @@
       const arm64 = assets.find((a) => /arm64-v8a.*\.apk$/i.test(a.name));
       const armv7 = assets.find((a) => /armeabi-v7a.*\.apk$/i.test(a.name));
       const universal = assets.find((a) => /universal.*\.apk$/i.test(a.name));
+      const manifestAsset = assets.find((a) => /^release-manifest\.json$/i.test(a.name));
       const checksums = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a.name));
 
       if (badgeEl) {
@@ -166,6 +168,10 @@
         dateEl.textContent = pub
           ? `发布于 ${pub} · 已通过签名与 ARM ABI 校验`
           : "已发布最新签名构建";
+      }
+      if (manifestLink && manifestAsset && manifestAsset.browser_download_url) {
+        manifestLink.href = manifestAsset.browser_download_url;
+        manifestLink.hidden = false;
       }
       if (checksumLink && checksums && checksums.browser_download_url) {
         checksumLink.href = checksums.browser_download_url;

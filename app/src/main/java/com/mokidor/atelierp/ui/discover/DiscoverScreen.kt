@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.ArrowDropDown
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.outlined.Category
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
@@ -46,6 +48,7 @@ import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -58,6 +61,7 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -105,6 +109,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mokidor.atelierp.domain.comfyui.DiscoveryContentFilterMatcher
+import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.DiscoveryContentFilters
 import com.mokidor.atelierp.domain.model.DiscoveryImageItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelItem
@@ -115,6 +120,18 @@ import com.mokidor.atelierp.domain.model.DiscoveryTab
 import com.mokidor.atelierp.domain.model.MediaFilter
 import kotlinx.coroutines.launch
 import java.util.Locale
+
+private sealed interface PendingDiscoverQuickDelete {
+    data class CollectedPrompt(
+        val promptId: String,
+        val label: String,
+    ) : PendingDiscoverQuickDelete
+
+    data class RemoteWorkflow(
+        val fileName: String,
+        val serverAlias: String,
+    ) : PendingDiscoverQuickDelete
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -130,6 +147,7 @@ fun DiscoverScreen(
     val sheetSnackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     var showCustomBaseModelDialog by remember { mutableStateOf(false) }
+    var pendingQuickDelete by remember { mutableStateOf<PendingDiscoverQuickDelete?>(null) }
 
     LaunchedEffect(uiState.actionMessage, uiState.lastCollectedPromptId) {
         val message = uiState.actionMessage ?: return@LaunchedEffect
@@ -253,6 +271,19 @@ fun DiscoverScreen(
                         },
                         onClickImage = viewModel::openImageDetail,
                         onClickModel = viewModel::openModelDetail,
+                        onOpenCollectedPrompt = onOpenPromptDetail,
+                        onRequestDeleteCollectedPrompt = { promptId, label ->
+                            pendingQuickDelete = PendingDiscoverQuickDelete.CollectedPrompt(
+                                promptId = promptId,
+                                label = label,
+                            )
+                        },
+                        onRequestDeleteRemoteWorkflow = { fileName ->
+                            pendingQuickDelete = PendingDiscoverQuickDelete.RemoteWorkflow(
+                                fileName = fileName,
+                                serverAlias = uiState.activeComfyServer?.alias.orEmpty(),
+                            )
+                        },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -272,11 +303,20 @@ fun DiscoverScreen(
     }
 
     uiState.selectedImage?.let { selectedImage ->
+        val collectedId = remember(
+            selectedImage.id,
+            selectedImage.sourcePageUrl,
+            uiState.collectedPromptIndex,
+            uiState.activeSite?.baseUrl,
+        ) {
+            uiState.collectedPromptIdForImage(selectedImage)
+        }
         ImageDetailBottomSheet(
             item = selectedImage,
             globalBlurNsfw = uiState.blurNsfw,
             isPerformingAction = uiState.isPerformingAction,
             actionProgressMessage = uiState.actionProgressMessage,
+            collectedPromptId = collectedId,
             snackbarHostState = sheetSnackbarHostState,
             onDismiss = viewModel::dismissImageDetail,
             onCollectOnly = {
@@ -296,6 +336,16 @@ fun DiscoverScreen(
                     },
                 )
             },
+            onOpenCollectedPrompt = { promptId ->
+                viewModel.dismissImageDetail()
+                onOpenPromptDetail(promptId)
+            },
+            onRequestDeleteCollectedPrompt = { promptId ->
+                pendingQuickDelete = PendingDiscoverQuickDelete.CollectedPrompt(
+                    promptId = promptId,
+                    label = selectedImage.username.ifBlank { "作品 #${selectedImage.id}" },
+                )
+            },
             onCopiedFeedback = { feedback ->
                 coroutineScope.launch {
                     sheetSnackbarHostState.showSnackbar(feedback, duration = SnackbarDuration.Short)
@@ -308,11 +358,15 @@ fun DiscoverScreen(
         val isWorkflow = uiState.tab == DiscoveryTab.WORKFLOWS ||
             selectedModel.type.equals("Workflows", ignoreCase = true)
         if (isWorkflow) {
+            val importedFiles = remember(selectedModel.id, uiState.remoteWorkflows) {
+                uiState.importedRemoteWorkflowsFor(selectedModel.id)
+            }
             WorkflowDetailBottomSheet(
                 model = selectedModel,
                 globalBlurNsfw = uiState.blurNsfw,
                 activeComfyServer = uiState.activeComfyServer,
                 isPerformingAction = uiState.isPerformingAction,
+                importedRemoteWorkflows = importedFiles,
                 snackbarHostState = sheetSnackbarHostState,
                 onDismiss = viewModel::dismissModelDetail,
                 onImportToComfyUi = { version, file ->
@@ -321,17 +375,32 @@ fun DiscoverScreen(
                 onSaveAsLocalTemplate = { version, file ->
                     viewModel.downloadAndSaveWorkflowAsLocalTemplate(selectedModel, version, file)
                 },
+                onRequestDeleteRemoteWorkflow = { fileName ->
+                    pendingQuickDelete = PendingDiscoverQuickDelete.RemoteWorkflow(
+                        fileName = fileName,
+                        serverAlias = uiState.activeComfyServer?.alias.orEmpty(),
+                    )
+                },
                 onOpenSettings = {
                     viewModel.dismissModelDetail()
                     onOpenSettings()
                 },
             )
         } else {
+            val collectedId = remember(
+                selectedModel.id,
+                selectedModel.sourcePageUrl,
+                uiState.collectedPromptIndex,
+                uiState.activeSite?.baseUrl,
+            ) {
+                uiState.collectedPromptIdForModel(selectedModel)
+            }
             ModelDetailBottomSheet(
                 model = selectedModel,
                 globalBlurNsfw = uiState.blurNsfw,
                 activeComfyServer = uiState.activeComfyServer,
                 isPerformingAction = uiState.isPerformingAction,
+                collectedPromptId = collectedId,
                 snackbarHostState = sheetSnackbarHostState,
                 onDismiss = viewModel::dismissModelDetail,
                 onCollectSamplePrompt = { version, preview ->
@@ -349,6 +418,16 @@ fun DiscoverScreen(
                         targetDirOverride = targetDir,
                     )
                 },
+                onOpenCollectedPrompt = { promptId ->
+                    viewModel.dismissModelDetail()
+                    onOpenPromptDetail(promptId)
+                },
+                onRequestDeleteCollectedPrompt = { promptId ->
+                    pendingQuickDelete = PendingDiscoverQuickDelete.CollectedPrompt(
+                        promptId = promptId,
+                        label = selectedModel.name.ifBlank { "模型 #${selectedModel.id}" },
+                    )
+                },
                 onOpenSettings = {
                     viewModel.dismissModelDetail()
                     onOpenSettings()
@@ -359,6 +438,99 @@ fun DiscoverScreen(
                     }
                 },
             )
+        }
+    }
+
+    uiState.pendingDuplicateConflict?.let { pending ->
+        DuplicateCollectConflictDialog(
+            pending = pending,
+            onResolve = { action ->
+                viewModel.resolveDuplicateCollect(
+                    action = action,
+                    onOpenExisting = onOpenPromptDetail,
+                )
+            },
+            onDismiss = viewModel::dismissDuplicateConflict,
+        )
+    }
+
+    uiState.pendingRemoteWorkflowConflict?.let { pending ->
+        RemoteWorkflowConflictDialog(
+            pending = pending,
+            isPerformingAction = uiState.isPerformingAction,
+            onForceOverwrite = viewModel::forceOverwriteRemoteWorkflow,
+            onDeleteRemoteFile = viewModel::deleteConflictingRemoteWorkflow,
+            onDismiss = viewModel::dismissRemoteWorkflowConflict,
+        )
+    }
+
+    pendingQuickDelete?.let { request ->
+        when (request) {
+            is PendingDiscoverQuickDelete.CollectedPrompt -> {
+                AlertDialog(
+                    onDismissRequest = { pendingQuickDelete = null },
+                    title = { Text("删除已收录条目") },
+                    text = {
+                        Text(
+                            text = "确定删除已收录的「${request.label}」及其关联的本地图片文件吗？此操作无法撤销。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                viewModel.deleteCollectedPrompt(request.promptId)
+                                pendingQuickDelete = null
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                        ) {
+                            Text("确认删除")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingQuickDelete = null }) {
+                            Text("取消")
+                        }
+                    },
+                )
+            }
+            is PendingDiscoverQuickDelete.RemoteWorkflow -> {
+                val serverLabel = request.serverAlias.ifBlank { "当前 ComfyUI 服务器" }
+                AlertDialog(
+                    onDismissRequest = { pendingQuickDelete = null },
+                    title = { Text("删除 ComfyUI 云端工作流") },
+                    text = {
+                        Text(
+                            text = "确定从「$serverLabel」的 workflows/ 目录永久删除「${request.fileName}」吗？",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                viewModel.deleteImportedRemoteWorkflow(request.fileName)
+                                pendingQuickDelete = null
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                        ) {
+                            Text("确认删除")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingQuickDelete = null }) {
+                            Text("取消")
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -1071,6 +1243,9 @@ private fun DiscoverFeedContent(
     onClearAllFilters: () -> Unit,
     onClickImage: (DiscoveryImageItem) -> Unit,
     onClickModel: (DiscoveryModelItem) -> Unit,
+    onOpenCollectedPrompt: (String) -> Unit,
+    onRequestDeleteCollectedPrompt: (promptId: String, label: String) -> Unit,
+    onRequestDeleteRemoteWorkflow: (fileName: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val isCurrentEmpty = when (uiState.tab) {
@@ -1129,17 +1304,21 @@ private fun DiscoverFeedContent(
             uiState.tab == DiscoveryTab.IMAGES -> {
                 ImageStaggeredFeed(
                     items = uiState.displayedImages,
+                    uiState = uiState,
                     blurNsfw = uiState.blurNsfw,
                     isFilterActive = uiState.isFilterActive,
                     hasMore = uiState.hasMore,
                     isLoadingMore = uiState.isLoadingMore,
                     onLoadMore = onLoadMore,
                     onClickImage = onClickImage,
+                    onOpenCollectedPrompt = onOpenCollectedPrompt,
+                    onRequestDeleteCollectedPrompt = onRequestDeleteCollectedPrompt,
                 )
             }
             else -> {
                 ModelGridFeed(
                     items = uiState.models,
+                    uiState = uiState,
                     isWorkflowTab = uiState.tab == DiscoveryTab.WORKFLOWS,
                     blurNsfw = uiState.blurNsfw,
                     isFilterActive = uiState.isFilterActive,
@@ -1147,6 +1326,9 @@ private fun DiscoverFeedContent(
                     isLoadingMore = uiState.isLoadingMore,
                     onLoadMore = onLoadMore,
                     onClickModel = onClickModel,
+                    onOpenCollectedPrompt = onOpenCollectedPrompt,
+                    onRequestDeleteCollectedPrompt = onRequestDeleteCollectedPrompt,
+                    onRequestDeleteRemoteWorkflow = onRequestDeleteRemoteWorkflow,
                 )
             }
         }
@@ -1156,12 +1338,15 @@ private fun DiscoverFeedContent(
 @Composable
 private fun ImageStaggeredFeed(
     items: List<DiscoveryImageItem>,
+    uiState: DiscoverUiState,
     blurNsfw: Boolean,
     isFilterActive: Boolean,
     hasMore: Boolean,
     isLoadingMore: Boolean,
     onLoadMore: () -> Unit,
     onClickImage: (DiscoveryImageItem) -> Unit,
+    onOpenCollectedPrompt: (String) -> Unit,
+    onRequestDeleteCollectedPrompt: (promptId: String, label: String) -> Unit,
 ) {
     val gridState = rememberLazyStaggeredGridState()
 
@@ -1189,10 +1374,26 @@ private fun ImageStaggeredFeed(
         modifier = Modifier.fillMaxSize(),
     ) {
         items(items = items, key = { it.id }) { item ->
+            val collectedPromptId = remember(
+                item.id,
+                item.sourcePageUrl,
+                uiState.collectedPromptIndex,
+                uiState.activeSite?.baseUrl,
+            ) {
+                uiState.collectedPromptIdForImage(item)
+            }
             ImageFeedCard(
                 item = item,
                 blurNsfw = blurNsfw,
+                collectedPromptId = collectedPromptId,
                 onClick = { onClickImage(item) },
+                onOpenCollectedPrompt = onOpenCollectedPrompt,
+                onRequestDeleteCollectedPrompt = { promptId ->
+                    onRequestDeleteCollectedPrompt(
+                        promptId,
+                        item.username.ifBlank { "作品 #${item.id}" },
+                    )
+                },
             )
         }
 
@@ -1212,8 +1413,13 @@ private fun ImageStaggeredFeed(
 private fun ImageFeedCard(
     item: DiscoveryImageItem,
     blurNsfw: Boolean,
+    collectedPromptId: String?,
     onClick: () -> Unit,
+    onOpenCollectedPrompt: (String) -> Unit,
+    onRequestDeleteCollectedPrompt: (String) -> Unit,
 ) {
+    var quickMenuExpanded by remember { mutableStateOf(false) }
+
     val aspect = remember(item.width, item.height) {
         if (item.width > 0 && item.height > 0) {
             (item.width.toFloat() / item.height.toFloat()).coerceIn(0.65f, 1.45f)
@@ -1251,15 +1457,22 @@ private fun ImageFeedCard(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            // Top-start rating pill
-            if (item.nsfwLevel.isNotBlank()) {
-                RatingPill(
-                    level = item.nsfwLevel,
-                    isNsfw = item.isNsfw,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(8.dp),
-                )
+            // Top-start status & rating pills
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (collectedPromptId != null) {
+                    CollectedStatusBadge()
+                }
+                if (item.nsfwLevel.isNotBlank()) {
+                    RatingPill(
+                        level = item.nsfwLevel,
+                        isNsfw = item.isNsfw,
+                    )
+                }
             }
 
             // Top-end consistent feature badges (含工作流 / 含 Prompt / N LoRA / 视频)
@@ -1298,7 +1511,7 @@ private fun ImageFeedCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(4.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -1314,6 +1527,60 @@ private fun ImageFeedCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White,
                         )
+                        if (collectedPromptId != null) {
+                            Box {
+                                IconButton(
+                                    onClick = { quickMenuExpanded = true },
+                                    modifier = Modifier.size(24.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.MoreVert,
+                                        contentDescription = "已收录快捷操作",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = quickMenuExpanded,
+                                    onDismissRequest = { quickMenuExpanded = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("查看已收录条目") },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            quickMenuExpanded = false
+                                            onOpenCollectedPrompt(collectedPromptId)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "删除已收录条目",
+                                                color = MaterialTheme.colorScheme.error,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DeleteOutline,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            quickMenuExpanded = false
+                                            onRequestDeleteCollectedPrompt(collectedPromptId)
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1324,6 +1591,7 @@ private fun ImageFeedCard(
 @Composable
 private fun ModelGridFeed(
     items: List<DiscoveryModelItem>,
+    uiState: DiscoverUiState,
     isWorkflowTab: Boolean,
     blurNsfw: Boolean,
     isFilterActive: Boolean,
@@ -1331,6 +1599,9 @@ private fun ModelGridFeed(
     isLoadingMore: Boolean,
     onLoadMore: () -> Unit,
     onClickModel: (DiscoveryModelItem) -> Unit,
+    onOpenCollectedPrompt: (String) -> Unit,
+    onRequestDeleteCollectedPrompt: (promptId: String, label: String) -> Unit,
+    onRequestDeleteRemoteWorkflow: (fileName: String) -> Unit,
 ) {
     val gridState = rememberLazyGridState()
 
@@ -1358,11 +1629,32 @@ private fun ModelGridFeed(
         modifier = Modifier.fillMaxSize(),
     ) {
         items(items = items, key = { it.id }) { model ->
+            val collectedPromptId = remember(
+                model.id,
+                model.sourcePageUrl,
+                uiState.collectedPromptIndex,
+                uiState.activeSite?.baseUrl,
+            ) {
+                uiState.collectedPromptIdForModel(model)
+            }
+            val importedRemoteWorkflow = remember(model.id, uiState.remoteWorkflows) {
+                uiState.importedRemoteWorkflowFor(model.id)
+            }
             ModelFeedCard(
                 model = model,
                 isWorkflowTab = isWorkflowTab,
                 blurNsfw = blurNsfw,
+                collectedPromptId = collectedPromptId,
+                importedRemoteWorkflow = importedRemoteWorkflow,
                 onClick = { onClickModel(model) },
+                onOpenCollectedPrompt = onOpenCollectedPrompt,
+                onRequestDeleteCollectedPrompt = { promptId ->
+                    onRequestDeleteCollectedPrompt(
+                        promptId,
+                        model.name.ifBlank { "模型 #${model.id}" },
+                    )
+                },
+                onRequestDeleteRemoteWorkflow = onRequestDeleteRemoteWorkflow,
             )
         }
 
@@ -1383,8 +1675,15 @@ private fun ModelFeedCard(
     model: DiscoveryModelItem,
     isWorkflowTab: Boolean,
     blurNsfw: Boolean,
+    collectedPromptId: String?,
+    importedRemoteWorkflow: ComfyRemoteWorkflowInfo?,
     onClick: () -> Unit,
+    onOpenCollectedPrompt: (String) -> Unit,
+    onRequestDeleteCollectedPrompt: (String) -> Unit,
+    onRequestDeleteRemoteWorkflow: (String) -> Unit,
 ) {
+    var quickMenuExpanded by remember { mutableStateOf(false) }
+
     val firstVersion = model.versions.firstOrNull()
     val cover = model.selectedPreview ?: firstVersion?.previewImages?.firstOrNull()
     val effectiveNsfw = model.nsfw || (cover?.isNsfw == true)
@@ -1395,6 +1694,9 @@ private fun ModelFeedCard(
         cover?.let(DiscoveryContentFilterMatcher::loraCount) ?: 0,
     )
     val coverIsVideo = model.hasVideo || (cover?.let(DiscoveryContentFilterMatcher::isVideo) == true)
+    val importedFileName = importedRemoteWorkflow?.let { info ->
+        info.name.ifBlank { info.path.substringAfterLast('/') }
+    }
 
     Card(
         onClick = onClick,
@@ -1421,13 +1723,19 @@ private fun ModelFeedCard(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                // Top-left type & baseModel badges
+                // Top-left status, type & baseModel badges
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(7.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (collectedPromptId != null) {
+                        CollectedStatusBadge()
+                    }
+                    if (importedRemoteWorkflow != null) {
+                        ImportedComfyStatusBadge()
+                    }
                     val typeLabel = if (isWorkflowTab) "工作流" else model.type.ifBlank { "Model" }
                     OverlayPill(
                         text = typeLabel,
@@ -1507,22 +1815,107 @@ private fun ModelFeedCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    if (model.rating > 0.0) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.StarOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = String.format(Locale.US, "%.1f", model.rating),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (model.rating > 0.0) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.StarOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%.1f", model.rating),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        if (collectedPromptId != null || importedFileName != null) {
+                            Box {
+                                IconButton(
+                                    onClick = { quickMenuExpanded = true },
+                                    modifier = Modifier.size(24.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.MoreVert,
+                                        contentDescription = "快捷管理操作",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = quickMenuExpanded,
+                                    onDismissRequest = { quickMenuExpanded = false },
+                                ) {
+                                    if (collectedPromptId != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("查看已收录条目") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                quickMenuExpanded = false
+                                                onOpenCollectedPrompt(collectedPromptId)
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "删除已收录条目",
+                                                    color = MaterialTheme.colorScheme.error,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.DeleteOutline,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                quickMenuExpanded = false
+                                                onRequestDeleteCollectedPrompt(collectedPromptId)
+                                            },
+                                        )
+                                    }
+                                    if (importedFileName != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "删除 ComfyUI 云端工作流",
+                                                    color = MaterialTheme.colorScheme.error,
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.DeleteOutline,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                quickMenuExpanded = false
+                                                onRequestDeleteRemoteWorkflow(importedFileName)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

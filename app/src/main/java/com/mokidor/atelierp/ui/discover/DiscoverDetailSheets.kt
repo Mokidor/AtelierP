@@ -28,12 +28,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkAdd
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FavoriteBorder
@@ -48,8 +52,11 @@ import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -94,6 +101,7 @@ import coil3.request.crossfade
 import com.mokidor.atelierp.domain.comfyui.DiscoveryContentFilterMatcher
 import com.mokidor.atelierp.domain.comfyui.DiscoveryUrlBuilder
 import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
+import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.DiscoveryImageItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelFile
@@ -101,9 +109,11 @@ import com.mokidor.atelierp.domain.model.DiscoveryModelItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelVersion
 import com.mokidor.atelierp.domain.model.DiscoveryPeriod
 import com.mokidor.atelierp.domain.model.DiscoverySort
+import com.mokidor.atelierp.domain.model.DuplicateResolutionAction
 import com.mokidor.atelierp.domain.model.ParsedMetadata
 import com.mokidor.atelierp.domain.model.PromptResource
 import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
+import com.mokidor.atelierp.domain.parser.WorkflowDependencyExtractor
 import com.mokidor.atelierp.ui.theme.AtelierPMonoTextStyle
 import java.util.Locale
 
@@ -237,10 +247,13 @@ internal fun ImageDetailBottomSheet(
     globalBlurNsfw: Boolean,
     isPerformingAction: Boolean,
     actionProgressMessage: String? = null,
+    collectedPromptId: String? = null,
     snackbarHostState: SnackbarHostState,
     onDismiss: () -> Unit,
     onCollectOnly: () -> Unit,
     onCollectAndGenerate: () -> Unit,
+    onOpenCollectedPrompt: (String) -> Unit = {},
+    onRequestDeleteCollectedPrompt: (String) -> Unit = {},
     onCopiedFeedback: (String) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -252,7 +265,36 @@ internal fun ImageDetailBottomSheet(
         ?: item.meta?.workflowNodeCount
         ?: 0
     val parsedResources = remember(item) {
-        MetaResourceExtractor.mergeResources(item.resources + item.meta?.resources.orEmpty())
+        val externalResources = MetaResourceExtractor.mergeResources(
+            item.resources + item.meta?.resources.orEmpty() +
+                item.meta?.loras.orEmpty().mapNotNull { lora ->
+                    val name = lora.name.trim()
+                    if (name.isEmpty()) {
+                        null
+                    } else {
+                        PromptResource(
+                            name = name,
+                            type = "LORA",
+                            weight = lora.strengthModel,
+                            suggestedSubdir = ModelDirMapper.defaultDirForModelType("LORA"),
+                        )
+                    }
+                },
+        )
+        val workflowApi = item.meta?.workflowApiJson?.takeIf { it.isNotBlank() }
+        val workflowUi = item.meta?.workflowUiJson?.takeIf { it.isNotBlank() }
+        val workflowDeps = if (workflowApi != null || workflowUi != null) {
+            WorkflowDependencyExtractor.extract(
+                workflowApiJson = workflowApi,
+                workflowUiJson = workflowUi,
+            )
+        } else {
+            emptyList()
+        }
+        WorkflowDependencyExtractor.mergeWithExternalResources(
+            externalResources = externalResources,
+            workflowResources = workflowDeps,
+        )
     }
 
     ModalBottomSheet(
@@ -303,6 +345,9 @@ internal fun ImageDetailBottomSheet(
                         .padding(10.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (collectedPromptId != null) {
+                        CollectedStatusBadge()
+                    }
                     if (item.nsfwLevel.isNotBlank()) {
                         RatingPill(level = item.nsfwLevel, isNsfw = item.isNsfw)
                     }
@@ -399,6 +444,14 @@ internal fun ImageDetailBottomSheet(
                 }
             }
 
+            if (collectedPromptId != null) {
+                CollectedEntryBanner(
+                    enabled = !isPerformingAction,
+                    onOpen = { onOpenCollectedPrompt(collectedPromptId) },
+                    onDelete = { onRequestDeleteCollectedPrompt(collectedPromptId) },
+                )
+            }
+
             // Original ComfyUI Workflow Summary Card
             if (hasWorkflow) {
                 WorkflowSummaryBanner(
@@ -408,7 +461,7 @@ internal fun ImageDetailBottomSheet(
                 )
             }
 
-            // Parsed LoRA & Base Model Resources
+            // Full Workflow Dependencies Preview (all 8 ComfyUI model categories)
             if (parsedResources.isNotEmpty()) {
                 ParsedResourcesSection(resources = parsedResources)
             }
@@ -467,7 +520,7 @@ internal fun ImageDetailBottomSheet(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = actionProgressMessage ?: "正在补拉工作流并反查资源…",
+                            text = actionProgressMessage ?: "正在补拉工作流并解析依赖…",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -497,9 +550,9 @@ internal fun ImageDetailBottomSheet(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = if (isVideo) {
-                            "收录（元数据 + LoRA + 原工作流）"
+                            "收录（元数据 + 全量依赖 + 原工作流）"
                         } else {
-                            "收录（含原图 + LoRA + 原工作流）"
+                            "收录（含原图 + 全量依赖 + 原工作流）"
                         },
                     )
                 }
@@ -511,6 +564,81 @@ internal fun ImageDetailBottomSheet(
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding(),
             )
+        }
+    }
+}
+
+@Composable
+private fun CollectedEntryBanner(
+    enabled: Boolean,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Surface(
+        color = BadgeCollectedTeal.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, BadgeCollectedTeal.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CheckCircle,
+                    contentDescription = null,
+                    tint = BadgeCollectedTeal,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "该作品已收录至本地提示词库",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onOpen,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(9.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("查看已收录", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onDelete,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(9.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("删除已收录条目", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
     }
 }
@@ -583,7 +711,7 @@ private fun WorkflowSummaryBanner(
                     }
                 }
                 Text(
-                    text = "收录后自动保存完整工作流 JSON，可直接生图复现或推送至 ComfyUI 侧边栏。",
+                    text = "收录后自动保存完整工作流 JSON，并自动检测与下载 ComfyUI 缺失依赖。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                 )
@@ -596,11 +724,8 @@ private fun WorkflowSummaryBanner(
 private fun ParsedResourcesSection(
     resources: List<PromptResource>,
 ) {
-    val hasUnresolved = remember(resources) {
-        resources.any {
-            (!it.modelVersionId.isNullOrBlank() || !it.hash.isNullOrBlank()) &&
-                (it.fileName.isBlank() || it.downloadUrl.isNullOrBlank())
-        }
+    val hasMissingUrls = remember(resources) {
+        resources.any { it.downloadUrl.isNullOrBlank() }
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -610,13 +735,13 @@ private fun ParsedResourcesSection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "关联底模与 LoRA 资源（${resources.size}）",
+                text = "工作流与模型依赖（${resources.size}）",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            if (hasUnresolved) {
+            if (hasMissingUrls) {
                 Text(
-                    text = "收录时自动反查文件名与下载链接",
+                    text = "收录时自动反查与同步缺失依赖",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -627,23 +752,13 @@ private fun ParsedResourcesSection(
             resources.forEach { res ->
                 val displayName = res.name.trim()
                     .ifBlank { res.fileName.trim() }
-                    .ifBlank { res.modelVersionId?.let { "Version #$it" } ?: "未知资源" }
-                val isLora = MetaResourceExtractor.isLoraType(res.type)
-                val typeLabel = res.type.ifBlank { "Resource" }
-                val badgeBg = when {
-                    isLora -> MaterialTheme.colorScheme.secondaryContainer
-                    typeLabel.equals("Checkpoint", ignoreCase = true) ||
-                        typeLabel.equals("DiffusionModel", ignoreCase = true) ->
-                        MaterialTheme.colorScheme.tertiaryContainer
-                    else -> MaterialTheme.colorScheme.surfaceContainerHighest
-                }
-                val badgeFg = when {
-                    isLora -> MaterialTheme.colorScheme.onSecondaryContainer
-                    typeLabel.equals("Checkpoint", ignoreCase = true) ||
-                        typeLabel.equals("DiffusionModel", ignoreCase = true) ->
-                        MaterialTheme.colorScheme.onTertiaryContainer
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                }
+                    .ifBlank { res.modelVersionId?.let { "Version #$it" } ?: "未知依赖" }
+                val canonicalSubdir = res.suggestedSubdir?.takeIf { it.isNotBlank() }
+                    ?.let(ModelDirMapper::normalizeSubdir)
+                    ?: ModelDirMapper.normalizeSubdir(res.type)
+                    ?: res.suggestedSubdir?.trim().orEmpty()
+                val typeLabelZh = ModelDirMapper.displayTypeZh(res.type, res.suggestedSubdir)
+                val (badgeBg, badgeFg) = dependencyCategoryBadgeColors(canonicalSubdir)
 
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
@@ -658,7 +773,9 @@ private fun ParsedResourcesSection(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(
-                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
@@ -672,7 +789,12 @@ private fun ParsedResourcesSection(
                                 if (res.fileName.isNotBlank() && res.fileName != displayName) {
                                     add(res.fileName)
                                 }
-                                if (!res.modelVersionId.isNullOrBlank()) {
+                                if (canonicalSubdir.isNotBlank()) {
+                                    add("models/$canonicalSubdir")
+                                }
+                                if (!res.downloadUrl.isNullOrBlank()) {
+                                    add("含直链")
+                                } else if (!res.modelVersionId.isNullOrBlank()) {
                                     add("Version #${res.modelVersionId}")
                                 } else if (!res.hash.isNullOrBlank()) {
                                     add("Hash ${res.hash.take(10)}")
@@ -711,8 +833,8 @@ private fun ParsedResourcesSection(
                                 shape = RoundedCornerShape(6.dp),
                             ) {
                                 Text(
-                                    text = typeLabel,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text = typeLabelZh,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = badgeFg,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
@@ -725,6 +847,24 @@ private fun ParsedResourcesSection(
     }
 }
 
+@Composable
+private fun dependencyCategoryBadgeColors(canonicalSubdir: String): Pair<Color, Color> = when (canonicalSubdir) {
+    "checkpoints", "diffusion_models" ->
+        MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+    "text_encoders", "clip_vision" ->
+        MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+    "loras" ->
+        MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+    "vae" ->
+        BadgeCollectedTeal.copy(alpha = 0.16f) to BadgeCollectedTeal
+    "controlnet" ->
+        FilterAmber.copy(alpha = 0.2f) to Color(0xFF92400E)
+    "upscale_models" ->
+        BadgeImportedBlue.copy(alpha = 0.16f) to BadgeImportedBlue
+    else ->
+        MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun ModelDetailBottomSheet(
@@ -732,10 +872,13 @@ internal fun ModelDetailBottomSheet(
     globalBlurNsfw: Boolean,
     activeComfyServer: ComfyServerConfig?,
     isPerformingAction: Boolean,
+    collectedPromptId: String? = null,
     snackbarHostState: SnackbarHostState,
     onDismiss: () -> Unit,
     onCollectSamplePrompt: (DiscoveryModelVersion, DiscoveryImageItem?) -> Unit,
     onPushRemoteDownload: (DiscoveryModelVersion, DiscoveryModelFile, String) -> Unit,
+    onOpenCollectedPrompt: (String) -> Unit = {},
+    onRequestDeleteCollectedPrompt: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
     onCopiedFeedback: (String) -> Unit,
 ) {
@@ -784,10 +927,13 @@ internal fun ModelDetailBottomSheet(
             ) {
             // Model Header
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (collectedPromptId != null) {
+                        CollectedStatusBadge()
+                    }
                     if (model.type.isNotBlank()) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer,
@@ -1068,6 +1214,14 @@ internal fun ModelDetailBottomSheet(
                             Text("收录示例提示词")
                         }
                     }
+
+                    if (collectedPromptId != null) {
+                        CollectedEntryBanner(
+                            enabled = !isPerformingAction,
+                            onOpen = { onOpenCollectedPrompt(collectedPromptId) },
+                            onDelete = { onRequestDeleteCollectedPrompt(collectedPromptId) },
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
@@ -1197,17 +1351,19 @@ internal fun ModelDetailBottomSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun WorkflowDetailBottomSheet(
     model: DiscoveryModelItem,
     globalBlurNsfw: Boolean,
     activeComfyServer: ComfyServerConfig?,
     isPerformingAction: Boolean,
+    importedRemoteWorkflows: List<ComfyRemoteWorkflowInfo> = emptyList(),
     snackbarHostState: SnackbarHostState,
     onDismiss: () -> Unit,
     onImportToComfyUi: (DiscoveryModelVersion, DiscoveryModelFile) -> Unit,
     onSaveAsLocalTemplate: (DiscoveryModelVersion, DiscoveryModelFile) -> Unit,
+    onRequestDeleteRemoteWorkflow: (fileName: String) -> Unit = {},
     onOpenSettings: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1248,10 +1404,13 @@ internal fun WorkflowDetailBottomSheet(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (importedRemoteWorkflows.isNotEmpty()) {
+                        ImportedComfyStatusBadge()
+                    }
                     Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         shape = RoundedCornerShape(6.dp),
@@ -1298,6 +1457,15 @@ internal fun WorkflowDetailBottomSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+
+            if (importedRemoteWorkflows.isNotEmpty()) {
+                ImportedRemoteWorkflowsBanner(
+                    serverAlias = activeComfyServer?.alias.orEmpty(),
+                    files = importedRemoteWorkflows,
+                    enabled = !isPerformingAction,
+                    onDeleteFile = onRequestDeleteRemoteWorkflow,
+                )
             }
 
             if (model.versions.isNotEmpty()) {
@@ -1922,6 +2090,393 @@ internal fun OverlayPill(
 internal val FilterEmerald = Color(0xFF10B981)
 internal val FilterAmber = Color(0xFFF59E0B)
 internal val FilterIndigo = Color(0xFF6366F1)
+internal val BadgeCollectedTeal = Color(0xFF0D9488)
+internal val BadgeImportedBlue = Color(0xFF4F46E5)
+
+@Composable
+internal fun CollectedStatusBadge(
+    modifier: Modifier = Modifier,
+) {
+    CompactBadgePill(
+        text = "已收录",
+        icon = Icons.Outlined.CheckCircle,
+        containerColor = BadgeCollectedTeal.copy(alpha = 0.94f),
+        contentColor = Color.White,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun ImportedComfyStatusBadge(
+    modifier: Modifier = Modifier,
+) {
+    CompactBadgePill(
+        text = "已导入 ComfyUI",
+        icon = Icons.Outlined.CloudDone,
+        containerColor = BadgeImportedBlue.copy(alpha = 0.94f),
+        contentColor = Color.White,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun ImportedRemoteWorkflowsBanner(
+    serverAlias: String,
+    files: List<ComfyRemoteWorkflowInfo>,
+    enabled: Boolean,
+    onDeleteFile: (String) -> Unit,
+) {
+    Surface(
+        color = BadgeImportedBlue.copy(alpha = 0.11f),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, BadgeImportedBlue.copy(alpha = 0.42f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CloudDone,
+                    contentDescription = null,
+                    tint = BadgeImportedBlue,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = if (serverAlias.isNotBlank()) {
+                        "已导入至 ComfyUI「$serverAlias」"
+                    } else {
+                        "已导入至当前 ComfyUI 服务器"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            files.forEach { file ->
+                val leafName = file.name.ifBlank { file.path.substringAfterLast('/') }
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                        ) {
+                            Text(
+                                text = leafName,
+                                style = AtelierPMonoTextStyle,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (file.sizeBytes > 0L) {
+                                Text(
+                                    text = formatFileSizeKb(file.sizeBytes / 1024.0),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = { onDeleteFile(leafName) },
+                            enabled = enabled,
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("删除云端工作流", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DuplicateCollectConflictDialog(
+    pending: PendingCollectDuplicate,
+    onResolve: (DuplicateResolutionAction) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val existing = pending.match.existingPrompt
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Outlined.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        },
+        title = {
+            Text(
+                text = "提示词库中已存在重复条目",
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "匹配依据：${pending.match.reason.displayLabel}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = existing.title.ifBlank { "未命名条目" },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val existingMeta = buildList {
+                            if (existing.baseModel.isNotBlank()) add(existing.baseModel)
+                            if (!existing.workflowApiJson.isNullOrBlank() || !existing.workflowUiJson.isNullOrBlank()) {
+                                add("含原工作流")
+                            }
+                            if (existing.resources.isNotEmpty()) add("${existing.resources.size} 项依赖")
+                        }.joinToString(" · ")
+                        if (existingMeta.isNotBlank()) {
+                            Text(
+                                text = existingMeta,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = { onResolve(DuplicateResolutionAction.OPEN_EXISTING) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (pending.thenGenerate) "使用已有条目去生图" else "打开已有条目")
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onResolve(DuplicateResolutionAction.OVERWRITE_AND_ENRICH) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("覆盖更新已有条目并补全工作流与依赖")
+                    }
+
+                    OutlinedButton(
+                        onClick = { onResolve(DuplicateResolutionAction.DELETE_EXISTING) },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("删除已有条目")
+                    }
+
+                    OutlinedButton(
+                        onClick = { onResolve(DuplicateResolutionAction.INSERT_AS_NEW) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("仍要作为新条目收录")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+@Composable
+internal fun RemoteWorkflowConflictDialog(
+    pending: PendingRemoteWorkflowConflict,
+    isPerformingAction: Boolean,
+    onForceOverwrite: () -> Unit,
+    onDeleteRemoteFile: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val existingFiles = pending.conflict.existingFiles
+    val primaryFileToDelete = existingFiles.firstOrNull()?.let { file ->
+        file.name.ifBlank { file.path.substringAfterLast('/') }
+    } ?: pending.conflict.targetFileName
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Outlined.CloudDone,
+                contentDescription = null,
+                tint = BadgeImportedBlue,
+            )
+        },
+        title = {
+            Text(
+                text = "工作流已存在于 ComfyUI",
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "服务器「${pending.server.alias}」的 workflows/ 目录中已存在同一来源或同名的工作流文件，默认禁止静默覆盖。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "目标文件：${pending.conflict.targetFileName}",
+                            style = AtelierPMonoTextStyle,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        if (existingFiles.isNotEmpty()) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                            )
+                            Text(
+                                text = "已存在的云端文件（${existingFiles.size}）：",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            existingFiles.forEach { file ->
+                                val leaf = file.name.ifBlank { file.path.substringAfterLast('/') }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = if (file.sizeBytes > 0L) {
+                                            "$leaf (${formatFileSizeKb(file.sizeBytes / 1024.0)})"
+                                        } else {
+                                            leaf
+                                        },
+                                        style = AtelierPMonoTextStyle,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (existingFiles.size > 1) {
+                                        IconButton(
+                                            onClick = { onDeleteRemoteFile(leaf) },
+                                            enabled = !isPerformingAction,
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DeleteOutline,
+                                                contentDescription = "删除 $leaf",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onForceOverwrite,
+                        enabled = !isPerformingAction,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("强制覆盖重导")
+                    }
+
+                    OutlinedButton(
+                        onClick = { onDeleteRemoteFile(primaryFileToDelete) },
+                        enabled = !isPerformingAction,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("从 ComfyUI 删除该工作流")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
 
 @Composable
 internal fun ContentFeatureBadgeStack(
@@ -1979,10 +2534,12 @@ private fun CompactBadgePill(
     icon: ImageVector,
     containerColor: Color,
     contentColor: Color,
+    modifier: Modifier = Modifier,
 ) {
     Surface(
         color = containerColor,
         shape = RoundedCornerShape(6.dp),
+        modifier = modifier,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

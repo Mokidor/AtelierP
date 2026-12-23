@@ -9,6 +9,7 @@ import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
 import com.mokidor.atelierp.data.network.AtelierHttpClientFactory
+import com.mokidor.atelierp.data.sync.ModelSyncWorkerDependencies
 import com.mokidor.atelierp.data.worker.GenerationNotificationHelper
 import com.mokidor.atelierp.data.worker.GenerationWorkerDependencies
 import com.mokidor.atelierp.di.AppContainer
@@ -24,6 +25,7 @@ class AtelierPApp : Application(), SingletonImageLoader.Factory {
         super.onCreate()
         appContainer = AppContainer(this)
         GenerationWorkerDependencies.init(appContainer)
+        ModelSyncWorkerDependencies.init(appContainer)
         GenerationNotificationHelper.ensureChannel(this)
     }
 

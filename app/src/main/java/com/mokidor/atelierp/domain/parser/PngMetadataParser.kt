@@ -107,12 +107,14 @@ object PngMetadataParser {
             workflowChunk = lowerMap["workflow"],
         )
 
+        val workflowResources = WorkflowDependencyExtractor.extract(extractedWorkflow)
+
         lowerMap["parameters"]?.takeIf { it.isNotBlank() }?.let { params ->
             val parsed = ParameterTextParser.parse(params, rawFormat = "png_a1111")
-            val graphResources = extractedWorkflow.apiGraphObject
-                ?.let(MetaResourceExtractor::extractFromComfyApiGraph)
-                .orEmpty()
-            val combinedResources = MetaResourceExtractor.mergeResources(parsed.resources + graphResources)
+            val combinedResources = WorkflowDependencyExtractor.mergeWithExternalResources(
+                externalResources = parsed.resources,
+                workflowResources = workflowResources,
+            )
             val enriched = parsed.copy(
                 resources = combinedResources,
                 workflowApiJson = extractedWorkflow.workflowApiJson,
@@ -125,10 +127,10 @@ object PngMetadataParser {
         extractedWorkflow.apiGraphObject?.let { apiObj ->
             val base = ComfyPromptGraphParser.parsePromptObject(apiObj)
                 ?: ParsedMetadata(rawFormat = "comfyui_prompt")
-            val graphResources = MetaResourceExtractor.extractFromComfyApiGraph(apiObj)
             val inlineResources = MetaResourceExtractor.extractFromInlinePromptTags(base.positivePrompt)
-            val combinedResources = MetaResourceExtractor.mergeResources(
-                base.resources + graphResources + inlineResources,
+            val combinedResources = WorkflowDependencyExtractor.mergeWithExternalResources(
+                externalResources = base.resources + inlineResources,
+                workflowResources = workflowResources,
             )
             return base.copy(
                 resources = combinedResources,
@@ -141,7 +143,13 @@ object PngMetadataParser {
         extractedWorkflow.uiGraphObject?.let { uiObj ->
             val base = ComfyPromptGraphParser.parseWorkflowObject(uiObj)
                 ?: ParsedMetadata(rawFormat = "comfyui_workflow")
+            val inlineResources = MetaResourceExtractor.extractFromInlinePromptTags(base.positivePrompt)
+            val combinedResources = WorkflowDependencyExtractor.mergeWithExternalResources(
+                externalResources = base.resources + inlineResources,
+                workflowResources = workflowResources,
+            )
             return base.copy(
+                resources = combinedResources,
                 workflowApiJson = extractedWorkflow.workflowApiJson,
                 workflowUiJson = extractedWorkflow.workflowUiJson,
                 workflowNodeCount = extractedWorkflow.workflowNodeCount,

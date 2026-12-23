@@ -11,6 +11,7 @@ import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.UserErrorMapper
 import com.mokidor.atelierp.domain.model.WorkflowTemplate
 import com.mokidor.atelierp.domain.model.toBackupItem
+import com.mokidor.atelierp.domain.parser.DeduplicationEngine
 import com.mokidor.atelierp.domain.repository.BackupRepository
 import com.mokidor.atelierp.domain.repository.DiscoverySiteRepository
 import com.mokidor.atelierp.domain.repository.PromptRepository
@@ -82,10 +83,12 @@ class BackupRepositoryImpl(
             )
         }
 
-        // Snapshot existing state for ID and content-fingerprint deduplication
-        val existingPrompts = promptRepository.observeAllPromptsWithImages().first().map { it.prompt }
+        // Snapshot existing state for ID and 4-priority / contentFingerprint deduplication
+        val existingPrompts = promptRepository.observeAllPromptsWithImages()
+            .first()
+            .map { it.prompt }
+            .toMutableList()
         val existingPromptIds = existingPrompts.mapTo(HashSet()) { it.id }
-        val existingPromptFingerprints = existingPrompts.mapTo(HashSet()) { promptFingerprint(it) }
 
         val existingServers = serverRepository.observeServers().first()
         val existingServerIds = existingServers.mapTo(HashSet()) { it.id }
@@ -105,17 +108,22 @@ class BackupRepositoryImpl(
 
         val existingTemplates = workflowTemplateRepository.observeTemplates().first()
         val existingTemplateIds = existingTemplates.mapTo(HashSet()) { it.id }
-        val existingTemplateFingerprints = existingTemplates.mapTo(HashSet()) {
-            templateFingerprint(it)
+        val existingTemplateContentFingerprints = existingTemplates.mapNotNullTo(HashSet()) {
+            effectiveTemplateContentFingerprint(it)
+        }
+        val existingTemplateFallbackFingerprints = existingTemplates.mapTo(HashSet()) {
+            templateFallbackFingerprint(it)
         }
 
         var promptsImported = 0
         var promptsSkipped = 0
         for (item in payload.prompts) {
             val cleanId = item.id.trim()
-            val fp = promptFingerprint(item)
             val isDuplicate = (cleanId.isNotEmpty() && cleanId in existingPromptIds) ||
-                fp in existingPromptFingerprints
+                DeduplicationEngine.findDuplicateMatch(
+                    candidate = item,
+                    existingPrompts = existingPrompts,
+                ) != null
             if (isDuplicate) {
                 promptsSkipped++
                 continue
@@ -126,10 +134,16 @@ class BackupRepositoryImpl(
                 item.copy(
                     id = resolvedId,
                     coverImageId = null,
+                    canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(item.sourceUrl)
+                        ?: item.canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() },
+                    workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
+                        item.workflowApiJson,
+                        item.workflowUiJson,
+                    ) ?: item.workflowFingerprint?.trim()?.takeIf { it.isNotEmpty() },
                 ),
             )
             existingPromptIds.add(saved.id)
-            existingPromptFingerprints.add(promptFingerprint(saved))
+            existingPrompts.add(saved)
             promptsImported++
         }
 
@@ -203,9 +217,11 @@ class BackupRepositoryImpl(
                 continue
             }
             val cleanId = item.id.trim()
-            val fp = templateFingerprint(item)
+            val contentFp = effectiveTemplateContentFingerprint(item)
+            val fallbackFp = templateFallbackFingerprint(item)
             val isDuplicate = (cleanId.isNotEmpty() && cleanId in existingTemplateIds) ||
-                fp in existingTemplateFingerprints
+                (contentFp != null && contentFp in existingTemplateContentFingerprints) ||
+                (contentFp == null && fallbackFp in existingTemplateFallbackFingerprints)
             if (isDuplicate) {
                 templatesSkipped++
                 continue
@@ -213,10 +229,14 @@ class BackupRepositoryImpl(
 
             val resolvedId = cleanId.ifBlank { UUID.randomUUID().toString() }
             val saved = workflowTemplateRepository.saveTemplate(
-                item.copy(id = resolvedId),
+                item.copy(
+                    id = resolvedId,
+                    contentFingerprint = contentFp,
+                ),
             )
             existingTemplateIds.add(saved.id)
-            existingTemplateFingerprints.add(templateFingerprint(saved))
+            effectiveTemplateContentFingerprint(saved)?.let(existingTemplateContentFingerprints::add)
+            existingTemplateFallbackFingerprints.add(templateFallbackFingerprint(saved))
             templatesImported++
         }
 
@@ -268,12 +288,6 @@ class BackupRepositoryImpl(
         adapterType = adapterType.trim().ifBlank { DiscoverySiteConfig.DEFAULT_ADAPTER_TYPE },
     )
 
-    private fun promptFingerprint(entry: PromptEntry): Triple<String, String, String> = Triple(
-        entry.title.trim().lowercase(),
-        entry.positivePrompt.trim(),
-        entry.seed.trim(),
-    )
-
     private fun serverFingerprint(baseUrl: String, alias: String): Pair<String, String> = Pair(
         normalizeUrl(baseUrl),
         alias.trim().lowercase(),
@@ -284,7 +298,11 @@ class BackupRepositoryImpl(
         name.trim().lowercase(),
     )
 
-    private fun templateFingerprint(template: WorkflowTemplate): Pair<String, String> = Pair(
+    private fun effectiveTemplateContentFingerprint(template: WorkflowTemplate): String? =
+        template.contentFingerprint?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
+            ?: DeduplicationEngine.computeContentFingerprint(template.apiPromptJson)?.lowercase()
+
+    private fun templateFallbackFingerprint(template: WorkflowTemplate): Pair<String, String> = Pair(
         template.name.trim().lowercase(),
         template.apiPromptJson.trim(),
     )

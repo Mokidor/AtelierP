@@ -18,6 +18,15 @@ interface WorkflowTemplateDao {
     @Query("SELECT * FROM workflow_templates WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): WorkflowTemplateEntity?
 
+    @Query(
+        """
+        SELECT * FROM workflow_templates
+        WHERE contentFingerprint = :fingerprint COLLATE NOCASE
+        ORDER BY updatedAt DESC, name COLLATE NOCASE ASC
+        """,
+    )
+    suspend fun findByContentFingerprint(fingerprint: String): List<WorkflowTemplateEntity>
+
     @Upsert
     suspend fun upsert(entity: WorkflowTemplateEntity)
 

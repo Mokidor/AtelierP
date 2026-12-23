@@ -19,6 +19,7 @@ data class WorkflowTemplate(
     val apiPromptJson: String,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val contentFingerprint: String? = null,
 )
 
 @Serializable

@@ -7,16 +7,20 @@ import androidx.room.PrimaryKey
 import androidx.room.Relation
 import com.mokidor.atelierp.data.local.AtelierTypeConverters
 import com.mokidor.atelierp.domain.model.LoraSpec
+import com.mokidor.atelierp.domain.model.PromptDedupIndex
 import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.PromptSummary
 import com.mokidor.atelierp.domain.model.PromptSummaryWithImages
 import com.mokidor.atelierp.domain.model.PromptWithImages
+import com.mokidor.atelierp.domain.parser.DeduplicationEngine
 
 /**
  * Room entity for an offline prompt entry.
  * Stores [seed] as [String] to preserve full 64-bit integer precision.
  * Stores optional captured ComfyUI API/UI workflows and serialized model/LoRA resource metadata
  * in dedicated columns so lightweight list projections can exclude large JSON payloads.
+ * Stores indexed deduplication keys ([canonicalSourceKey], [workflowFingerprint]) for fast
+ * full-chain duplicate detection without reading workflow JSON blobs.
  * Never stores any authentication credentials or secrets.
  */
 @Entity(
@@ -25,6 +29,8 @@ import com.mokidor.atelierp.domain.model.PromptWithImages
         Index(value = ["updatedAt"]),
         Index(value = ["createdAt"]),
         Index(value = ["baseModel"]),
+        Index(value = ["canonicalSourceKey"]),
+        Index(value = ["workflowFingerprint"]),
     ],
 )
 data class PromptEntity(
@@ -53,6 +59,8 @@ data class PromptEntity(
     val resourcesJson: String = "[]",
     val resourceCount: Int = 0,
     val isNsfw: Boolean = false,
+    val canonicalSourceKey: String? = null,
+    val workflowFingerprint: String? = null,
 )
 
 /**
@@ -83,6 +91,20 @@ data class PromptSummaryEntity(
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
     val isNsfw: Boolean = false,
+    val canonicalSourceKey: String? = null,
+    val workflowFingerprint: String? = null,
+)
+
+/**
+ * Ultra-lightweight SQL projection of [PromptEntity] containing only deduplication identifiers
+ * so Discover/Library screens can check collected status without loading prompt text or workflows.
+ */
+data class PromptDedupIndexEntity(
+    val id: String,
+    val title: String,
+    val canonicalSourceKey: String? = null,
+    val sourceUrl: String = "",
+    val workflowFingerprint: String? = null,
 )
 
 data class PromptWithImagesRelation(
@@ -143,6 +165,8 @@ fun PromptEntity.toDomain(): PromptEntry = PromptEntry(
     workflowUiJson = workflowUiJson,
     resources = AtelierTypeConverters.decodePromptResources(resourcesJson),
     isNsfw = isNsfw,
+    canonicalSourceKey = canonicalSourceKey,
+    workflowFingerprint = workflowFingerprint,
 )
 
 fun PromptSummaryEntity.toDomain(): PromptSummary = PromptSummary(
@@ -168,6 +192,17 @@ fun PromptSummaryEntity.toDomain(): PromptSummary = PromptSummary(
     createdAt = createdAt,
     updatedAt = updatedAt,
     isNsfw = isNsfw,
+    canonicalSourceKey = canonicalSourceKey,
+    workflowFingerprint = workflowFingerprint,
+)
+
+fun PromptDedupIndexEntity.toDomain(): PromptDedupIndex = PromptDedupIndex(
+    id = id,
+    title = title,
+    canonicalSourceKey = canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() }
+        ?: DeduplicationEngine.extractCanonicalSourceKey(sourceUrl),
+    normalizedSourceUrl = DeduplicationEngine.normalizeSourceUrl(sourceUrl),
+    workflowFingerprint = workflowFingerprint?.trim()?.takeIf { it.isNotEmpty() },
 )
 
 fun PromptEntry.toEntity(): PromptEntity = PromptEntity(
@@ -195,4 +230,6 @@ fun PromptEntry.toEntity(): PromptEntity = PromptEntity(
     resourcesJson = AtelierTypeConverters.encodePromptResources(resources),
     resourceCount = resources.size,
     isNsfw = isNsfw,
+    canonicalSourceKey = canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() },
+    workflowFingerprint = workflowFingerprint?.trim()?.takeIf { it.isNotEmpty() },
 )

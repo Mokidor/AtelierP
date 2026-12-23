@@ -5,6 +5,7 @@ import com.mokidor.atelierp.data.network.ComfyWebSocketClient
 import com.mokidor.atelierp.domain.model.AuthType
 import com.mokidor.atelierp.domain.model.ComfyOutputImageRef
 import com.mokidor.atelierp.domain.model.ComfyPromptSubmitResult
+import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.ComfyWsEvent
 import com.mokidor.atelierp.domain.model.ConnectionProbeResult
@@ -146,6 +147,38 @@ class ComfyUiRepositoryImpl(
             secret = resolveSecret(server),
             filename = filename,
             contentJson = contentJson,
+        )
+
+    override suspend fun listRemoteWorkflows(
+        server: ComfyServerConfig,
+    ): Result<List<ComfyRemoteWorkflowInfo>> =
+        apiClient.listRemoteWorkflows(
+            server = server,
+            secret = resolveSecret(server),
+        )
+
+    override suspend fun uploadWorkflowToUserdataWithOverwrite(
+        server: ComfyServerConfig,
+        fileName: String,
+        workflowJson: String,
+        overwrite: Boolean,
+    ): Result<String> =
+        apiClient.uploadWorkflowToUserdataWithOverwrite(
+            server = server,
+            secret = resolveSecret(server),
+            fileName = fileName,
+            workflowJson = workflowJson,
+            overwrite = overwrite,
+        )
+
+    override suspend fun deleteRemoteWorkflow(
+        server: ComfyServerConfig,
+        fileName: String,
+    ): Result<Unit> =
+        apiClient.deleteRemoteWorkflow(
+            server = server,
+            secret = resolveSecret(server),
+            fileName = fileName,
         )
 
     private suspend fun resolveSecret(server: ComfyServerConfig): ServerSecret? {

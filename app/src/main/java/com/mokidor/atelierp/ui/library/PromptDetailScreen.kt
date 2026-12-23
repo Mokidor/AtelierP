@@ -32,28 +32,35 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.Notes
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ControlPointDuplicate
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Downloading
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
@@ -62,11 +69,14 @@ import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -78,6 +88,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -101,6 +112,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -108,7 +120,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.mokidor.atelierp.domain.comfyui.ComfyDependencyComparator
+import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
+import com.mokidor.atelierp.domain.model.DependencyCheckItem
+import com.mokidor.atelierp.domain.model.DependencyInstallStatus
 import com.mokidor.atelierp.domain.model.LoraSpec
 import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.PromptImage
@@ -135,6 +151,23 @@ private enum class WorkflowJsonTab {
 
 private const val MAX_WORKFLOW_PREVIEW_CHARS = 32_768
 
+private val StatusInstalledGreen = Color(0xFF10B981)
+private val StatusQueuedBlue = Color(0xFF3B82F6)
+private val StatusMissingAmber = Color(0xFFF59E0B)
+
+private val DEPENDENCY_SUBDIR_ORDER = listOf(
+    "checkpoints",
+    "diffusion_models",
+    "text_encoders",
+    "vae",
+    "loras",
+    "controlnet",
+    "upscale_models",
+    "clip_vision",
+    "embeddings",
+    "hypernetworks",
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PromptDetailScreen(
@@ -154,6 +187,7 @@ fun PromptDetailScreen(
     val libraryUiState by viewModel.uiState.collectAsStateWithLifecycle()
     val activeComfyServer by viewModel.activeComfyServer.collectAsStateWithLifecycle()
     val hideNsfw by viewModel.hideNsfw.collectAsStateWithLifecycle()
+    val dependencySyncState by viewModel.dependencySyncState.collectAsStateWithLifecycle()
 
     val detailFlow = remember(promptId, viewModel) {
         viewModel.observePromptDetail(promptId).map { DetailLoadState.Loaded(it) }
@@ -162,8 +196,12 @@ fun PromptDetailScreen(
 
     var moreMenuExpanded by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showClearWorkflowConfirm by remember { mutableStateOf(false) }
     var showWorkflowPreviewDialog by remember { mutableStateOf(false) }
     var pendingSafExportJson by remember { mutableStateOf<String?>(null) }
+    var pendingManualUrlItem by remember { mutableStateOf<DependencyCheckItem?>(null) }
+    var pendingRemoveResource by remember { mutableStateOf<PromptResource?>(null) }
+    var pendingDeleteThumbnailImage by remember { mutableStateOf<PromptImage?>(null) }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(),
@@ -209,6 +247,25 @@ fun PromptDetailScreen(
     val promptWithImages = detailViewData?.promptWithImages
     val hiddenNsfwImageCount = detailViewData?.hiddenNsfwImageCount ?: 0
     val prompt = promptWithImages?.prompt
+
+    val hasWorkflowOrResources = prompt != null && (
+        !prompt.workflowApiJson.isNullOrBlank() ||
+            !prompt.workflowUiJson.isNullOrBlank() ||
+            prompt.resources.isNotEmpty()
+        )
+
+    LaunchedEffect(
+        prompt?.id,
+        hasWorkflowOrResources,
+        prompt?.workflowApiJson,
+        prompt?.workflowUiJson,
+        activeComfyServer?.id,
+    ) {
+        val current = prompt ?: return@LaunchedEffect
+        if (hasWorkflowOrResources) {
+            viewModel.inspectPromptDependencies(current)
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -390,9 +447,15 @@ fun PromptDetailScreen(
                         }
                     }
                 } else {
+                    val activeDependencyState = if (dependencySyncState.promptId == prompt.id) {
+                        dependencySyncState
+                    } else {
+                        PromptDependencyUiState(promptId = prompt.id)
+                    }
                     PromptDetailContent(
                         promptWithImages = promptWithImages,
                         activeComfyServer = activeComfyServer,
+                        dependencyState = activeDependencyState,
                         isBusy = libraryUiState.isBusy,
                         privacyBlurEnabled = privacyBlurEnabled,
                         hideNsfw = hideNsfw,
@@ -407,9 +470,16 @@ fun PromptDetailScreen(
                         onGenerateTxt2Img = { onGenerateTxt2Img(prompt.id) },
                         onPushWorkflowToSidebar = { viewModel.pushWorkflowToComfySidebar(prompt) },
                         onOpenWorkflowPreview = { showWorkflowPreviewDialog = true },
+                        onRequestDeleteWorkflow = { showClearWorkflowConfirm = true },
+                        onRefreshDependencies = { viewModel.inspectPromptDependencies(prompt) },
+                        onSyncAllMissingDependencies = {
+                            viewModel.syncAllMissingDependencies(prompt.id)
+                        },
                         onPushResourceDownload = { resource ->
                             viewModel.pushResourceRemoteDownload(resource)
                         },
+                        onRequestManualUrl = { item -> pendingManualUrlItem = item },
+                        onRequestRemoveResource = { resource -> pendingRemoveResource = resource },
                         onCopyFullBlock = {
                             val block = viewModel.formatParameterBlock(prompt)
                             copyTextToClipboard(context, "AtelierP 参数块", block)
@@ -426,6 +496,7 @@ fun PromptDetailScreen(
                             )
                         },
                         onOpenLightbox = { index -> onOpenLightbox(prompt.id, index) },
+                        onRequestDeleteImage = { image -> pendingDeleteThumbnailImage = image },
                         onCopyText = { label, text, msg ->
                             copyTextToClipboard(context, label, text)
                             viewModel.showMessage(msg)
@@ -486,6 +557,94 @@ fun PromptDetailScreen(
         )
     }
 
+    if (showClearWorkflowConfirm && prompt != null) {
+        ClearWorkflowConfirmDialog(
+            onDismiss = { showClearWorkflowConfirm = false },
+            onConfirm = { clearResources ->
+                showClearWorkflowConfirm = false
+                viewModel.clearPromptWorkflow(
+                    promptId = prompt.id,
+                    clearResources = clearResources,
+                )
+            },
+        )
+    }
+
+    pendingManualUrlItem?.let { item ->
+        if (prompt != null) {
+            ManualDependencyUrlDialog(
+                item = item,
+                onDismiss = { pendingManualUrlItem = null },
+                onConfirm = { manualUrl ->
+                    pendingManualUrlItem = null
+                    viewModel.pushManualDependencyUrl(
+                        promptId = prompt.id,
+                        resource = item.resource,
+                        manualUrl = manualUrl,
+                        targetSubdir = item.subdir,
+                    )
+                },
+            )
+        }
+    }
+
+    pendingRemoveResource?.let { target ->
+        if (prompt != null) {
+            val label = target.fileName.ifBlank { target.name.ifBlank { "该依赖项" } }
+            AlertDialog(
+                onDismissRequest = { pendingRemoveResource = null },
+                title = { Text("移除此依赖？") },
+                text = {
+                    Text("将从当前提示词的依赖清单中移除「$label」（不会删除 ComfyUI 服务器上的已安装模型）。")
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingRemoveResource = null
+                            viewModel.removePromptResource(prompt.id, target)
+                        },
+                    ) {
+                        Text(
+                            text = "确认移除",
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingRemoveResource = null }) {
+                        Text("取消")
+                    }
+                },
+            )
+        }
+    }
+
+    pendingDeleteThumbnailImage?.let { targetImage ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteThumbnailImage = null },
+            title = { Text("删除这张图片？") },
+            text = { Text("图片将从当前提示词的本地图库中永久移除，封面图与 NSFW 状态会自动更新。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteThumbnailImage = null
+                        viewModel.deleteImage(targetImage)
+                    },
+                ) {
+                    Text(
+                        text = "确认删除",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteThumbnailImage = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
     if (showWorkflowPreviewDialog && prompt != null) {
         WorkflowJsonPreviewDialog(
             promptTitle = prompt.title,
@@ -530,6 +689,7 @@ fun PromptDetailScreen(
 private fun PromptDetailContent(
     promptWithImages: PromptWithImages,
     activeComfyServer: ComfyServerConfig?,
+    dependencyState: PromptDependencyUiState,
     isBusy: Boolean,
     privacyBlurEnabled: Boolean,
     hideNsfw: Boolean,
@@ -539,11 +699,17 @@ private fun PromptDetailContent(
     onGenerateTxt2Img: () -> Unit,
     onPushWorkflowToSidebar: () -> Unit,
     onOpenWorkflowPreview: () -> Unit,
+    onRequestDeleteWorkflow: () -> Unit,
+    onRefreshDependencies: () -> Unit,
+    onSyncAllMissingDependencies: () -> Unit,
     onPushResourceDownload: (PromptResource) -> Unit,
+    onRequestManualUrl: (DependencyCheckItem) -> Unit,
+    onRequestRemoveResource: (PromptResource) -> Unit,
     onCopyFullBlock: () -> Unit,
     onClone: () -> Unit,
     onAddLocalImages: () -> Unit,
     onOpenLightbox: (Int) -> Unit,
+    onRequestDeleteImage: (PromptImage) -> Unit,
     onCopyText: (label: String, text: String, feedback: String) -> Unit,
     onOpenUrl: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -554,6 +720,9 @@ private fun PromptDetailContent(
     val hasApiWorkflow = !prompt.workflowApiJson.isNullOrBlank()
     val hasUiWorkflow = !prompt.workflowUiJson.isNullOrBlank()
     val hasAnyWorkflow = hasApiWorkflow || hasUiWorkflow
+    val hasDependenciesSection = hasAnyWorkflow ||
+        prompt.resources.isNotEmpty() ||
+        (dependencyState.summary?.totalCount ?: 0) > 0
 
     LazyColumn(
         modifier = modifier,
@@ -642,6 +811,7 @@ private fun PromptDetailContent(
                 onDisableHideNsfw = onDisableHideNsfw,
                 onImageClick = onOpenLightbox,
                 onAddLocalImages = onAddLocalImages,
+                onRequestDeleteImage = onRequestDeleteImage,
             )
         }
 
@@ -658,19 +828,25 @@ private fun PromptDetailContent(
                     onGenerateWithWorkflow = onGenerateTxt2Img,
                     onPushWorkflowToSidebar = onPushWorkflowToSidebar,
                     onOpenPreviewExport = onOpenWorkflowPreview,
+                    onRequestDeleteWorkflow = onRequestDeleteWorkflow,
                 )
             }
         }
 
-        // Associated Base Models & LoRAs Resources Card
-        if (prompt.resources.isNotEmpty()) {
-            item(key = "associated_resources") {
-                DetailResourcesCard(
+        // Full Workflow Dependencies Section
+        if (hasDependenciesSection) {
+            item(key = "workflow_dependencies") {
+                DetailWorkflowDependenciesCard(
                     resources = prompt.resources,
+                    dependencyState = dependencyState,
                     activeComfyServer = activeComfyServer,
                     isBusy = isBusy,
                     resolveTargetSubdir = resolveTargetSubdir,
+                    onRefreshInspect = onRefreshDependencies,
+                    onSyncAllMissing = onSyncAllMissingDependencies,
                     onPushDownload = onPushResourceDownload,
+                    onRequestManualUrl = onRequestManualUrl,
+                    onRequestRemoveResource = onRequestRemoveResource,
                     onCopyFileName = { fileName ->
                         onCopyText("模型文件名", fileName, "已复制文件名：$fileName")
                     },
@@ -854,6 +1030,7 @@ private fun DetailOriginalWorkflowCard(
     onGenerateWithWorkflow: () -> Unit,
     onPushWorkflowToSidebar: () -> Unit,
     onOpenPreviewExport: () -> Unit,
+    onRequestDeleteWorkflow: () -> Unit,
 ) {
     DetailSectionCard(
         title = "原图自带工作流",
@@ -958,101 +1135,645 @@ private fun DetailOriginalWorkflowCard(
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("预览 / 复制 / 分享导出 .json")
             }
+
+            OutlinedButton(
+                onClick = onRequestDeleteWorkflow,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.55f),
+                ),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("仅删除附带工作流")
+            }
         }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DetailResourcesCard(
+private fun DetailWorkflowDependenciesCard(
     resources: List<PromptResource>,
+    dependencyState: PromptDependencyUiState,
     activeComfyServer: ComfyServerConfig?,
     isBusy: Boolean,
     resolveTargetSubdir: (PromptResource) -> String,
+    onRefreshInspect: () -> Unit,
+    onSyncAllMissing: () -> Unit,
     onPushDownload: (PromptResource) -> Unit,
+    onRequestManualUrl: (DependencyCheckItem) -> Unit,
+    onRequestRemoveResource: (PromptResource) -> Unit,
     onCopyFileName: (String) -> Unit,
     onOpenDownloadUrl: (String) -> Unit,
 ) {
     val supportsRemoteDownload = activeComfyServer?.capabilities?.supportsColabDownloader == true
+    val summary = dependencyState.summary
+
+    val displayItems = remember(summary, resources) {
+        val rawItems = summary?.allItems ?: resources.map { resource ->
+            val subdir = ComfyDependencyComparator.resolveSubdir(resource)
+            val displayTypeZh = ModelDirMapper.displayTypeZh(
+                type = resource.type,
+                suggestedSubdir = subdir,
+            )
+            val status = if (!resource.downloadUrl.isNullOrBlank()) {
+                DependencyInstallStatus.MISSING_WITH_URL
+            } else {
+                DependencyInstallStatus.UNRESOLVED
+            }
+            DependencyCheckItem(
+                resource = resource,
+                subdir = subdir,
+                displayTypeZh = displayTypeZh,
+                status = status,
+            )
+        }
+        rawItems.sortedBy { item ->
+            val canonical = ModelDirMapper.normalizeSubdir(item.subdir) ?: item.subdir
+            val idx = DEPENDENCY_SUBDIR_ORDER.indexOf(canonical)
+            if (idx >= 0) idx else Int.MAX_VALUE
+        }
+    }
+
+    val titleCountSuffix = if (displayItems.isNotEmpty()) " (${displayItems.size})" else ""
 
     DetailSectionCard(
-        title = "关联底模 & LoRA 资源 (${resources.size})",
+        title = "工作流依赖$titleCountSuffix",
         icon = Icons.Rounded.Extension,
+        trailingAction = {
+            IconButton(
+                onClick = onRefreshInspect,
+                enabled = !dependencyState.isInspecting && !dependencyState.isSyncing,
+                modifier = Modifier.size(34.dp),
+            ) {
+                if (dependencyState.isInspecting) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "重新检测依赖状态",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        },
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            resources.forEach { resource ->
-                val targetSubdir = resolveTargetSubdir(resource)
-                val copyTarget = resource.fileName.ifBlank { resource.name }
-                val hasDownloadUrl = !resource.downloadUrl.isNullOrBlank()
+        // Prominent One-Click Inspect & Download CTA
+        Button(
+            onClick = onSyncAllMissing,
+            enabled = !dependencyState.isSyncing && !isBusy,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (dependencyState.isSyncing) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("正在检测并下载缺失依赖…")
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.CloudDownload,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("一键检测并下载全部缺失模型/编码器")
+            }
+        }
 
+        // Live status overview chips when summary is available
+        if (summary != null && summary.totalCount > 0) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (summary.alreadyInstalled.isNotEmpty()) {
+                    DependencyStatusSummaryPill(
+                        label = "已安装 ${summary.alreadyInstalled.size}",
+                        color = StatusInstalledGreen,
+                    )
+                }
+                if (summary.alreadyQueued.isNotEmpty()) {
+                    DependencyStatusSummaryPill(
+                        label = "下载中 ${summary.alreadyQueued.size}",
+                        color = StatusQueuedBlue,
+                    )
+                }
+                if (summary.triggered.isNotEmpty()) {
+                    DependencyStatusSummaryPill(
+                        label = "缺失 ${summary.triggered.size}",
+                        color = StatusMissingAmber,
+                    )
+                }
+                if (summary.unresolved.isNotEmpty()) {
+                    DependencyStatusSummaryPill(
+                        label = "未知来源 ${summary.unresolved.size}",
+                        color = StatusMissingAmber,
+                        outlinedOnly = true,
+                    )
+                }
+            }
+        }
+
+        val infoBanner = dependencyState.errorMessage?.takeIf { it.isNotBlank() }
+            ?: summary?.skippedReason?.takeIf { it.isNotBlank() }
+        if (infoBanner != null) {
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, StatusMissingAmber.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = StatusMissingAmber,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = infoBanner,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        if (dependencyState.isInspecting && displayItems.isEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "正在对照 ComfyUI 已安装模型与下载队列检测工作流依赖…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else if (displayItems.isEmpty()) {
+            Text(
+                text = "未在该工作流中检测到外部模型或编码器依赖。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                displayItems.forEach { item ->
+                    val resource = item.resource
+                    val displaySubdir = item.subdir.ifBlank { resolveTargetSubdir(resource) }
+                    val resolvedPushDir = resolveTargetSubdir(resource)
+                    val typeBadgeZh = item.displayTypeZh.ifBlank {
+                        ModelDirMapper.displayTypeZh(
+                            type = resource.type,
+                            suggestedSubdir = displaySubdir,
+                        )
+                    }
+                    val copyTarget = resource.fileName.ifBlank { resource.name }
+                    val hasDownloadUrl = !resource.downloadUrl.isNullOrBlank()
+
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = resource.name.ifBlank {
+                                        resource.fileName.ifBlank { "未命名依赖" }
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (resource.weight != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                        ) {
+                                            Text(
+                                                text = "权重 ${formatCleanFloat(resource.weight!!)}",
+                                                style = AtelierPMonoTextStyle.copy(
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                ),
+                                                modifier = Modifier.padding(
+                                                    horizontal = 6.dp,
+                                                    vertical = 2.dp,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { onRequestRemoveResource(resource) },
+                                        enabled = !isBusy,
+                                        modifier = Modifier.size(30.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "移除此依赖",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                // Chinese type badge via ModelDirMapper.displayTypeZh
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                                ) {
+                                    Text(
+                                        text = typeBadgeZh,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    )
+                                }
+
+                                // Real-time ComfyUI status chip
+                                DependencyStatusChip(status = item.status)
+
+                                // Target ComfyUI models/<subdir> badge
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Folder,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        Text(
+                                            text = "models/$displaySubdir",
+                                            style = AtelierPMonoTextStyle.copy(
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (resource.fileName.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = resource.fileName,
+                                            style = AtelierPMonoTextStyle.copy(
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            ),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            val matchedName = item.matchedInstalledName?.trim().orEmpty()
+                            if (item.status == DependencyInstallStatus.INSTALLED &&
+                                matchedName.isNotEmpty() &&
+                                !matchedName.equals(resource.fileName.trim(), ignoreCase = true)
+                            ) {
+                                Text(
+                                    text = "服务器已匹配：$matchedName",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StatusInstalledGreen,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (item.status == DependencyInstallStatus.UNRESOLVED) {
+                                    FilledTonalButton(
+                                        onClick = { onRequestManualUrl(item) },
+                                        enabled = !isBusy && !dependencyState.isSyncing,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Link,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("手动粘贴下载链接")
+                                    }
+                                } else if (item.status == DependencyInstallStatus.MISSING_WITH_URL &&
+                                    supportsRemoteDownload &&
+                                    hasDownloadUrl
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = { onPushDownload(resource) },
+                                        enabled = !isBusy && !dependencyState.isSyncing,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CloudDownload,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("推送下载到 models/$resolvedPushDir")
+                                    }
+                                }
+
+                                if (copyTarget.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = { onCopyFileName(copyTarget) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("复制文件名")
+                                    }
+                                }
+
+                                if (hasDownloadUrl) {
+                                    OutlinedButton(
+                                        onClick = { onOpenDownloadUrl(resource.downloadUrl!!) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("浏览器打开下载链接")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DependencyStatusChip(status: DependencyInstallStatus) {
+    val label = when (status) {
+        DependencyInstallStatus.INSTALLED -> "已安装"
+        DependencyInstallStatus.QUEUED -> "下载中"
+        DependencyInstallStatus.MISSING_WITH_URL -> "缺失"
+        DependencyInstallStatus.UNRESOLVED -> "未知来源"
+    }
+    val tint = when (status) {
+        DependencyInstallStatus.INSTALLED -> StatusInstalledGreen
+        DependencyInstallStatus.QUEUED -> StatusQueuedBlue
+        DependencyInstallStatus.MISSING_WITH_URL -> StatusMissingAmber
+        DependencyInstallStatus.UNRESOLVED -> StatusMissingAmber
+    }
+    val icon = when (status) {
+        DependencyInstallStatus.INSTALLED -> Icons.Rounded.CheckCircle
+        DependencyInstallStatus.QUEUED -> Icons.Rounded.Downloading
+        DependencyInstallStatus.MISSING_WITH_URL -> Icons.Rounded.WarningAmber
+        DependencyInstallStatus.UNRESOLVED -> Icons.AutoMirrored.Rounded.HelpOutline
+    }
+    val isOutlinedOnly = status == DependencyInstallStatus.UNRESOLVED
+    val containerColor = if (isOutlinedOnly) Color.Transparent else tint.copy(alpha = 0.14f)
+    val borderColor = if (isOutlinedOnly) tint.copy(alpha = 0.78f) else tint.copy(alpha = 0.45f)
+
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = tint,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DependencyStatusSummaryPill(
+    label: String,
+    color: Color,
+    outlinedOnly: Boolean = false,
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (outlinedOnly) Color.Transparent else color.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, color.copy(alpha = if (outlinedOnly) 0.72f else 0.4f)),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = color,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+@Composable
+private fun ClearWorkflowConfirmDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (clearResources: Boolean) -> Unit,
+) {
+    var clearResources by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("仅删除附带工作流？") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "将移除该提示词附带的 ComfyUI API/UI 工作流 JSON，提示词正文、参数及本地图片将完整保留。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .clickable { clearResources = !clearResources }
+                        .padding(vertical = 2.dp),
+                ) {
+                    Checkbox(
+                        checked = clearResources,
+                        onCheckedChange = { clearResources = it },
+                    )
+                    Text(
+                        text = "同时清空工作流依赖清单",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(clearResources) }) {
+                Text(
+                    text = "确认删除",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+@Composable
+private fun ManualDependencyUrlDialog(
+    item: DependencyCheckItem,
+    onDismiss: () -> Unit,
+    onConfirm: (manualUrl: String) -> Unit,
+) {
+    val context = LocalContext.current
+    var urlInput by remember(item) { mutableStateOf(item.resource.downloadUrl.orEmpty()) }
+    val trimmed = urlInput.trim()
+    val isValidUrl = trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)
+    val displayName = item.resource.fileName.ifBlank { item.resource.name.ifBlank { "未知模型" } }
+    val typeBadgeZh = item.displayTypeZh.ifBlank {
+        ModelDirMapper.displayTypeZh(item.resource.type, item.subdir)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("手动粘贴下载链接") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
-                    ),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        Text(
+                            text = displayName,
+                            style = AtelierPMonoTextStyle.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = resource.name.ifBlank { resource.fileName.ifBlank { "未命名资源" } },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (resource.weight != null) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                ) {
-                                    Text(
-                                        text = "权重 ${formatCleanFloat(resource.weight!!)}",
-                                        style = AtelierPMonoTextStyle.copy(
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        ),
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (resource.type.isNotBlank()) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
-                                ) {
-                                    Text(
-                                        text = resource.type,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                    )
-                                }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                            ) {
+                                Text(
+                                    text = typeBadgeZh,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
                             }
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerHighest,
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -1063,7 +1784,7 @@ private fun DetailResourcesCard(
                                         modifier = Modifier.size(12.dp),
                                     )
                                     Text(
-                                        text = "models/$targetSubdir",
+                                        text = "models/${item.subdir}",
                                         style = AtelierPMonoTextStyle.copy(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         ),
@@ -1071,82 +1792,61 @@ private fun DetailResourcesCard(
                                 }
                             }
                         }
-
-                        if (resource.fileName.isNotBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                SelectionContainer {
-                                    Text(
-                                        text = resource.fileName,
-                                        style = AtelierPMonoTextStyle.copy(
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                        ),
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (supportsRemoteDownload && hasDownloadUrl) {
-                                FilledTonalButton(
-                                    onClick = { onPushDownload(resource) },
-                                    enabled = !isBusy,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CloudDownload,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("推送下载到 models/$targetSubdir")
-                                }
-                            }
-
-                            if (copyTarget.isNotBlank()) {
-                                OutlinedButton(
-                                    onClick = { onCopyFileName(copyTarget) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("复制文件名")
-                                }
-                            }
-
-                            if (hasDownloadUrl) {
-                                OutlinedButton(
-                                    onClick = { onOpenDownloadUrl(resource.downloadUrl!!) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("浏览器打开下载链接")
-                                }
-                            }
-                        }
                     }
                 }
+
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    label = { Text("模型下载直链 URL") },
+                    placeholder = {
+                        Text(
+                            text = "例如 https://your-host.example/model.safetensors",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                val clip = readTextFromClipboard(context)?.trim().orEmpty()
+                                if (clip.isNotEmpty()) {
+                                    urlInput = clip
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = "粘贴剪贴板链接",
+                            )
+                        }
+                    },
+                    isError = trimmed.isNotEmpty() && !isValidUrl,
+                    supportingText = if (trimmed.isNotEmpty() && !isValidUrl) {
+                        { Text("请输入以 http:// 或 https:// 开头的下载链接") }
+                    } else {
+                        { Text("推送后将自动保存到 models/${item.subdir} 并记住该链接") }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
-        }
-    }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(trimmed) },
+                enabled = isValidUrl,
+            ) {
+                Text("推送下载")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1332,6 +2032,7 @@ private fun DetailGallerySection(
     onDisableHideNsfw: () -> Unit,
     onImageClick: (Int) -> Unit,
     onAddLocalImages: () -> Unit,
+    onRequestDeleteImage: (PromptImage) -> Unit,
 ) {
     val context = LocalContext.current
 
@@ -1568,6 +2269,26 @@ private fun DetailGallerySection(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color.White,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.62f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(8.dp)
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onRequestDeleteImage(image) },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "删除此图片",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp),
                                     )
                                 }
                             }

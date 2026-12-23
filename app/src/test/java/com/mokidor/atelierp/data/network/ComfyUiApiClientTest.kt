@@ -540,4 +540,145 @@ class ComfyUiApiClientTest {
         assertTrue(freeBody.contains("\"unload_models\":true"))
         assertTrue(freeBody.contains("\"free_memory\":true"))
     }
+
+    @Test
+    fun fetchResourcesInspectsExtendedDirectoriesWithObjectInfoAndSilent404Fallbacks() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/models/diffusion_models" -> MockResponse().setResponseCode(200).setBody("""["flux_dev.safetensors"]""")
+                "/api/models/checkpoints" -> MockResponse().setResponseCode(200).setBody("""["sdxl.safetensors"]""")
+                "/api/models/text_encoders" -> MockResponse().setResponseCode(200).setBody("""["qwen_3_4b.safetensors"]""")
+                "/api/models/clip" -> MockResponse().setResponseCode(200).setBody("""["clip_l.safetensors"]""")
+                "/api/models/vae" -> MockResponse().setResponseCode(200).setBody("""["ae.safetensors"]""")
+                "/api/models/loras" -> MockResponse().setResponseCode(200).setBody("""["ink.safetensors"]""")
+                "/api/models/controlnet" -> MockResponse().setResponseCode(200).setBody("""["union_pro.safetensors"]""")
+                // Empty /api/models/upscale_models triggers fallback to /api/object_info/UpscaleModelLoader
+                "/api/models/upscale_models" -> MockResponse().setResponseCode(200).setBody("""[]""")
+                "/api/object_info/UpscaleModelLoader" -> MockResponse().setResponseCode(200).setBody(
+                    """{"UpscaleModelLoader":{"input":{"required":{"model_name":[["4x-UltraSharp.pth","RealESRGAN_x4plus.pth"]]}}}}""",
+                )
+                // 404 on /api/models/clip_vision triggers fallback to /api/object_info/CLIPVisionLoader
+                "/api/models/clip_vision" -> MockResponse().setResponseCode(404)
+                "/api/object_info/CLIPVisionLoader" -> MockResponse().setResponseCode(200).setBody(
+                    """{"CLIPVisionLoader":{"input":{"required":{"clip_name":["COMBO",{"options":["clip_vision_h.safetensors"]}]}}}}""",
+                )
+                "/api/models/embeddings" -> MockResponse().setResponseCode(200).setBody("""["EasyNegative.pt"]""")
+                "/api/object_info/KSampler" -> MockResponse().setResponseCode(200).setBody("""{"KSampler":{"input":{"required":{}}}}""")
+                "/api/object_info/CLIPLoader" -> MockResponse().setResponseCode(200).setBody("""{"CLIPLoader":{"input":{"required":{}}}}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val full = client.fetchResources(testServer(), null).getOrThrow()
+        assertEquals(listOf("union_pro.safetensors"), full.controlnets)
+        assertEquals(listOf("4x-UltraSharp.pth", "RealESRGAN_x4plus.pth"), full.upscaleModels)
+        assertEquals(listOf("clip_vision_h.safetensors"), full.clipVisions)
+        assertEquals(listOf("EasyNegative.pt"), full.embeddings)
+
+        // When all 4 extended dirs (and their object_info fallbacks) return 404/500, silently fall back to emptyList()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/models/checkpoints" -> MockResponse().setResponseCode(200).setBody("""["sdxl.safetensors"]""")
+                "/api/models/controlnet" -> MockResponse().setResponseCode(404)
+                "/api/models/upscale_models" -> MockResponse().setResponseCode(500).setBody("dir missing")
+                "/api/models/clip_vision" -> MockResponse().setResponseCode(404)
+                "/api/models/embeddings" -> MockResponse().setResponseCode(404)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val degraded = client.fetchResources(testServer(), null).getOrThrow()
+        assertEquals(listOf("sdxl.safetensors"), degraded.checkpoints)
+        assertTrue(degraded.controlnets.isEmpty())
+        assertTrue(degraded.upscaleModels.isEmpty())
+        assertTrue(degraded.clipVisions.isEmpty())
+        assertTrue(degraded.embeddings.isEmpty())
+    }
+
+    @Test
+    fun remoteWorkflowListGuardedUploadAndDeleteWorkCorrectly() = runTest {
+        // 1. Modern full_info=true JSON array of objects (filters out non-.json files)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                [
+                  {"path": "workflows/source_101_neon.json", "size": 2048, "modified": 1735000000.5},
+                  {"path": "sub/portrait_v2.json", "size": 512, "modified": 1735000100.0},
+                  {"path": "notes.txt", "size": 32, "modified": 1735000001.0},
+                  {"path": "sub", "type": "directory", "size": 0}
+                ]
+                """.trimIndent(),
+            ),
+        )
+        val fullInfoList = client.listRemoteWorkflows(testServer(), null).getOrThrow()
+        val listReq1 = server.takeRequest()
+        assertEquals("GET", listReq1.method)
+        assertEquals("/api/userdata?dir=workflows&full_info=true", listReq1.path)
+        assertEquals(2, fullInfoList.size)
+        assertEquals("source_101_neon.json", fullInfoList[0].name)
+        assertEquals("source_101_neon.json", fullInfoList[0].path)
+        assertEquals(2048L, fullInfoList[0].sizeBytes)
+        assertEquals(1735000000.5, fullInfoList[0].modifiedAtEpochSec ?: 0.0, 0.001)
+        assertEquals("portrait_v2.json", fullInfoList[1].name)
+        assertEquals("sub/portrait_v2.json", fullInfoList[1].path)
+
+        // 2. Legacy string array format
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("""["legacy_one.json", "nested/legacy_two.json", "thumb.png"]"""),
+        )
+        val legacyList = client.listRemoteWorkflows(testServer(), null).getOrThrow()
+        server.takeRequest()
+        assertEquals(2, legacyList.size)
+        assertEquals("legacy_one.json", legacyList[0].name)
+        assertEquals("legacy_one.json", legacyList[0].path)
+        assertEquals(0L, legacyList[0].sizeBytes)
+        assertNull(legacyList[0].modifiedAtEpochSec)
+        assertEquals("legacy_two.json", legacyList[1].name)
+        assertEquals("nested/legacy_two.json", legacyList[1].path)
+
+        // 3. Guarded upload with overwrite=false receiving HTTP 409 Conflict
+        val wfJson = """{"1":{"class_type":"SaveImage","inputs":{}}}"""
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"File already exists"}"""))
+        val conflictRes = client.uploadWorkflowToUserdataWithOverwrite(
+            server = testServer(),
+            secret = null,
+            fileName = "source_101_neon.json",
+            workflowJson = wfJson,
+            overwrite = false,
+        )
+        assertTrue(conflictRes.isFailure)
+        val err409 = conflictRes.exceptionOrNull() as? AppError.HttpError
+        assertTrue("Expected AppError.HttpError(409), got ${conflictRes.exceptionOrNull()}", err409?.statusCode == 409)
+        assertTrue(err409!!.userMessage.contains("409"))
+        val reqConflict = server.takeRequest()
+        assertEquals("POST", reqConflict.method)
+        assertEquals("/api/userdata/workflows%2Fsource_101_neon.json?overwrite=false", reqConflict.path)
+
+        // 4. Explicit upload with overwrite=true succeeds and returns normalized filename
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        val overwriteRes = client.uploadWorkflowToUserdataWithOverwrite(
+            server = testServer(),
+            secret = null,
+            fileName = "source_101_neon",
+            workflowJson = wfJson,
+            overwrite = true,
+        )
+        assertTrue(overwriteRes.isSuccess)
+        assertEquals("source_101_neon.json", overwriteRes.getOrThrow())
+        val reqOverwrite = server.takeRequest()
+        assertEquals("POST", reqOverwrite.method)
+        assertEquals("/api/userdata/workflows%2Fsource_101_neon.json?overwrite=true", reqOverwrite.path)
+
+        // 5. Delete remote workflow
+        server.enqueue(MockResponse().setResponseCode(204))
+        val deleteRes = client.deleteRemoteWorkflow(
+            server = testServer(),
+            secret = null,
+            fileName = "workflows/source_101_neon.json",
+        )
+        assertTrue(deleteRes.isSuccess)
+        val reqDelete = server.takeRequest()
+        assertEquals("DELETE", reqDelete.method)
+        assertEquals("/api/userdata/workflows%2Fsource_101_neon.json", reqDelete.path)
+    }
 }

@@ -633,4 +633,77 @@ class DiscoveryApiClientTest {
         assertEquals("LORA #99999", unresolved.name)
         assertNull(unresolved.downloadUrl)
     }
+
+    @Test
+    fun searchModelsByFilenameEnforcesStrictV1QueryRulesAndRanksExactBasenameFirst() = runTest {
+        val responseBody = """
+            {
+              "items": [
+                {
+                  "id": 3001,
+                  "name": "Neon Cyber Style",
+                  "type": "LORA",
+                  "modelVersions": [
+                    {
+                      "id": 4001,
+                      "name": "v2.0 ckpt",
+                      "baseModel": "Flux.1 D",
+                      "downloadUrl": "$baseUrl/api/download/models/4001",
+                      "files": [
+                        {
+                          "name": "neon-cyber-v2.ckpt",
+                          "primary": true,
+                          "downloadUrl": "$baseUrl/api/download/models/4001?type=Model"
+                        }
+                      ]
+                    },
+                    {
+                      "id": 4002,
+                      "name": "v2.0 safetensors",
+                      "baseModel": "Flux.1 D",
+                      "downloadUrl": "$baseUrl/api/download/models/4002",
+                      "files": [
+                        {
+                          "name": "neon_cyber_v2.safetensors",
+                          "primary": true,
+                          "downloadUrl": "$baseUrl/api/download/models/4002?type=Model",
+                          "hashes": {"AutoV2": "FACE123456"}
+                        },
+                        {
+                          "name": "completely_unrelated.safetensors",
+                          "primary": false,
+                          "downloadUrl": "$baseUrl/api/download/models/4002?type=Other"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody(responseBody))
+        val matches = client.searchModelsByFilename(
+            site = testSite(nsfwEnabled = true),
+            apiKey = "search-key-1",
+            fileName = "styles/neon_cyber_v2.safetensors",
+        ).getOrThrow()
+
+        val req = server.takeRequest()
+        assertEquals("/api/v1/models", req.requestUrl?.encodedPath)
+        assertEquals("neon_cyber_v2", req.requestUrl?.queryParameter("query"))
+        assertEquals("true", req.requestUrl?.queryParameter("nsfw"))
+        assertNull("browsingLevel must NEVER be sent", req.requestUrl?.queryParameter("browsingLevel"))
+        assertNull("period must NEVER be sent with query", req.requestUrl?.queryParameter("period"))
+        assertEquals("Bearer search-key-1", req.getHeader("Authorization"))
+
+        assertEquals(2, matches.size)
+        // Exact basename match ranks first ahead of normalized stem match; unrelated file excluded
+        assertEquals("neon_cyber_v2.safetensors", matches[0].fileName)
+        assertEquals("4002", matches[0].modelVersionId)
+        assertEquals("$baseUrl/api/download/models/4002?type=Model", matches[0].downloadUrl)
+        assertEquals("FACE123456", matches[0].sha256OrAutoV2Hash)
+        assertEquals("loras", matches[0].suggestedSubdir)
+        assertEquals("neon-cyber-v2.ckpt", matches[1].fileName)
+    }
 }

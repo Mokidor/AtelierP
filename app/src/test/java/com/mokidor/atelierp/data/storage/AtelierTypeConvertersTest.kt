@@ -54,6 +54,7 @@ class AtelierTypeConvertersTest {
                 hash = "A1B2C3D4E5",
                 downloadUrl = "https://cdn.example/models/456789",
                 suggestedSubdir = "loras",
+                resolutionTier = 1,
             ),
             PromptResource(
                 name = "Illustrious Base",
@@ -64,10 +65,17 @@ class AtelierTypeConvertersTest {
                 hash = null,
                 downloadUrl = null,
                 suggestedSubdir = "checkpoints",
+                resolutionTier = null,
             ),
         )
         val encoded = converters.fromPromptResourceList(resources)
         assertEquals(resources, converters.toPromptResourceList(encoded))
+
+        // Legacy v1 JSON without resolutionTier decodes cleanly with resolutionTier = null
+        val legacyJson = """[{"name":"Old VAE","fileName":"ae.safetensors","type":"VAE","suggestedSubdir":"vae"}]"""
+        val decodedLegacy = converters.toPromptResourceList(legacyJson)
+        assertEquals(1, decodedLegacy.size)
+        assertEquals(null, decodedLegacy.first().resolutionTier)
 
         val emptyEncoded = converters.fromPromptResourceList(emptyList())
         assertEquals(emptyList<PromptResource>(), converters.toPromptResourceList(emptyEncoded))

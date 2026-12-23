@@ -4,7 +4,10 @@ import com.mokidor.atelierp.data.local.AtelierTypeConverters
 import com.mokidor.atelierp.data.local.dao.PromptDao
 import com.mokidor.atelierp.data.local.entity.toDomain
 import com.mokidor.atelierp.data.local.entity.toEntity
+import com.mokidor.atelierp.domain.model.DuplicateMatch
+import com.mokidor.atelierp.domain.model.DuplicateMatchReason
 import com.mokidor.atelierp.domain.model.LoraSpec
+import com.mokidor.atelierp.domain.model.PromptDedupIndex
 import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.PromptImage
 import com.mokidor.atelierp.domain.model.PromptResource
@@ -12,6 +15,9 @@ import com.mokidor.atelierp.domain.model.PromptSortOrder
 import com.mokidor.atelierp.domain.model.PromptSummary
 import com.mokidor.atelierp.domain.model.PromptSummaryWithImages
 import com.mokidor.atelierp.domain.model.PromptWithImages
+import com.mokidor.atelierp.domain.parser.DeduplicationEngine
+import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
+import com.mokidor.atelierp.domain.parser.WorkflowDependencyExtractor
 import com.mokidor.atelierp.domain.repository.LocalImageStore
 import com.mokidor.atelierp.domain.repository.PromptRepository
 import kotlinx.coroutines.flow.Flow
@@ -85,6 +91,11 @@ class PromptRepositoryImpl(
         }
     }
 
+    override fun observePromptDedupIndex(): Flow<List<PromptDedupIndex>> =
+        promptDao.observePromptDedupIndex().map { rows ->
+            rows.map { it.toDomain() }
+        }
+
     override fun observePromptWithImages(promptId: String): Flow<PromptWithImages?> =
         promptDao.observePromptWithImages(promptId).map { it?.toDomain() }
 
@@ -128,14 +139,7 @@ class PromptRepositoryImpl(
 
         val resolvedCoverId = when {
             !entry.coverImageId.isNullOrBlank() -> entry.coverImageId.trim()
-            existing?.coverImageId != null -> {
-                val existingCover = promptDao.getImageById(existing.coverImageId)
-                if (existingCover != null && existingCover.promptId == resolvedId) {
-                    existing.coverImageId
-                } else {
-                    null
-                }
-            }
+            existing?.coverImageId != null -> resolveExistingCoverId(resolvedId, existing.coverImageId)
             else -> null
         }
 
@@ -149,6 +153,12 @@ class PromptRepositoryImpl(
             else -> now
         }
 
+        val cleanSourceUrl = entry.sourceUrl.trim()
+        val cleanWorkflowApi = entry.workflowApiJson?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanWorkflowUi = entry.workflowUiJson?.trim()?.takeIf { it.isNotEmpty() }
+        val canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(cleanSourceUrl)
+        val workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(cleanWorkflowApi, cleanWorkflowUi)
+
         val normalized = entry.copy(
             id = resolvedId,
             title = entry.title.trim(),
@@ -160,15 +170,17 @@ class PromptRepositoryImpl(
             seed = entry.seed.trim(),
             sampler = entry.sampler.trim(),
             scheduler = entry.scheduler.trim(),
-            sourceUrl = entry.sourceUrl.trim(),
+            sourceUrl = cleanSourceUrl,
             notes = entry.notes.trim(),
             coverImageId = resolvedCoverId,
             createdAt = resolvedCreatedAt,
             updatedAt = resolvedUpdatedAt,
-            workflowApiJson = entry.workflowApiJson?.trim()?.takeIf { it.isNotEmpty() },
-            workflowUiJson = entry.workflowUiJson?.trim()?.takeIf { it.isNotEmpty() },
+            workflowApiJson = cleanWorkflowApi,
+            workflowUiJson = cleanWorkflowUi,
             resources = normalizeResources(entry.resources),
             isNsfw = entry.isNsfw,
+            canonicalSourceKey = canonicalSourceKey,
+            workflowFingerprint = workflowFingerprint,
         )
 
         promptDao.upsertPrompt(normalized.toEntity())
@@ -181,6 +193,23 @@ class PromptRepositoryImpl(
         for (image in images) {
             if (promptDao.countImagesByLocalPath(image.localPath) == 0) {
                 localImageStore.deleteImage(image.localPath)
+            }
+        }
+    }
+
+    override suspend fun deletePrompts(promptIds: Collection<String>) {
+        val distinctIds = promptIds.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        if (distinctIds.isEmpty()) return
+
+        val images = promptDao.getImagesForPrompts(distinctIds)
+        promptDao.deletePromptsByIds(distinctIds)
+        for (localPath in images.asSequence().map { it.localPath }.filter { it.isNotBlank() }.distinct()) {
+            if (promptDao.countImagesByLocalPath(localPath) == 0) {
+                localImageStore.deleteImage(localPath)
             }
         }
     }
@@ -238,9 +267,16 @@ class PromptRepositoryImpl(
 
         promptDao.deleteImage(imageId)
 
-        if (prompt != null && (prompt.coverImageId == imageId || image.isCover)) {
-            val remaining = promptDao.getImagesForPrompt(image.promptId)
-            val nextCoverId = remaining.firstOrNull()?.id
+        val remaining = promptDao.getImagesForPrompt(image.promptId)
+        val needsCoverSwitch = prompt != null && (
+            prompt.coverImageId == imageId ||
+                image.isCover ||
+                (prompt.coverImageId != null && remaining.none { it.id == prompt.coverImageId })
+            )
+
+        if (needsCoverSwitch) {
+            val nextCoverId = remaining.firstOrNull { !it.isNsfw }?.id
+                ?: remaining.firstOrNull()?.id
             promptDao.setCoverImageTransaction(
                 promptId = image.promptId,
                 imageId = nextCoverId,
@@ -259,18 +295,24 @@ class PromptRepositoryImpl(
         val source = promptDao.getPromptById(promptId)?.toDomain() ?: return null
         val now = clock()
         val baseTitle = source.title.trim().ifBlank { "未命名提示词" }
+        val cleanSourceUrl = source.sourceUrl.trim()
+        val cleanWorkflowApi = source.workflowApiJson?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanWorkflowUi = source.workflowUiJson?.trim()?.takeIf { it.isNotEmpty() }
         val cloned = source.copy(
             id = UUID.randomUUID().toString(),
             title = baseTitle + newTitleSuffix,
             tags = normalizeTags(source.tags),
             loras = normalizeLoras(source.loras),
-            workflowApiJson = source.workflowApiJson?.trim()?.takeIf { it.isNotEmpty() },
-            workflowUiJson = source.workflowUiJson?.trim()?.takeIf { it.isNotEmpty() },
+            sourceUrl = cleanSourceUrl,
+            workflowApiJson = cleanWorkflowApi,
+            workflowUiJson = cleanWorkflowUi,
             resources = normalizeResources(source.resources),
             coverImageId = null,
             createdAt = now,
             updatedAt = now,
             isNsfw = source.isNsfw,
+            canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(cleanSourceUrl),
+            workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(cleanWorkflowApi, cleanWorkflowUi),
         )
         promptDao.upsertPrompt(cloned.toEntity())
         return cloned
@@ -298,6 +340,7 @@ class PromptRepositoryImpl(
     ) {
         val cleanApi = workflowApiJson?.trim()?.takeIf { it.isNotEmpty() }
         val cleanUi = workflowUiJson?.trim()?.takeIf { it.isNotEmpty() }
+        val workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(cleanApi, cleanUi)
         val cleanedResources = resources?.let { normalizeResources(it) }
         val encodedResources = cleanedResources?.let { AtelierTypeConverters.encodePromptResources(it) }
         val resourceCount = cleanedResources?.size
@@ -306,10 +349,284 @@ class PromptRepositoryImpl(
             promptId = promptId,
             workflowApiJson = cleanApi,
             workflowUiJson = cleanUi,
+            workflowFingerprint = workflowFingerprint,
             resourcesJson = encodedResources,
             resourceCount = resourceCount,
             updatedAt = clock(),
         )
+    }
+
+    override suspend fun findDuplicate(
+        candidate: PromptEntry,
+        excludeId: String?,
+    ): DuplicateMatch? {
+        val cleanExcludeId = excludeId?.trim()?.takeIf { it.isNotEmpty() }
+        val candCanonicalKey = candidate.canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DeduplicationEngine.extractCanonicalSourceKey(candidate.sourceUrl)
+        val candNormUrl = DeduplicationEngine.normalizeSourceUrl(candidate.sourceUrl)
+        val candFingerprint = candidate.workflowFingerprint?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DeduplicationEngine.computeWorkflowFingerprint(candidate.workflowApiJson, candidate.workflowUiJson)
+
+        // Fast indexed path for Tier 1 (highest priority) or Tier 3 when no sourceUrl exists.
+        if (!candCanonicalKey.isNullOrBlank()) {
+            val indexedKeyHit = promptDao.findByCanonicalSourceKey(candCanonicalKey)
+                .firstOrNull { cleanExcludeId == null || it.id != cleanExcludeId }
+            if (indexedKeyHit != null) {
+                return DuplicateMatch(
+                    existingPrompt = indexedKeyHit.toDomain(),
+                    reason = DuplicateMatchReason.CANONICAL_SOURCE_KEY,
+                )
+            }
+        } else if (candNormUrl.isBlank() && !candFingerprint.isNullOrBlank()) {
+            val indexedFpHit = promptDao.findByWorkflowFingerprint(candFingerprint)
+                .firstOrNull { cleanExcludeId == null || it.id != cleanExcludeId }
+            if (indexedFpHit != null) {
+                return DuplicateMatch(
+                    existingPrompt = indexedFpHit.toDomain(),
+                    reason = DuplicateMatchReason.WORKFLOW_FINGERPRINT,
+                )
+            }
+        }
+
+        // Full 4-tier priority fallback covering legacy v1 rows, normalized URL, fingerprint, and title+positive.
+        val allExisting = promptDao.getAllPromptsOnce().map { it.toDomain() }
+        return DeduplicationEngine.findDuplicateMatch(
+            candidate = candidate,
+            existingPrompts = allExisting,
+            excludeId = cleanExcludeId,
+        )
+    }
+
+    override suspend fun overwritePromptEnrichingWorkflow(
+        existingId: String,
+        incoming: PromptEntry,
+    ): PromptEntry {
+        val resolvedExistingId = existingId.trim()
+        val existing = promptDao.getPromptById(resolvedExistingId)?.toDomain()
+            ?: return upsertPrompt(incoming.copy(id = resolvedExistingId))
+
+        val now = clock()
+        val mergedWorkflowApi = chooseRicherWorkflowJson(existing.workflowApiJson, incoming.workflowApiJson)
+        val mergedWorkflowUi = chooseRicherWorkflowJson(existing.workflowUiJson, incoming.workflowUiJson)
+
+        val combinedExternalResources = MetaResourceExtractor.mergeResources(
+            normalizeResources(existing.resources) + normalizeResources(incoming.resources),
+        )
+        val extractedWorkflowResources = WorkflowDependencyExtractor.extract(
+            workflowApiJson = mergedWorkflowApi,
+            workflowUiJson = mergedWorkflowUi,
+        )
+        val mergedResources = normalizeResources(
+            WorkflowDependencyExtractor.mergeWithExternalResources(
+                externalResources = combinedExternalResources,
+                workflowResources = extractedWorkflowResources,
+            ),
+        )
+
+        val mergedBaseModel = incoming.baseModel.trim()
+            .ifBlank { existing.baseModel.trim() }
+            .ifBlank { inferBaseModelFromResources(mergedResources) }
+        val mergedLoras = mergeLorasWithResources(
+            existingLoras = existing.loras,
+            incomingLoras = incoming.loras,
+            mergedResources = mergedResources,
+        )
+        val mergedSourceUrl = incoming.sourceUrl.trim().ifBlank { existing.sourceUrl.trim() }
+        val mergedCanonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(mergedSourceUrl)
+            ?: existing.canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() }
+            ?: incoming.canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() }
+        val mergedWorkflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
+            workflowApiJson = mergedWorkflowApi,
+            workflowUiJson = mergedWorkflowUi,
+        )
+        val mergedCoverImageId = resolveExistingCoverId(resolvedExistingId, existing.coverImageId)
+        val mergedCreatedAt = when {
+            existing.createdAt > 0L -> existing.createdAt
+            incoming.createdAt > 0L -> incoming.createdAt
+            else -> now
+        }
+
+        val merged = PromptEntry(
+            id = resolvedExistingId,
+            title = incoming.title.trim().ifBlank { existing.title.trim() },
+            positivePrompt = incoming.positivePrompt.trim().ifBlank { existing.positivePrompt.trim() },
+            negativePrompt = incoming.negativePrompt.trim().ifBlank { existing.negativePrompt.trim() },
+            tags = normalizeTags(existing.tags + incoming.tags),
+            baseModel = mergedBaseModel,
+            loras = mergedLoras,
+            seed = incoming.seed.trim().ifBlank { existing.seed.trim() },
+            steps = incoming.steps ?: existing.steps,
+            cfg = incoming.cfg ?: existing.cfg,
+            sampler = incoming.sampler.trim().ifBlank { existing.sampler.trim() },
+            scheduler = incoming.scheduler.trim().ifBlank { existing.scheduler.trim() },
+            width = incoming.width ?: existing.width,
+            height = incoming.height ?: existing.height,
+            sourceUrl = mergedSourceUrl,
+            notes = incoming.notes.trim().ifBlank { existing.notes.trim() },
+            coverImageId = mergedCoverImageId,
+            createdAt = mergedCreatedAt,
+            updatedAt = now,
+            workflowApiJson = mergedWorkflowApi,
+            workflowUiJson = mergedWorkflowUi,
+            resources = mergedResources,
+            isNsfw = existing.isNsfw || incoming.isNsfw,
+            canonicalSourceKey = mergedCanonicalSourceKey,
+            workflowFingerprint = mergedWorkflowFingerprint,
+        )
+
+        promptDao.upsertPrompt(merged.toEntity())
+        return merged
+    }
+
+    override suspend fun clearPromptWorkflow(
+        promptId: String,
+        clearResources: Boolean,
+    ) {
+        promptDao.clearWorkflow(
+            promptId = promptId,
+            clearResources = clearResources,
+            updatedAt = clock(),
+        )
+    }
+
+    override suspend fun removePromptResource(
+        promptId: String,
+        resource: PromptResource,
+    ) {
+        val existing = promptDao.getPromptById(promptId) ?: return
+        val currentResources = AtelierTypeConverters.decodePromptResources(existing.resourcesJson)
+        if (currentResources.isEmpty()) return
+
+        val remaining = if (currentResources.any { it == resource }) {
+            currentResources.filterNot { it == resource }
+        } else {
+            currentResources.filterNot { candidate -> matchesResourceForRemoval(candidate, resource) }
+        }
+        if (remaining.size == currentResources.size) return
+
+        val cleanedRemaining = normalizeResources(remaining)
+        val workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
+            existing.workflowApiJson,
+            existing.workflowUiJson,
+        )
+        promptDao.updateWorkflowAndResources(
+            promptId = promptId,
+            workflowApiJson = existing.workflowApiJson,
+            workflowUiJson = existing.workflowUiJson,
+            workflowFingerprint = workflowFingerprint,
+            resourcesJson = AtelierTypeConverters.encodePromptResources(cleanedRemaining),
+            resourceCount = cleanedRemaining.size,
+            updatedAt = clock(),
+        )
+    }
+
+    private suspend fun resolveExistingCoverId(promptId: String, candidateCoverId: String?): String? {
+        val trimmed = candidateCoverId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val existingCover = promptDao.getImageById(trimmed)
+        return if (existingCover != null && existingCover.promptId == promptId) trimmed else null
+    }
+
+    private fun chooseRicherWorkflowJson(existingJson: String?, incomingJson: String?): String? {
+        val ex = existingJson?.trim()?.takeIf { it.isNotEmpty() }
+        val inc = incomingJson?.trim()?.takeIf { it.isNotEmpty() }
+        if (ex == null) return inc
+        if (inc == null) return ex
+
+        val exDeps = WorkflowDependencyExtractor.extractFromRawJson(ex).size
+        val incDeps = WorkflowDependencyExtractor.extractFromRawJson(inc).size
+        return when {
+            incDeps > exDeps -> inc
+            exDeps > incDeps -> ex
+            inc.length >= ex.length -> inc
+            else -> ex
+        }
+    }
+
+    private fun inferBaseModelFromResources(resources: List<PromptResource>): String {
+        val preferred = resources.firstOrNull {
+            it.type.equals("DiffusionModel", ignoreCase = true) ||
+                it.suggestedSubdir.equals("diffusion_models", ignoreCase = true)
+        } ?: resources.firstOrNull {
+            it.type.equals("Checkpoint", ignoreCase = true) ||
+                it.suggestedSubdir.equals("checkpoints", ignoreCase = true)
+        } ?: return ""
+        return preferred.fileName.trim().ifBlank { preferred.name.trim() }
+    }
+
+    private fun mergeLorasWithResources(
+        existingLoras: List<LoraSpec>,
+        incomingLoras: List<LoraSpec>,
+        mergedResources: List<PromptResource>,
+    ): List<LoraSpec> {
+        val byKey = LinkedHashMap<String, LoraSpec>()
+        for (spec in normalizeLoras(existingLoras)) {
+            val key = loraIdentityKey(spec.name)
+            if (key.isNotEmpty()) byKey[key] = spec
+        }
+        for (spec in normalizeLoras(incomingLoras)) {
+            val key = loraIdentityKey(spec.name)
+            if (key.isNotEmpty()) byKey[key] = spec
+        }
+        for (res in mergedResources) {
+            if (!MetaResourceExtractor.isLoraType(res.type)) continue
+            val candidateName = res.fileName.trim().ifBlank { res.name.trim() }
+            if (candidateName.isEmpty()) continue
+            val key = loraIdentityKey(candidateName)
+            if (key.isNotEmpty() && key !in byKey) {
+                val weight = res.weight ?: 1.0f
+                byKey[key] = LoraSpec(
+                    name = candidateName,
+                    strengthModel = weight,
+                    strengthClip = weight,
+                )
+            }
+        }
+        return byKey.values.toList()
+    }
+
+    private fun loraIdentityKey(rawName: String): String {
+        val base = rawName.trim().replace('\\', '/').substringAfterLast('/').lowercase()
+        val withoutExt = MODEL_EXTENSIONS.firstOrNull { ext -> base.endsWith(ext) && base.length > ext.length }
+            ?.let { ext -> base.substring(0, base.length - ext.length) }
+            ?: base
+        return withoutExt.replace(NON_IDENTITY_CHAR_REGEX, "")
+    }
+
+    private fun matchesResourceForRemoval(candidate: PromptResource, target: PromptResource): Boolean {
+        val candVer = candidate.modelVersionId?.trim().orEmpty()
+        val targVer = target.modelVersionId?.trim().orEmpty()
+        if (candVer.isNotEmpty() && targVer.isNotEmpty() && candVer.equals(targVer, ignoreCase = true)) {
+            return true
+        }
+
+        val candHash = candidate.hash?.trim().orEmpty()
+        val targHash = target.hash?.trim().orEmpty()
+        if (candHash.isNotEmpty() && targHash.isNotEmpty() && candHash.equals(targHash, ignoreCase = true)) {
+            return true
+        }
+
+        val candFile = candidate.fileName.trim().replace('\\', '/')
+        val targFile = target.fileName.trim().replace('\\', '/')
+        if (candFile.isNotEmpty() && targFile.isNotEmpty() && candFile.equals(targFile, ignoreCase = true)) {
+            val candSubdir = candidate.suggestedSubdir?.trim().orEmpty()
+            val targSubdir = target.suggestedSubdir?.trim().orEmpty()
+            if (candSubdir.isEmpty() || targSubdir.isEmpty() || candSubdir.equals(targSubdir, ignoreCase = true)) {
+                return true
+            }
+        }
+
+        val candName = candidate.name.trim()
+        val targName = target.name.trim()
+        if (candName.isNotEmpty() && targName.isNotEmpty() && candName.equals(targName, ignoreCase = true)) {
+            val sameType = candidate.type.trim().equals(target.type.trim(), ignoreCase = true)
+            val sameSubdir = candidate.suggestedSubdir?.trim().orEmpty()
+                .equals(target.suggestedSubdir?.trim().orEmpty(), ignoreCase = true)
+            if (sameType && sameSubdir) {
+                return true
+            }
+        }
+
+        return false
     }
 
     private fun tokenizeQuery(query: String): List<String> =
@@ -480,5 +797,15 @@ class PromptRepositoryImpl(
 
     companion object {
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val NON_IDENTITY_CHAR_REGEX = Regex("""[^a-z0-9\u4e00-\u9fff]""")
+        private val MODEL_EXTENSIONS = listOf(
+            ".safetensors",
+            ".ckpt",
+            ".pt",
+            ".pth",
+            ".bin",
+            ".gguf",
+            ".onnx",
+        )
     }
 }

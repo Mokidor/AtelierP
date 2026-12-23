@@ -429,9 +429,9 @@ class BackupRepositoryImplTest {
                 ),
                 PromptEntry(
                     id = "brand-new-p2",
-                    title = "Studio Portrait",
-                    positivePrompt = "soft rim light, 85mm lens",
-                    seed = "9007199254740994", // different seed -> not duplicate
+                    title = "Studio Portrait V2",
+                    positivePrompt = "soft rim light, 85mm lens, editorial backdrop",
+                    seed = "9007199254740994", // distinct title + prompt -> imported
                 ),
             ),
             servers = listOf(
@@ -451,7 +451,8 @@ class BackupRepositoryImplTest {
             workflowTemplates = listOf(
                 originalPayload.workflowTemplates.first().copy(
                     id = "new-t1-dup",
-                    name = "turbo flow",
+                    name = "turbo flow renamed",
+                    apiPromptJson = """{"3":{"inputs":{"seed":"{{SEED}}"},"class_type":"KSampler"}}""",
                 ),
             ),
         )
@@ -468,6 +469,147 @@ class BackupRepositoryImplTest {
         assertEquals(0, result.templatesImported)
         assertEquals(1, result.templatesSkipped)
         assertEquals(2, promptRepo.observeAllPromptsWithImages().first().size)
+    }
+
+    @Test
+    fun importJson_enforcesFourPriorityPromptDedupAndTemplateContentFingerprintDedup() = runTest {
+        val secretStore = FakeSecretStore()
+        val promptRepo = FakePromptRepository()
+        val serverRepo = FakeServerRepository(secretStore)
+        val siteRepo = FakeDiscoverySiteRepository(secretStore)
+        val templateRepo = FakeWorkflowTemplateRepository()
+
+        val wfApi = """{"1":{"class_type":"UNETLoader","inputs":{"unet_name":"flux_dev.safetensors"}},"2":{"class_type":"VAELoader","inputs":{"vae_name":"ae.safetensors"}}}"""
+        val wfApiReordered = """{"2":{"inputs":{"vae_name":"ae.safetensors"},"class_type":"VAELoader"},"1":{"inputs":{"unet_name":"flux_dev.safetensors"},"class_type":"UNETLoader"}}"""
+
+        promptRepo.upsertPrompt(
+            PromptEntry(
+                id = "ex-1",
+                title = "Mirror Original",
+                positivePrompt = "sunset valley",
+                sourceUrl = "https://mirror-a.example/images/12345",
+            ),
+        )
+        promptRepo.upsertPrompt(
+            PromptEntry(
+                id = "ex-2",
+                title = "Blog Entry",
+                positivePrompt = "ceramic teacup",
+                sourceUrl = "https://blog.example/articles/teacup-guide/",
+            ),
+        )
+        promptRepo.upsertPrompt(
+            PromptEntry(
+                id = "ex-3",
+                title = "Workflow Original",
+                positivePrompt = "glass prism",
+                workflowApiJson = wfApi,
+            ),
+        )
+        promptRepo.upsertPrompt(
+            PromptEntry(
+                id = "ex-4",
+                title = "Rainy Alley",
+                positivePrompt = "cyberpunk neon puddle",
+            ),
+        )
+        templateRepo.saveTemplate(
+            WorkflowTemplate(
+                id = "tpl-ex-1",
+                name = "Official Base Template",
+                apiPromptJson = """{"1":{"class_type":"KSampler","inputs":{"seed":1,"steps":20}},"extra":{"ds":{"scale":1.2,"offset":[0,0]}}}""",
+            ),
+        )
+
+        val backupRepo = BackupRepositoryImpl(
+            promptRepository = promptRepo,
+            serverRepository = serverRepo,
+            discoverySiteRepository = siteRepo,
+            workflowTemplateRepository = templateRepo,
+        )
+
+        val incomingPayload = BackupPayload(
+            schemaVersion = BackupPayload.CURRENT_SCHEMA_VERSION,
+            exportedAt = 1700000200000L,
+            prompts = listOf(
+                // Tier 1 duplicate: same canonicalSourceKey across different mirror domain
+                PromptEntry(
+                    id = "imp-dup-1",
+                    title = "Totally Different Title",
+                    positivePrompt = "different prompt text",
+                    sourceUrl = "https://nsfw-mirror-b.example/api/v1/images/12345?utm_source=app",
+                ),
+                // Tier 2 duplicate: same normalized sourceUrl (case + default port + utm_* + fragment)
+                PromptEntry(
+                    id = "imp-dup-2",
+                    title = "Renamed Blog Entry",
+                    positivePrompt = "different prompt text 2",
+                    sourceUrl = "https://BLOG.EXAMPLE:443/articles/teacup-guide?utm_medium=social#top",
+                ),
+                // Tier 3 duplicate: same workflowFingerprint (reordered JSON keys)
+                PromptEntry(
+                    id = "imp-dup-3",
+                    title = "Re-uploaded Workflow",
+                    positivePrompt = "another prompt text",
+                    workflowApiJson = wfApiReordered,
+                ),
+                // Tier 4 duplicate: normalized title + positive (even with different seed & spacing)
+                PromptEntry(
+                    id = "imp-dup-4",
+                    title = "  RAINY   alley  ",
+                    positivePrompt = "  Cyberpunk  NEON   puddle ",
+                    seed = "999999",
+                ),
+                // Genuinely new prompt
+                PromptEntry(
+                    id = "imp-new-1",
+                    title = "Brand New Mountain",
+                    positivePrompt = "snowy alpine peak at dawn",
+                    sourceUrl = "https://mirror-a.example/images/99999",
+                ),
+                // Intra-backup duplicate of imp-new-1 via canonicalSourceKey across mirrors
+                PromptEntry(
+                    id = "imp-new-1-intra-dup",
+                    title = "Mirror Copy In Same Backup",
+                    positivePrompt = "different text",
+                    sourceUrl = "https://mirror-c.example/images/99999",
+                ),
+            ),
+            workflowTemplates = listOf(
+                // Duplicate by contentFingerprint (different name, different ID, reordered keys, different extra.ds)
+                WorkflowTemplate(
+                    id = "tpl-dup-fp",
+                    name = "Completely Different Name",
+                    apiPromptJson = """{"extra":{"ds":{"scale":0.5,"offset":[50,80]}},"1":{"inputs":{"steps":20,"seed":1},"class_type":"KSampler"}}""",
+                ),
+                // Genuinely new template
+                WorkflowTemplate(
+                    id = "tpl-new-1",
+                    name = "Brand New Upscale Flow",
+                    apiPromptJson = """{"9":{"class_type":"UpscaleModelLoader","inputs":{"model_name":"4x-UltraSharp.pth"}}}""",
+                ),
+                // Intra-backup duplicate template by contentFingerprint
+                WorkflowTemplate(
+                    id = "tpl-new-1-intra-dup",
+                    name = "Duplicate Upscale Flow",
+                    apiPromptJson = """{"9":{"inputs":{"model_name":"4x-UltraSharp.pth"},"class_type":"UpscaleModelLoader"}}""",
+                ),
+            ),
+        )
+
+        val result = backupRepo.importJson(
+            jsonCodec.encodeToString(BackupPayload.serializer(), incomingPayload),
+        ).getOrThrow()
+
+        assertEquals(1, result.promptsImported)
+        assertEquals(5, result.promptsSkipped)
+        assertEquals(1, result.templatesImported)
+        assertEquals(2, result.templatesSkipped)
+
+        val importedPrompt = promptRepo.getPromptWithImages("imp-new-1")?.prompt
+        assertEquals("images:99999", importedPrompt?.canonicalSourceKey)
+        val importedTemplate = templateRepo.getTemplateById("tpl-new-1")
+        assertTrue(!importedTemplate?.contentFingerprint.isNullOrBlank())
     }
 
     @Test

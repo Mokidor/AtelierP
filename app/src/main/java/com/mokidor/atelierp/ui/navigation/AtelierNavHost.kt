@@ -44,6 +44,9 @@ import com.mokidor.atelierp.ui.settings.SettingsViewModel
 import com.mokidor.atelierp.ui.studio.StudioScreen
 import com.mokidor.atelierp.ui.studio.StudioViewModel
 import com.mokidor.atelierp.ui.theme.ThemeMode
+import com.mokidor.atelierp.ui.update.AppUpdateDialogHost
+import com.mokidor.atelierp.ui.update.AppUpdateSettingsSection
+import com.mokidor.atelierp.ui.update.AppUpdateViewModel
 
 object AtelierRoutes {
     const val LIBRARY = "library"
@@ -114,6 +117,7 @@ fun AtelierNavHost(
     studioViewModel: StudioViewModel,
     discoverViewModel: DiscoverViewModel,
     settingsViewModel: SettingsViewModel,
+    appUpdateViewModel: AppUpdateViewModel,
     themeMode: ThemeMode,
     dynamicColor: Boolean,
     globalPrivacyBlur: Boolean,
@@ -128,6 +132,10 @@ fun AtelierNavHost(
     val currentDestination = navBackStackEntry?.destination
     val currentRoute = currentDestination?.route
     val showBottomBar = currentRoute in TOP_LEVEL_ROUTES
+
+    LaunchedEffect(Unit) {
+        appUpdateViewModel.checkOnStartupIfEligible()
+    }
 
     LaunchedEffect(pendingNotificationPromptId) {
         val targetId = pendingNotificationPromptId?.trim().orEmpty()
@@ -235,6 +243,9 @@ fun AtelierNavHost(
                     dynamicColor = dynamicColor,
                     onThemeModeChange = onThemeModeChange,
                     onDynamicColorChange = onDynamicColorChange,
+                    updateSectionSlot = {
+                        AppUpdateSettingsSection(viewModel = appUpdateViewModel)
+                    },
                 )
             }
 
@@ -327,6 +338,8 @@ fun AtelierNavHost(
             }
         }
     }
+
+    AppUpdateDialogHost(viewModel = appUpdateViewModel)
 }
 
 private fun navigateToTopLevelTab(navController: NavHostController, route: String) {

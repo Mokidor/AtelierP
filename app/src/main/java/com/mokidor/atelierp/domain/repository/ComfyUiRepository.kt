@@ -2,6 +2,7 @@ package com.mokidor.atelierp.domain.repository
 
 import com.mokidor.atelierp.domain.model.ComfyOutputImageRef
 import com.mokidor.atelierp.domain.model.ComfyPromptSubmitResult
+import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.ComfyWsEvent
 import com.mokidor.atelierp.domain.model.ConnectionProbeResult
@@ -75,4 +76,20 @@ interface ComfyUiRepository {
         filename: String,
         contentJson: String,
     ): Result<Unit>
+
+    suspend fun listRemoteWorkflows(
+        server: ComfyServerConfig,
+    ): Result<List<ComfyRemoteWorkflowInfo>> = Result.success(emptyList())
+
+    suspend fun uploadWorkflowToUserdataWithOverwrite(
+        server: ComfyServerConfig,
+        fileName: String,
+        workflowJson: String,
+        overwrite: Boolean = false,
+    ): Result<String> = uploadWorkflowToUserdata(server, fileName, workflowJson).map { fileName }
+
+    suspend fun deleteRemoteWorkflow(
+        server: ComfyServerConfig,
+        fileName: String,
+    ): Result<Unit> = Result.success(Unit)
 }

@@ -8,4 +8,9 @@ interface WorkflowTemplateRepository {
     suspend fun getTemplateById(id: String): WorkflowTemplate?
     suspend fun saveTemplate(template: WorkflowTemplate): WorkflowTemplate
     suspend fun deleteTemplate(id: String)
+
+    suspend fun findDuplicateByContent(
+        apiPromptJson: String,
+        excludeId: String? = null,
+    ): WorkflowTemplate? = null
 }

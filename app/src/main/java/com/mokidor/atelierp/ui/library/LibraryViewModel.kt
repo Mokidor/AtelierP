@@ -3,11 +3,16 @@ package com.mokidor.atelierp.ui.library
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.mokidor.atelierp.domain.comfyui.ComfyDependencyComparator
 import com.mokidor.atelierp.domain.comfyui.ComfyWorkflowBuilder
 import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
 import com.mokidor.atelierp.domain.comfyui.NsfwContentDetector
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
+import com.mokidor.atelierp.domain.model.DependencyCheckItem
+import com.mokidor.atelierp.domain.model.DuplicateMatch
+import com.mokidor.atelierp.domain.model.DuplicateResolutionAction
 import com.mokidor.atelierp.domain.model.LoraSpec
+import com.mokidor.atelierp.domain.model.ModelSyncSummary
 import com.mokidor.atelierp.domain.model.ParsedMetadata
 import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.PromptImage
@@ -15,11 +20,14 @@ import com.mokidor.atelierp.domain.model.PromptResource
 import com.mokidor.atelierp.domain.model.PromptSortOrder
 import com.mokidor.atelierp.domain.model.PromptSummaryWithImages
 import com.mokidor.atelierp.domain.model.PromptWithImages
+import com.mokidor.atelierp.domain.model.ServerResources
 import com.mokidor.atelierp.domain.model.UserErrorMapper
 import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
 import com.mokidor.atelierp.domain.parser.ParameterTextParser
 import com.mokidor.atelierp.domain.parser.PngMetadataParser
+import com.mokidor.atelierp.domain.parser.WorkflowDependencyExtractor
 import com.mokidor.atelierp.domain.repository.ComfyUiRepository
+import com.mokidor.atelierp.domain.repository.DependencySyncGateway
 import com.mokidor.atelierp.domain.repository.DiscoveryFilterStore
 import com.mokidor.atelierp.domain.repository.LocalImageStore
 import com.mokidor.atelierp.domain.repository.PromptRepository
@@ -27,10 +35,12 @@ import com.mokidor.atelierp.domain.repository.ServerRepository
 import com.mokidor.atelierp.domain.repository.StoredImageFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
@@ -57,6 +67,8 @@ data class LibraryUiState(
     val totalCount: Int = 0,
     val hideNsfw: Boolean = false,
     val hiddenNsfwPromptCount: Int = 0,
+    val isSelectionMode: Boolean = false,
+    val selectedPromptIds: Set<String> = emptySet(),
     val isLoading: Boolean = true,
     val isBusy: Boolean = false,
     val userMessage: String? = null,
@@ -64,6 +76,17 @@ data class LibraryUiState(
     val hasActiveFilters: Boolean
         get() = searchQuery.isNotBlank() || selectedTag != null || selectedBaseModel != null
 }
+
+/**
+ * Live ComfyUI dependency inspection & sync state for the currently opened prompt in [PromptDetailScreen].
+ */
+data class PromptDependencyUiState(
+    val promptId: String? = null,
+    val isInspecting: Boolean = false,
+    val isSyncing: Boolean = false,
+    val summary: ModelSyncSummary? = null,
+    val errorMessage: String? = null,
+)
 
 /**
  * Detail view wrapper preserving both the safe-mode-filtered [PromptWithImages]
@@ -113,11 +136,22 @@ private data class TransientState(
     val userMessage: String? = null,
 )
 
+private data class SelectionState(
+    val isSelectionMode: Boolean = false,
+    val selectedPromptIds: Set<String> = emptySet(),
+)
+
 private data class LibrarySnapshot(
     val allPrompts: List<PromptSummaryWithImages>,
     val allTags: List<String>,
     val allBaseModels: List<String>,
     val loaded: Boolean,
+)
+
+private data class ImageImportOutcome(
+    val importedCount: Int,
+    val failedCount: Int,
+    val capturedWorkflowFromPng: Boolean,
 )
 
 @OptIn(FlowPreview::class)
@@ -127,6 +161,7 @@ class LibraryViewModel(
     private val serverRepository: ServerRepository? = null,
     private val comfyUiRepository: ComfyUiRepository? = null,
     private val discoveryFilterStore: DiscoveryFilterStore? = null,
+    private val dependencySyncGateway: DependencySyncGateway? = null,
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -134,9 +169,13 @@ class LibraryViewModel(
     private val _selectedBaseModel = MutableStateFlow<String?>(null)
     private val _sortOrder = MutableStateFlow(PromptSortOrder.UPDATED_DESC)
     private val _transient = MutableStateFlow(TransientState())
+    private val _selectionState = MutableStateFlow(SelectionState())
     private val _fallbackHideNsfw = MutableStateFlow(false)
+    private val _dependencySyncState = MutableStateFlow(PromptDependencyUiState())
+    val dependencySyncState: StateFlow<PromptDependencyUiState> = _dependencySyncState.asStateFlow()
 
     private val latestAllPrompts = MutableStateFlow<List<PromptSummaryWithImages>>(emptyList())
+    private var inspectDependenciesJob: Job? = null
 
     val activeComfyServer: StateFlow<ComfyServerConfig?> = (
         serverRepository?.observeActiveServer() ?: flowOf(null)
@@ -212,7 +251,8 @@ class LibraryViewModel(
         filterCriteriaFlow,
         _transient,
         hideNsfw,
-    ) { snapshot, criteria, transient, safeModeEnabled ->
+        _selectionState,
+    ) { snapshot, criteria, transient, safeModeEnabled, selection ->
         val hiddenCount = if (safeModeEnabled) {
             snapshot.allPrompts.count { it.prompt.isNsfw }
         } else {
@@ -271,6 +311,13 @@ class LibraryViewModel(
                 .sortedBy { it.lowercase() }
         }
 
+        val validIds = visibleSourcePrompts.mapTo(HashSet()) { it.prompt.id }
+        val activeSelectedIds = if (selection.isSelectionMode) {
+            selection.selectedPromptIds.filterTo(LinkedHashSet()) { it in validIds }
+        } else {
+            emptySet()
+        }
+
         LibraryUiState(
             searchQuery = criteria.rawQuery,
             selectedTag = criteria.selectedTag,
@@ -282,6 +329,8 @@ class LibraryViewModel(
             totalCount = visibleSourcePrompts.size,
             hideNsfw = safeModeEnabled,
             hiddenNsfwPromptCount = hiddenCount,
+            isSelectionMode = selection.isSelectionMode,
+            selectedPromptIds = activeSelectedIds,
             isLoading = !snapshot.loaded,
             isBusy = transient.isBusy,
             userMessage = transient.userMessage,
@@ -579,6 +628,15 @@ class LibraryViewModel(
                             userMessage = "已推送「$displayLabel」至 models/$targetDir 远程下载队列",
                         )
                     }
+                    val activePromptId = _dependencySyncState.value.promptId
+                    if (activePromptId != null && dependencySyncGateway != null) {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            promptRepository.getPromptWithImages(activePromptId)?.prompt
+                        }
+                        if (refreshed != null) {
+                            inspectPromptDependencies(refreshed)
+                        }
+                    }
                 },
                 onFailure = { throwable ->
                     _transient.update {
@@ -592,6 +650,548 @@ class LibraryViewModel(
         }
     }
 
+    fun enterSelectionMode(initialId: String? = null) {
+        _selectionState.update { current ->
+            val nextSelected = if (initialId != null) {
+                if (current.isSelectionMode) current.selectedPromptIds + initialId else setOf(initialId)
+            } else {
+                current.selectedPromptIds
+            }
+            SelectionState(
+                isSelectionMode = true,
+                selectedPromptIds = nextSelected,
+            )
+        }
+    }
+
+    fun toggleSelection(promptId: String) {
+        _selectionState.update { current ->
+            if (!current.isSelectionMode) {
+                SelectionState(
+                    isSelectionMode = true,
+                    selectedPromptIds = setOf(promptId),
+                )
+            } else {
+                val updated = if (promptId in current.selectedPromptIds) {
+                    current.selectedPromptIds - promptId
+                } else {
+                    current.selectedPromptIds + promptId
+                }
+                current.copy(selectedPromptIds = updated)
+            }
+        }
+    }
+
+    fun selectAllVisible() {
+        val visibleIds = uiState.value.prompts.mapTo(LinkedHashSet()) { it.prompt.id }
+        _selectionState.value = SelectionState(
+            isSelectionMode = true,
+            selectedPromptIds = visibleIds,
+        )
+    }
+
+    fun clearSelection() {
+        _selectionState.update { current ->
+            current.copy(selectedPromptIds = emptySet())
+        }
+    }
+
+    fun exitSelectionMode() {
+        _selectionState.value = SelectionState(
+            isSelectionMode = false,
+            selectedPromptIds = emptySet(),
+        )
+    }
+
+    fun deleteSelectedPrompts() {
+        val idsToDelete = uiState.value.selectedPromptIds.toList()
+        if (idsToDelete.isEmpty()) {
+            exitSelectionMode()
+            return
+        }
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                val idSet = idsToDelete.toSet()
+                withContext(Dispatchers.IO) {
+                    val pathsToCheck = linkedSetOf<String>()
+                    for (id in idsToDelete) {
+                        promptRepository.getPromptWithImages(id)?.images?.forEach { image ->
+                            pathsToCheck.add(image.localPath)
+                        }
+                    }
+                    promptRepository.deletePrompts(idsToDelete)
+                    for (path in pathsToCheck) {
+                        val referencedElsewhere = latestAllPrompts.value.any { item ->
+                            item.prompt.id !in idSet && item.images.any { it.localPath == path }
+                        }
+                        if (!referencedElsewhere) {
+                            runCatching { localImageStore.deleteImage(path) }
+                        }
+                    }
+                }
+                if (_dependencySyncState.value.promptId in idSet) {
+                    _dependencySyncState.value = PromptDependencyUiState()
+                }
+                exitSelectionMode()
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = "已批量删除 ${idsToDelete.size} 个提示词及关联本地图片",
+                    )
+                }
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun checkDuplicateBeforeSave(
+        entry: PromptEntry,
+        excludeId: String? = null,
+    ): DuplicateMatch? = withContext(Dispatchers.IO) {
+        val normalizedCandidate = normalizeEntryForSave(
+            entry = entry,
+            overrideId = entry.id.trim(),
+        )
+        runCatching {
+            promptRepository.findDuplicate(
+                candidate = normalizedCandidate,
+                excludeId = excludeId,
+            )
+        }.getOrNull()
+    }
+
+    fun resolveDuplicateSave(
+        action: DuplicateResolutionAction,
+        existingId: String,
+        incoming: PromptEntry,
+        newImageUriStrings: List<String> = emptyList(),
+        onDone: (targetPromptId: String?) -> Unit = {},
+    ) {
+        when (action) {
+            DuplicateResolutionAction.OPEN_EXISTING -> {
+                onDone(existingId)
+            }
+
+            DuplicateResolutionAction.INSERT_AS_NEW -> {
+                savePromptWithNewImages(
+                    entry = incoming.copy(id = "", createdAt = 0L),
+                    newImageUriStrings = newImageUriStrings,
+                    onSaved = { newId -> onDone(newId) },
+                )
+            }
+
+            DuplicateResolutionAction.DELETE_EXISTING -> {
+                viewModelScope.launch {
+                    _transient.update { it.copy(isBusy = true) }
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val existing = promptRepository.getPromptWithImages(existingId)
+                            val pathsToCheck = existing?.images?.map { it.localPath }.orEmpty()
+                            promptRepository.deletePrompt(existingId)
+                            for (path in pathsToCheck) {
+                                if (!isPathReferencedByOtherPrompts(path, excludedPromptId = existingId)) {
+                                    runCatching { localImageStore.deleteImage(path) }
+                                }
+                            }
+                        }
+                        if (_dependencySyncState.value.promptId == existingId) {
+                            _dependencySyncState.value = PromptDependencyUiState()
+                        }
+                        _transient.update {
+                            it.copy(
+                                isBusy = false,
+                                userMessage = "已删除已有重复条目，可重新点击保存为新条目",
+                            )
+                        }
+                        onDone(null)
+                    } catch (throwable: Throwable) {
+                        _transient.update {
+                            it.copy(
+                                isBusy = false,
+                                userMessage = UserErrorMapper.toUserMessage(throwable),
+                            )
+                        }
+                    }
+                }
+            }
+
+            DuplicateResolutionAction.OVERWRITE_AND_ENRICH -> {
+                viewModelScope.launch {
+                    _transient.update { it.copy(isBusy = true) }
+                    try {
+                        val normalizedIncoming = normalizeEntryForSave(
+                            entry = incoming,
+                            overrideId = existingId,
+                        )
+                        val updatedEntry = withContext(Dispatchers.IO) {
+                            promptRepository.overwritePromptEnrichingWorkflow(
+                                existingId = existingId,
+                                incoming = normalizedIncoming,
+                            )
+                        }
+
+                        val importOutcome = if (newImageUriStrings.isNotEmpty()) {
+                            withContext(Dispatchers.IO) {
+                                importPendingImagesAndBackfill(
+                                    savedEntry = updatedEntry,
+                                    newImageUriStrings = newImageUriStrings,
+                                    propagateNsfw = updatedEntry.isNsfw,
+                                )
+                            }
+                        } else {
+                            ImageImportOutcome(0, 0, false)
+                        }
+
+                        val message = when {
+                            importOutcome.importedCount > 0 && importOutcome.failedCount > 0 ->
+                                "已覆盖更新并补全工作流与依赖，导入 ${importOutcome.importedCount} 张图片，${importOutcome.failedCount} 张失败"
+                            importOutcome.importedCount > 0 ->
+                                "已覆盖更新并补全工作流与依赖，新增 ${importOutcome.importedCount} 张图片"
+                            importOutcome.failedCount > 0 ->
+                                "已覆盖更新并补全工作流与依赖，但 ${importOutcome.failedCount} 张图片导入失败"
+                            else ->
+                                "已覆盖更新已有条目并补全工作流与依赖"
+                        }
+                        _transient.update { it.copy(isBusy = false, userMessage = message) }
+                        onDone(updatedEntry.id)
+                    } catch (throwable: Throwable) {
+                        _transient.update {
+                            it.copy(
+                                isBusy = false,
+                                userMessage = UserErrorMapper.toUserMessage(throwable),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearPromptWorkflow(promptId: String, clearResources: Boolean) {
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                val refreshedPrompt = withContext(Dispatchers.IO) {
+                    promptRepository.clearPromptWorkflow(
+                        promptId = promptId,
+                        clearResources = clearResources,
+                    )
+                    promptRepository.getPromptWithImages(promptId)?.prompt
+                }
+                val message = if (clearResources) {
+                    "已删除附带工作流并清空依赖清单"
+                } else {
+                    "已删除附带工作流，已保留依赖清单"
+                }
+                _transient.update { it.copy(isBusy = false, userMessage = message) }
+
+                if (_dependencySyncState.value.promptId == promptId) {
+                    if (refreshedPrompt != null && refreshedPrompt.resources.isNotEmpty()) {
+                        inspectPromptDependencies(refreshedPrompt)
+                    } else {
+                        _dependencySyncState.value = PromptDependencyUiState(promptId = promptId)
+                    }
+                }
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    fun removePromptResource(promptId: String, resource: PromptResource) {
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                withContext(Dispatchers.IO) {
+                    promptRepository.removePromptResource(
+                        promptId = promptId,
+                        resource = resource,
+                    )
+                }
+                val label = resource.fileName.ifBlank { resource.name.ifBlank { "依赖项" } }
+                _dependencySyncState.update { current ->
+                    if (current.promptId != promptId || current.summary == null) {
+                        current
+                    } else {
+                        val s = current.summary
+                        current.copy(
+                            summary = s.copy(
+                                alreadyInstalled = s.alreadyInstalled.filterNot { matchesPromptResource(it, resource) },
+                                alreadyQueued = s.alreadyQueued.filterNot { matchesPromptResource(it, resource) },
+                                triggered = s.triggered.filterNot { matchesPromptResource(it, resource) },
+                                unresolved = s.unresolved.filterNot { matchesPromptResource(it, resource) },
+                            ),
+                        )
+                    }
+                }
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = "已移除依赖：$label",
+                    )
+                }
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    fun inspectPromptDependencies(prompt: PromptEntry) {
+        inspectDependenciesJob?.cancel()
+        val gateway = dependencySyncGateway
+        if (gateway == null) {
+            inspectDependenciesJob = viewModelScope.launch {
+                val localSummary = withContext(Dispatchers.IO) {
+                    val extracted = WorkflowDependencyExtractor.extract(
+                        workflowApiJson = prompt.workflowApiJson,
+                        workflowUiJson = prompt.workflowUiJson,
+                    )
+                    val merged = WorkflowDependencyExtractor.mergeWithExternalResources(
+                        externalResources = prompt.resources,
+                        workflowResources = extracted,
+                    )
+                    ComfyDependencyComparator.classify(
+                        resources = merged,
+                        serverResources = ServerResources(),
+                    ).copy(
+                        skippedReason = "未连接 ComfyUI 依赖检测服务，仅展示本地识别的依赖清单",
+                    )
+                }
+                _dependencySyncState.value = PromptDependencyUiState(
+                    promptId = prompt.id,
+                    isInspecting = false,
+                    isSyncing = false,
+                    summary = localSummary,
+                    errorMessage = null,
+                )
+            }
+            return
+        }
+
+        inspectDependenciesJob = viewModelScope.launch {
+            _dependencySyncState.update { current ->
+                PromptDependencyUiState(
+                    promptId = prompt.id,
+                    isInspecting = true,
+                    isSyncing = if (current.promptId == prompt.id) current.isSyncing else false,
+                    summary = if (current.promptId == prompt.id) current.summary else null,
+                    errorMessage = null,
+                )
+            }
+            val server = activeComfyServer.value
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    gateway.inspectPromptDependencies(
+                        prompt = prompt,
+                        server = server,
+                    )
+                }.fold(
+                    onSuccess = { it },
+                    onFailure = { Result.failure(it) },
+                )
+            }
+            result.fold(
+                onSuccess = { summary ->
+                    _dependencySyncState.update { current ->
+                        if (current.promptId == prompt.id) {
+                            current.copy(
+                                isInspecting = false,
+                                summary = summary,
+                                errorMessage = null,
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                },
+                onFailure = { throwable ->
+                    val errMsg = UserErrorMapper.toUserMessage(throwable)
+                    _dependencySyncState.update { current ->
+                        if (current.promptId == prompt.id) {
+                            current.copy(
+                                isInspecting = false,
+                                errorMessage = errMsg,
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    fun syncAllMissingDependencies(promptId: String) {
+        val gateway = dependencySyncGateway
+        if (gateway == null) {
+            showMessage("依赖同步服务未就绪，请先在「设置」中配置 ComfyUI 服务器")
+            return
+        }
+        viewModelScope.launch {
+            _dependencySyncState.update { current ->
+                current.copy(
+                    promptId = promptId,
+                    isSyncing = true,
+                    errorMessage = null,
+                )
+            }
+            try {
+                val summary = withContext(Dispatchers.IO) {
+                    gateway.syncPromptDependencies(
+                        promptId = promptId,
+                        discoverySite = null,
+                        forceTriggerDownloads = true,
+                    )
+                }
+                val message = summary.toUserSummaryMessage(collectedWithWorkflow = false)
+                _transient.update { it.copy(userMessage = message) }
+
+                val refreshedPrompt = withContext(Dispatchers.IO) {
+                    promptRepository.getPromptWithImages(promptId)?.prompt
+                }
+                val inspectedSummary = if (refreshedPrompt != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            gateway.inspectPromptDependencies(
+                                prompt = refreshedPrompt,
+                                server = activeComfyServer.value,
+                            ).getOrNull()
+                        }.getOrNull()
+                    }
+                } else {
+                    null
+                }
+                _dependencySyncState.update { current ->
+                    if (current.promptId == promptId) {
+                        current.copy(
+                            isSyncing = false,
+                            isInspecting = false,
+                            summary = inspectedSummary ?: summary,
+                            errorMessage = null,
+                        )
+                    } else {
+                        current.copy(isSyncing = false)
+                    }
+                }
+            } catch (throwable: Throwable) {
+                val errMsg = UserErrorMapper.toUserMessage(throwable)
+                _dependencySyncState.update { current ->
+                    current.copy(
+                        isSyncing = false,
+                        errorMessage = if (current.promptId == promptId) errMsg else current.errorMessage,
+                    )
+                }
+                _transient.update { it.copy(userMessage = errMsg) }
+            }
+        }
+    }
+
+    fun pushManualDependencyUrl(
+        promptId: String,
+        resource: PromptResource,
+        manualUrl: String,
+        targetSubdir: String,
+    ) {
+        val trimmedUrl = manualUrl.trim()
+        if (trimmedUrl.isEmpty()) {
+            showMessage("请输入有效的模型下载链接")
+            return
+        }
+        val normalizedSubdir = ModelDirMapper.normalizeSubdir(targetSubdir)
+            ?: targetSubdir.trim().ifBlank { ComfyDependencyComparator.resolveSubdir(resource) }
+        val gateway = dependencySyncGateway
+        if (gateway == null) {
+            pushResourceRemoteDownload(
+                resource.copy(
+                    downloadUrl = trimmedUrl,
+                    suggestedSubdir = normalizedSubdir,
+                ),
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _dependencySyncState.update { current ->
+                current.copy(
+                    promptId = promptId,
+                    isSyncing = true,
+                    errorMessage = null,
+                )
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    gateway.pushManualDependencyDownload(
+                        promptId = promptId,
+                        resource = resource,
+                        manualUrl = trimmedUrl,
+                        targetSubdir = normalizedSubdir,
+                    )
+                }.fold(
+                    onSuccess = { it },
+                    onFailure = { Result.failure(it) },
+                )
+            }
+            result.fold(
+                onSuccess = {
+                    val label = resource.fileName.ifBlank { resource.name.ifBlank { "模型文件" } }
+                    _transient.update {
+                        it.copy(
+                            userMessage = "已推送「$label」至 models/$normalizedSubdir 下载队列",
+                        )
+                    }
+                    val refreshedPrompt = withContext(Dispatchers.IO) {
+                        promptRepository.getPromptWithImages(promptId)?.prompt
+                    }
+                    val inspectedSummary = if (refreshedPrompt != null) {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                gateway.inspectPromptDependencies(
+                                    prompt = refreshedPrompt,
+                                    server = activeComfyServer.value,
+                                ).getOrNull()
+                            }.getOrNull()
+                        }
+                    } else {
+                        null
+                    }
+                    _dependencySyncState.update { current ->
+                        if (current.promptId == promptId) {
+                            current.copy(
+                                isSyncing = false,
+                                isInspecting = false,
+                                summary = inspectedSummary ?: current.summary,
+                            )
+                        } else {
+                            current.copy(isSyncing = false)
+                        }
+                    }
+                },
+                onFailure = { throwable ->
+                    val errMsg = UserErrorMapper.toUserMessage(throwable)
+                    _dependencySyncState.update { it.copy(isSyncing = false) }
+                    _transient.update { it.copy(userMessage = errMsg) }
+                },
+            )
+        }
+    }
+
     fun savePromptWithNewImages(
         entry: PromptEntry,
         newImageUriStrings: List<String> = emptyList(),
@@ -600,98 +1200,37 @@ class LibraryViewModel(
         viewModelScope.launch {
             _transient.update { it.copy(isBusy = true) }
             try {
-                val now = System.currentTimeMillis()
-                val normalizedTags = normalizeTags(entry.tags)
-                val normalizedLoras = normalizeLoras(entry.loras)
-                val normalizedResources = MetaResourceExtractor.mergeResources(entry.resources)
-                val trimmedPositive = entry.positivePrompt.trim()
-                val resolvedIsNsfw = entry.isNsfw || NsfwContentDetector.isPromptLikelyNsfw(
-                    positivePrompt = trimmedPositive,
-                    tags = normalizedTags,
-                )
-                val resolvedTitle = entry.title.trim().ifBlank {
-                    deriveTitleFromText(trimmedPositive) ?: "未命名提示词"
-                }
-
                 val targetId = entry.id.trim().ifBlank { UUID.randomUUID().toString() }
-                val normalizedEntry = entry.copy(
-                    id = targetId,
-                    title = resolvedTitle,
-                    positivePrompt = trimmedPositive,
-                    negativePrompt = entry.negativePrompt.trim(),
-                    tags = normalizedTags,
-                    baseModel = entry.baseModel.trim(),
-                    loras = normalizedLoras,
-                    seed = entry.seed.trim(),
-                    sampler = entry.sampler.trim(),
-                    scheduler = entry.scheduler.trim(),
-                    sourceUrl = entry.sourceUrl.trim(),
-                    notes = entry.notes.trim(),
-                    createdAt = if (entry.createdAt > 0L) entry.createdAt else now,
-                    updatedAt = now,
-                    workflowApiJson = entry.workflowApiJson?.takeIf { it.isNotBlank() },
-                    workflowUiJson = entry.workflowUiJson?.takeIf { it.isNotBlank() },
-                    resources = normalizedResources,
-                    isNsfw = resolvedIsNsfw,
+                val normalizedEntry = normalizeEntryForSave(
+                    entry = entry,
+                    overrideId = targetId,
                 )
 
                 val savedEntry = withContext(Dispatchers.IO) {
                     promptRepository.upsertPrompt(normalizedEntry)
                 }
 
-                var importedCount = 0
-                var failedCount = 0
-                var capturedWorkflowFromPng = false
-                if (newImageUriStrings.isNotEmpty()) {
+                val importOutcome = if (newImageUriStrings.isNotEmpty()) {
                     withContext(Dispatchers.IO) {
-                        val importedFiles = mutableListOf<StoredImageFile>()
-                        for (uriString in newImageUriStrings) {
-                            val result = runCatching {
-                                val stored = localImageStore.copyFromUriString(uriString)
-                                val image = PromptImage(
-                                    id = UUID.randomUUID().toString(),
-                                    promptId = savedEntry.id,
-                                    localPath = stored.localPath,
-                                    width = stored.width,
-                                    height = stored.height,
-                                    fileSize = stored.fileSize,
-                                    isCover = false,
-                                    createdAt = System.currentTimeMillis(),
-                                    isNsfw = resolvedIsNsfw,
-                                )
-                                promptRepository.addImageToPrompt(
-                                    promptId = savedEntry.id,
-                                    image = image,
-                                    setAsCoverIfFirst = true,
-                                )
-                                stored
-                            }
-                            result.onSuccess { stored ->
-                                importedCount++
-                                importedFiles.add(stored)
-                            }.onFailure {
-                                failedCount++
-                            }
-                        }
-
-                        if (importedFiles.isNotEmpty()) {
-                            capturedWorkflowFromPng = backfillWorkflowAndResourcesFromStoredPngs(
-                                prompt = savedEntry,
-                                storedFiles = importedFiles,
-                            )
-                        }
+                        importPendingImagesAndBackfill(
+                            savedEntry = savedEntry,
+                            newImageUriStrings = newImageUriStrings,
+                            propagateNsfw = normalizedEntry.isNsfw,
+                        )
                     }
+                } else {
+                    ImageImportOutcome(0, 0, false)
                 }
 
                 val message = when {
-                    importedCount > 0 && failedCount > 0 ->
-                        "已保存提示词，成功导入 $importedCount 张图片，$failedCount 张失败"
-                    importedCount > 0 && capturedWorkflowFromPng ->
-                        "已保存提示词、导入 $importedCount 张图片并提取原图工作流"
-                    importedCount > 0 ->
-                        "已保存提示词并导入 $importedCount 张图片"
-                    failedCount > 0 ->
-                        "已保存提示词，但 $failedCount 张图片导入失败"
+                    importOutcome.importedCount > 0 && importOutcome.failedCount > 0 ->
+                        "已保存提示词，成功导入 ${importOutcome.importedCount} 张图片，${importOutcome.failedCount} 张失败"
+                    importOutcome.importedCount > 0 && importOutcome.capturedWorkflowFromPng ->
+                        "已保存提示词、导入 ${importOutcome.importedCount} 张图片并提取原图工作流"
+                    importOutcome.importedCount > 0 ->
+                        "已保存提示词并导入 ${importOutcome.importedCount} 张图片"
+                    importOutcome.failedCount > 0 ->
+                        "已保存提示词，但 ${importOutcome.failedCount} 张图片导入失败"
                     else -> "已保存提示词"
                 }
                 _transient.update { it.copy(isBusy = false, userMessage = message) }
@@ -705,6 +1244,110 @@ class LibraryViewModel(
                 }
             }
         }
+    }
+
+    private fun normalizeEntryForSave(
+        entry: PromptEntry,
+        overrideId: String,
+    ): PromptEntry {
+        val now = System.currentTimeMillis()
+        val normalizedTags = normalizeTags(entry.tags)
+        val normalizedLoras = normalizeLoras(entry.loras)
+        val normalizedResources = MetaResourceExtractor.mergeResources(entry.resources)
+        val trimmedPositive = entry.positivePrompt.trim()
+        val resolvedIsNsfw = entry.isNsfw || NsfwContentDetector.isPromptLikelyNsfw(
+            positivePrompt = trimmedPositive,
+            tags = normalizedTags,
+        )
+        val resolvedTitle = entry.title.trim().ifBlank {
+            deriveTitleFromText(trimmedPositive) ?: "未命名提示词"
+        }
+        return entry.copy(
+            id = overrideId,
+            title = resolvedTitle,
+            positivePrompt = trimmedPositive,
+            negativePrompt = entry.negativePrompt.trim(),
+            tags = normalizedTags,
+            baseModel = entry.baseModel.trim(),
+            loras = normalizedLoras,
+            seed = entry.seed.trim(),
+            sampler = entry.sampler.trim(),
+            scheduler = entry.scheduler.trim(),
+            sourceUrl = entry.sourceUrl.trim(),
+            notes = entry.notes.trim(),
+            createdAt = if (entry.createdAt > 0L) entry.createdAt else now,
+            updatedAt = now,
+            workflowApiJson = entry.workflowApiJson?.takeIf { it.isNotBlank() },
+            workflowUiJson = entry.workflowUiJson?.takeIf { it.isNotBlank() },
+            resources = normalizedResources,
+            isNsfw = resolvedIsNsfw,
+        )
+    }
+
+    private suspend fun importPendingImagesAndBackfill(
+        savedEntry: PromptEntry,
+        newImageUriStrings: List<String>,
+        propagateNsfw: Boolean,
+    ): ImageImportOutcome {
+        var importedCount = 0
+        var failedCount = 0
+        var capturedWorkflowFromPng = false
+        val importedFiles = mutableListOf<StoredImageFile>()
+
+        for (uriString in newImageUriStrings) {
+            val result = runCatching {
+                val stored = localImageStore.copyFromUriString(uriString)
+                val image = PromptImage(
+                    id = UUID.randomUUID().toString(),
+                    promptId = savedEntry.id,
+                    localPath = stored.localPath,
+                    width = stored.width,
+                    height = stored.height,
+                    fileSize = stored.fileSize,
+                    isCover = false,
+                    createdAt = System.currentTimeMillis(),
+                    isNsfw = propagateNsfw,
+                )
+                promptRepository.addImageToPrompt(
+                    promptId = savedEntry.id,
+                    image = image,
+                    setAsCoverIfFirst = true,
+                )
+                stored
+            }
+            result.onSuccess { stored ->
+                importedCount++
+                importedFiles.add(stored)
+            }.onFailure {
+                failedCount++
+            }
+        }
+
+        if (importedFiles.isNotEmpty()) {
+            capturedWorkflowFromPng = backfillWorkflowAndResourcesFromStoredPngs(
+                prompt = savedEntry,
+                storedFiles = importedFiles,
+            )
+        }
+        return ImageImportOutcome(
+            importedCount = importedCount,
+            failedCount = failedCount,
+            capturedWorkflowFromPng = capturedWorkflowFromPng,
+        )
+    }
+
+    private fun matchesPromptResource(
+        item: DependencyCheckItem,
+        target: PromptResource,
+    ): Boolean {
+        val candidate = item.resource
+        if (candidate == target) return true
+        val targetFile = ComfyDependencyComparator.normalizeBasename(target.fileName)
+        val candFile = ComfyDependencyComparator.normalizeBasename(candidate.fileName)
+        if (targetFile.isNotEmpty() && candFile == targetFile) return true
+        val targetName = target.name.trim()
+        val candName = candidate.name.trim()
+        return targetName.isNotEmpty() && candName.equals(targetName, ignoreCase = true)
     }
 
     fun clonePrompt(
@@ -761,6 +1404,9 @@ class LibraryViewModel(
                         }
                     }
                 }
+                if (_dependencySyncState.value.promptId == promptId) {
+                    _dependencySyncState.value = PromptDependencyUiState()
+                }
                 _transient.update {
                     it.copy(
                         isBusy = false,
@@ -791,6 +1437,7 @@ class LibraryViewModel(
                 var importedCount = 0
                 var lastError: Throwable? = null
                 var capturedWorkflowFromPng = false
+                var refreshedPromptForInspect: PromptEntry? = null
                 withContext(Dispatchers.IO) {
                     val existingPrompt = promptRepository.getPromptWithImages(promptId)?.prompt
                     val propagateNsfw = existingPrompt?.isNsfw == true
@@ -829,6 +1476,9 @@ class LibraryViewModel(
                             prompt = existingPrompt,
                             storedFiles = importedFiles,
                         )
+                        if (capturedWorkflowFromPng) {
+                            refreshedPromptForInspect = promptRepository.getPromptWithImages(promptId)?.prompt
+                        }
                     }
                 }
                 val msg = when {
@@ -841,6 +1491,11 @@ class LibraryViewModel(
                     else -> "未能导入所选图片"
                 }
                 _transient.update { it.copy(isBusy = false, userMessage = msg) }
+                refreshedPromptForInspect?.let { updated ->
+                    if (_dependencySyncState.value.promptId == promptId) {
+                        inspectPromptDependencies(updated)
+                    }
+                }
                 onCompleted(importedCount)
             } catch (throwable: Throwable) {
                 _transient.update {
@@ -1218,6 +1873,7 @@ class LibraryViewModel(
             serverRepository: ServerRepository? = null,
             comfyUiRepository: ComfyUiRepository? = null,
             discoveryFilterStore: DiscoveryFilterStore? = null,
+            dependencySyncGateway: DependencySyncGateway? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1228,6 +1884,7 @@ class LibraryViewModel(
                         serverRepository = serverRepository,
                         comfyUiRepository = comfyUiRepository,
                         discoveryFilterStore = discoveryFilterStore,
+                        dependencySyncGateway = dependencySyncGateway,
                     ) as T
                 }
                 throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

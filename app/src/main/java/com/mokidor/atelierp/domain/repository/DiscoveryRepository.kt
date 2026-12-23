@@ -49,4 +49,9 @@ interface DiscoveryRepository {
         site: DiscoverySiteConfig,
         resources: List<PromptResource>,
     ): List<PromptResource> = resources
+
+    suspend fun searchModelsByFilename(
+        site: DiscoverySiteConfig,
+        fileName: String,
+    ): Result<List<ResolvedModelVersion>> = Result.success(emptyList())
 }

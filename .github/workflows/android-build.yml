@@ -15,7 +15,7 @@ on:
       release_tag:
         description: 'Release tag name (used for workflow_dispatch)'
         type: string
-        default: 'v1.0.0'
+        default: 'v1.1.0'
 
 permissions:
   contents: read
@@ -184,15 +184,6 @@ jobs:
             cat SHA256SUMS.txt
           )
 
-      - name: Upload release APKs and checksums artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: atelierp-release-apks
-          path: |
-            app/build/outputs/apk/release/*-release.apk
-            app/build/outputs/apk/release/SHA256SUMS.txt
-          if-no-files-found: error
-
       - name: Prepare GitHub Release metadata
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
@@ -201,7 +192,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="${INPUT_RELEASE_TAG:-v1.0.0}"
+            TAG="${INPUT_RELEASE_TAG:-v1.1.0}"
           fi
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
 
@@ -237,6 +228,71 @@ jobs:
           - 开源协议：MIT + NO CLAUDE License (\`LicenseRef-MITNC-1.0\`)
           EOF
 
+      - name: Generate release-manifest.json
+        env:
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+
+          apk_dir = Path("app/build/outputs/apk/release")
+          tag = os.environ["RELEASE_TAG"]
+          version_name = tag.lstrip("vV")
+          repo = os.environ.get("GITHUB_REPOSITORY", "Mokidor/AtelierP")
+          published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          release_notes = Path("release-notes.md").read_text(encoding="utf-8").strip()
+
+          sha_map = {}
+          sums_path = apk_dir / "SHA256SUMS.txt"
+          if sums_path.is_file():
+              for line in sums_path.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      sha_map[Path(parts[1].lstrip("*")).name] = parts[0].lower()
+
+          assets = []
+          for apk_path in sorted(apk_dir.glob("*-release.apk")):
+              size = apk_path.stat().st_size
+              assets.append({
+                  "name": apk_path.name,
+                  "size": size,
+                  "sizeBytes": size,
+                  "sha256": sha_map.get(apk_path.name, ""),
+                  "downloadUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_path.name}",
+              })
+
+          manifest = {
+              "tagName": tag,
+              "versionName": version_name,
+              "publishedAt": published_at,
+              "htmlUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "releaseNotes": release_notes,
+              "assets": assets,
+          }
+
+          manifest_path = apk_dir / "release-manifest.json"
+          manifest_path.write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print(manifest_path.read_text(encoding="utf-8"))
+          PY
+
+      - name: Upload release APKs, checksums and manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: atelierp-release-apks
+          path: |
+            app/build/outputs/apk/release/*-release.apk
+            app/build/outputs/apk/release/SHA256SUMS.txt
+            app/build/outputs/apk/release/release-manifest.json
+          if-no-files-found: error
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -248,3 +304,4 @@ jobs:
           files: |
             app/build/outputs/apk/release/*-release.apk
             app/build/outputs/apk/release/SHA256SUMS.txt
+            app/build/outputs/apk/release/release-manifest.json

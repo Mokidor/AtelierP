@@ -47,9 +47,11 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -95,6 +97,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.mokidor.atelierp.domain.model.DuplicateMatch
+import com.mokidor.atelierp.domain.model.DuplicateResolutionAction
 import com.mokidor.atelierp.domain.model.LoraSpec
 import com.mokidor.atelierp.domain.model.ParsedMetadata
 import com.mokidor.atelierp.domain.model.PromptEntry
@@ -226,6 +230,9 @@ fun PromptEditorScreen(
     var detectedPngMetadata by remember { mutableStateOf<ParsedMetadata?>(null) }
     var isScanningPng by remember { mutableStateOf(false) }
     var showParseDialog by remember { mutableStateOf(false) }
+    var pendingDuplicateMatch by remember { mutableStateOf<DuplicateMatch?>(null) }
+    var pendingDuplicateEntry by remember { mutableStateOf<PromptEntry?>(null) }
+    var isCheckingDuplicate by remember { mutableStateOf(false) }
 
     fun applyParsedMetadata(meta: ParsedMetadata, overwriteExisting: Boolean) {
         if (overwriteExisting || positivePrompt.isBlank()) {
@@ -460,12 +467,32 @@ fun PromptEditorScreen(
             isNsfw = isNsfw,
         )
 
-        viewModel.savePromptWithNewImages(
-            entry = entry,
-            newImageUriStrings = pendingImageUris.toList(),
-            onSaved = onSaved,
-        )
+        if (!isEditMode) {
+            scope.launch {
+                isCheckingDuplicate = true
+                val match = viewModel.checkDuplicateBeforeSave(entry = entry, excludeId = null)
+                isCheckingDuplicate = false
+                if (match != null) {
+                    pendingDuplicateMatch = match
+                    pendingDuplicateEntry = entry
+                } else {
+                    viewModel.savePromptWithNewImages(
+                        entry = entry,
+                        newImageUriStrings = pendingImageUris.toList(),
+                        onSaved = onSaved,
+                    )
+                }
+            }
+        } else {
+            viewModel.savePromptWithNewImages(
+                entry = entry,
+                newImageUriStrings = pendingImageUris.toList(),
+                onSaved = onSaved,
+            )
+        }
     }
+
+    val isSavingOrChecking = libraryUiState.isBusy || isCheckingDuplicate
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -492,7 +519,7 @@ fun PromptEditorScreen(
                 actions = {
                     TextButton(
                         onClick = { showParseDialog = true },
-                        enabled = !libraryUiState.isBusy,
+                        enabled = !isSavingOrChecking,
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AutoFixHigh,
@@ -504,11 +531,11 @@ fun PromptEditorScreen(
                     }
                     Button(
                         onClick = ::performSave,
-                        enabled = isInitialized && !libraryUiState.isBusy,
+                        enabled = isInitialized && !isSavingOrChecking,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         modifier = Modifier.padding(end = 8.dp),
                     ) {
-                        if (libraryUiState.isBusy) {
+                        if (isSavingOrChecking) {
                             CircularProgressIndicator(
                                 strokeWidth = 2.dp,
                                 color = MaterialTheme.colorScheme.onPrimary,
@@ -1126,7 +1153,7 @@ fun PromptEditorScreen(
                 // Bottom Save CTA
                 Button(
                     onClick = ::performSave,
-                    enabled = !libraryUiState.isBusy,
+                    enabled = !isSavingOrChecking,
                     shape = MaterialTheme.shapes.medium,
                     contentPadding = PaddingValues(vertical = 14.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -1160,6 +1187,171 @@ fun PromptEditorScreen(
             },
         )
     }
+
+    val activeDuplicateMatch = pendingDuplicateMatch
+    val activeDuplicateEntry = pendingDuplicateEntry
+    if (activeDuplicateMatch != null && activeDuplicateEntry != null) {
+        DuplicateConflictDialog(
+            match = activeDuplicateMatch,
+            isBusy = libraryUiState.isBusy,
+            onDismiss = {
+                pendingDuplicateMatch = null
+                pendingDuplicateEntry = null
+            },
+            onSelectAction = { action ->
+                val existingId = activeDuplicateMatch.existingPrompt.id
+                val incoming = activeDuplicateEntry
+                val pendingUris = pendingImageUris.toList()
+                pendingDuplicateMatch = null
+                pendingDuplicateEntry = null
+                viewModel.resolveDuplicateSave(
+                    action = action,
+                    existingId = existingId,
+                    incoming = incoming,
+                    newImageUriStrings = pendingUris,
+                ) { targetPromptId ->
+                    if (targetPromptId != null) {
+                        onSaved(targetPromptId)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun DuplicateConflictDialog(
+    match: DuplicateMatch,
+    isBusy: Boolean,
+    onDismiss: () -> Unit,
+    onSelectAction: (DuplicateResolutionAction) -> Unit,
+) {
+    val existingTitle = match.existingPrompt.title.ifBlank { "未命名提示词" }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary,
+            )
+        },
+        title = {
+            Text(
+                text = "检测到重复条目",
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "命中原因：${match.reason.displayLabel}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = existingTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val metaLine = buildList {
+                            if (match.existingPrompt.baseModel.isNotBlank()) {
+                                add(match.existingPrompt.baseModel)
+                            }
+                            if (match.existingPrompt.updatedAt > 0L) {
+                                add("更新于 ${formatTimestamp(match.existingPrompt.updatedAt)}")
+                            }
+                        }.joinToString(" · ")
+                        if (metaLine.isNotEmpty()) {
+                            Text(
+                                text = metaLine,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = { onSelectAction(DuplicateResolutionAction.OPEN_EXISTING) },
+                        enabled = !isBusy,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("打开已有条目")
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onSelectAction(DuplicateResolutionAction.OVERWRITE_AND_ENRICH) },
+                        enabled = !isBusy,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("覆盖更新已有条目并补全工作流与依赖")
+                    }
+
+                    OutlinedButton(
+                        onClick = { onSelectAction(DuplicateResolutionAction.DELETE_EXISTING) },
+                        enabled = !isBusy,
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.error.copy(alpha = 0.6f),
+                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("删除已有条目")
+                    }
+
+                    OutlinedButton(
+                        onClick = { onSelectAction(DuplicateResolutionAction.INSERT_AS_NEW) },
+                        enabled = !isBusy,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("仍要作为新条目收录")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 @Composable

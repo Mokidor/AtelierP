@@ -12,6 +12,7 @@ import com.mokidor.atelierp.domain.model.WorkflowTemplate
     tableName = "workflow_templates",
     indices = [
         Index(value = ["updatedAt"]),
+        Index(value = ["contentFingerprint"]),
     ],
 )
 data class WorkflowTemplateEntity(
@@ -22,6 +23,7 @@ data class WorkflowTemplateEntity(
     val apiPromptJson: String,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val contentFingerprint: String? = null,
 )
 
 fun WorkflowTemplateEntity.toDomain(): WorkflowTemplate = WorkflowTemplate(
@@ -31,6 +33,7 @@ fun WorkflowTemplateEntity.toDomain(): WorkflowTemplate = WorkflowTemplate(
     apiPromptJson = apiPromptJson,
     createdAt = createdAt,
     updatedAt = updatedAt,
+    contentFingerprint = contentFingerprint,
 )
 
 fun WorkflowTemplate.toEntity(): WorkflowTemplateEntity = WorkflowTemplateEntity(
@@ -40,4 +43,5 @@ fun WorkflowTemplate.toEntity(): WorkflowTemplateEntity = WorkflowTemplateEntity
     apiPromptJson = apiPromptJson,
     createdAt = createdAt,
     updatedAt = updatedAt,
+    contentFingerprint = contentFingerprint?.trim()?.takeIf { it.isNotEmpty() },
 )

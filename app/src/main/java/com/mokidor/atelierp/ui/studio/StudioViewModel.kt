@@ -3,18 +3,23 @@ package com.mokidor.atelierp.ui.studio
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.mokidor.atelierp.domain.comfyui.ComfyDependencyComparator
 import com.mokidor.atelierp.domain.comfyui.ComfyWorkflowBuilder
 import com.mokidor.atelierp.domain.comfyui.ComfyWorkflowPatcher
 import com.mokidor.atelierp.domain.comfyui.LoraFuzzyMatcher
 import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
 import com.mokidor.atelierp.domain.comfyui.NsfwContentDetector
 import com.mokidor.atelierp.domain.model.AppError
+import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
+import com.mokidor.atelierp.domain.model.DependencyCheckItem
+import com.mokidor.atelierp.domain.model.DependencyInstallStatus
 import com.mokidor.atelierp.domain.model.GenerationJobState
 import com.mokidor.atelierp.domain.model.GenerationJobStatus
 import com.mokidor.atelierp.domain.model.GenerationMode
 import com.mokidor.atelierp.domain.model.GenerationRequest
 import com.mokidor.atelierp.domain.model.LoraSpec
+import com.mokidor.atelierp.domain.model.ModelSyncSummary
 import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.PromptImage
 import com.mokidor.atelierp.domain.model.PromptResource
@@ -25,7 +30,9 @@ import com.mokidor.atelierp.domain.model.ServerResources
 import com.mokidor.atelierp.domain.model.SystemStats
 import com.mokidor.atelierp.domain.model.UserErrorMapper
 import com.mokidor.atelierp.domain.model.WorkflowTemplate
+import com.mokidor.atelierp.domain.parser.WorkflowDependencyExtractor
 import com.mokidor.atelierp.domain.repository.ComfyUiRepository
+import com.mokidor.atelierp.domain.repository.DependencySyncGateway
 import com.mokidor.atelierp.domain.repository.DiscoveryFilterStore
 import com.mokidor.atelierp.domain.repository.LocalImageStore
 import com.mokidor.atelierp.domain.repository.PromptRepository
@@ -80,6 +87,10 @@ data class ServerConsoleState(
     val isSubmittingRemoteDownload: Boolean = false,
     val remoteDownloadError: String? = null,
     val remoteDownloadMessage: String? = null,
+    val remoteWorkflows: List<ComfyRemoteWorkflowInfo> = emptyList(),
+    val workflowSearchQuery: String = "",
+    val isLoadingWorkflows: Boolean = false,
+    val deletingWorkflowName: String? = null,
 )
 
 data class StudioUiState(
@@ -124,6 +135,10 @@ data class StudioUiState(
     val totalPromptLoraCount: Int = 0,
     val missingLoraResources: List<PromptResource> = emptyList(),
     val isPushingMissingLoras: Boolean = false,
+
+    val dependencySummary: ModelSyncSummary? = null,
+    val isInspectingDependencies: Boolean = false,
+    val isSyncingDependencies: Boolean = false,
 
     val inputImageLocalPath: String? = null,
     val isImportingImage: Boolean = false,
@@ -193,6 +208,7 @@ class StudioViewModel(
     private val localImageStore: LocalImageStore,
     private val generationGateway: StudioGenerationGateway,
     private val discoveryFilterStore: DiscoveryFilterStore? = null,
+    private val dependencySyncGateway: DependencySyncGateway? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(StudioUiState())
@@ -203,6 +219,9 @@ class StudioViewModel(
     private var lastResourceServerSignature: String? = null
     private var resourceFetchJob: Job? = null
     private var consoleAutoRefreshJob: Job? = null
+    private var dependencyInspectJob: Job? = null
+    private var dependencySyncJob: Job? = null
+    private var remoteWorkflowsJob: Job? = null
 
     init {
         observeServers()
@@ -262,6 +281,7 @@ class StudioViewModel(
                     refreshResources()
                     if (_uiState.value.console.isVisible) {
                         refreshConsole()
+                        refreshRemoteWorkflows()
                         if (server.capabilities.supportsColabDownloader) {
                             refreshRemoteDownloads()
                         }
@@ -269,6 +289,10 @@ class StudioViewModel(
                 } else if (server == null) {
                     resourceFetchJob?.cancel()
                     consoleAutoRefreshJob?.cancel()
+                    remoteWorkflowsJob?.cancel()
+                    if (boundPromptEntry?.let(::promptHasInspectableDependencies) == true) {
+                        inspectBoundPromptDependencies()
+                    }
                 }
             }
         }
@@ -291,9 +315,18 @@ class StudioViewModel(
                 }
                 .collect { promptWithImages ->
                     val previousEntry = boundPromptEntry
+                    val updatedEntry = if (boundPromptIdFlow.value == null) null else promptWithImages?.prompt
+                    val depsChanged = updatedEntry != null && (
+                        previousEntry == null ||
+                            previousEntry.id != updatedEntry.id ||
+                            previousEntry.workflowApiJson != updatedEntry.workflowApiJson ||
+                            previousEntry.workflowUiJson != updatedEntry.workflowUiJson ||
+                            previousEntry.resources != updatedEntry.resources
+                        )
+                    boundPromptEntry = updatedEntry
+
                     _uiState.update { state ->
-                        if (boundPromptIdFlow.value == null || promptWithImages == null) {
-                            boundPromptEntry = null
+                        if (updatedEntry == null || promptWithImages == null) {
                             state.copy(
                                 boundPromptId = null,
                                 boundPromptTitle = null,
@@ -302,14 +335,16 @@ class StudioViewModel(
                                 matchedLoraCount = 0,
                                 totalPromptLoraCount = 0,
                                 missingLoraResources = emptyList(),
+                                dependencySummary = null,
+                                isInspectingDependencies = false,
+                                isSyncingDependencies = false,
                             )
                         } else {
-                            val updatedEntry = promptWithImages.prompt
-                            boundPromptEntry = updatedEntry
                             val base = state.copy(
                                 boundPromptId = updatedEntry.id,
                                 boundPromptTitle = updatedEntry.title,
                                 boundPromptImages = promptWithImages.images,
+                                hasOriginalPromptWorkflow = !updatedEntry.workflowApiJson.isNullOrBlank(),
                             )
                             val resourcesChanged = previousEntry == null ||
                                 previousEntry.id != updatedEntry.id ||
@@ -325,6 +360,13 @@ class StudioViewModel(
                                 base
                             }
                         }
+                    }
+
+                    if (updatedEntry == null) {
+                        dependencyInspectJob?.cancel()
+                        dependencySyncJob?.cancel()
+                    } else if (depsChanged) {
+                        inspectBoundPromptDependencies()
                     }
                 }
         }
@@ -405,6 +447,9 @@ class StudioViewModel(
                             withDefaults
                         }
                     }
+                    if (boundPromptEntry?.let(::promptHasInspectableDependencies) == true) {
+                        inspectBoundPromptDependencies()
+                    }
                 },
                 onFailure = { err ->
                     _uiState.update {
@@ -412,6 +457,9 @@ class StudioViewModel(
                             isLoadingResources = false,
                             resourceError = UserErrorMapper.toUserMessage(err),
                         )
+                    }
+                    if (boundPromptEntry?.let(::promptHasInspectableDependencies) == true) {
+                        inspectBoundPromptDependencies()
                     }
                 },
             )
@@ -429,6 +477,7 @@ class StudioViewModel(
                 .getOrNull() ?: return@launch
 
             val entry = loaded.prompt
+            val promptChanged = boundPromptEntry?.id != entry.id
             boundPromptEntry = entry
             boundPromptIdFlow.value = entry.id
 
@@ -481,6 +530,11 @@ class StudioViewModel(
                     },
                     hasOriginalPromptWorkflow = hasOriginalWorkflow,
                     loras = entry.loras,
+                    dependencySummary = if (promptChanged || !promptHasInspectableDependencies(entry)) {
+                        null
+                    } else {
+                        state.dependencySummary
+                    },
                     seed = if (hasFixedSeed) trimmedSeed else "",
                     isRandomSeed = !hasFixedSeed,
                     steps = entry.steps?.coerceIn(1, 150) ?: state.steps,
@@ -504,6 +558,8 @@ class StudioViewModel(
                     overwriteActiveLoras = true,
                 )
             }
+
+            inspectBoundPromptDependencies()
         }
     }
 
@@ -511,6 +567,7 @@ class StudioViewModel(
         viewModelScope.launch {
             val loaded = runCatching { promptRepository.getPromptWithImages(promptId) }.getOrNull()
                 ?: return@launch
+            val promptChanged = boundPromptEntry?.id != loaded.prompt.id
             boundPromptEntry = loaded.prompt
             boundPromptIdFlow.value = loaded.prompt.id
             _uiState.update { state ->
@@ -518,6 +575,11 @@ class StudioViewModel(
                     boundPromptId = loaded.prompt.id,
                     boundPromptTitle = loaded.prompt.title,
                     boundPromptImages = loaded.images,
+                    dependencySummary = if (promptChanged || !promptHasInspectableDependencies(loaded.prompt)) {
+                        null
+                    } else {
+                        state.dependencySummary
+                    },
                     statusNotice = "生成结果将保存到「${loaded.prompt.title}」",
                 )
                 applyLoraMatching(
@@ -526,10 +588,13 @@ class StudioViewModel(
                     overwriteActiveLoras = false,
                 )
             }
+            inspectBoundPromptDependencies()
         }
     }
 
     fun unbindPrompt() {
+        dependencyInspectJob?.cancel()
+        dependencySyncJob?.cancel()
         boundPromptEntry = null
         boundPromptIdFlow.value = null
         _uiState.update {
@@ -541,7 +606,346 @@ class StudioViewModel(
                 matchedLoraCount = 0,
                 totalPromptLoraCount = 0,
                 missingLoraResources = emptyList(),
+                dependencySummary = null,
+                isInspectingDependencies = false,
+                isSyncingDependencies = false,
             )
+        }
+    }
+
+    fun inspectBoundPromptDependencies() {
+        val prompt = boundPromptEntry
+        if (prompt == null || !promptHasInspectableDependencies(prompt)) {
+            dependencyInspectJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    dependencySummary = null,
+                    isInspectingDependencies = false,
+                )
+            }
+            return
+        }
+
+        val targetPromptId = prompt.id
+        val server = _uiState.value.activeServer
+        dependencyInspectJob?.cancel()
+        dependencyInspectJob = viewModelScope.launch {
+            _uiState.update { it.copy(isInspectingDependencies = true) }
+
+            val summary = if (dependencySyncGateway != null) {
+                val result = runCatching {
+                    dependencySyncGateway.inspectPromptDependencies(prompt = prompt, server = server)
+                }.getOrElse { Result.failure(it) }
+
+                result.fold(
+                    onSuccess = { it },
+                    onFailure = { err ->
+                        buildFallbackDependencySummary(
+                            prompt = prompt,
+                            serverResources = _uiState.value.resources,
+                            activeTasks = _uiState.value.console.remoteDownloadTasks,
+                            skippedReason = UserErrorMapper.toUserMessage(err),
+                        )
+                    },
+                )
+            } else {
+                val activeTasks = if (server != null && server.capabilities.supportsColabDownloader) {
+                    comfyUiRepository.listRemoteDownloadTasks(server)
+                        .getOrNull()
+                        ?: _uiState.value.console.remoteDownloadTasks
+                } else {
+                    _uiState.value.console.remoteDownloadTasks
+                }
+                buildFallbackDependencySummary(
+                    prompt = prompt,
+                    serverResources = _uiState.value.resources,
+                    activeTasks = activeTasks,
+                    skippedReason = if (server == null) "未配置 ComfyUI 服务器，暂无法核验已安装状态" else null,
+                )
+            }
+
+            if (boundPromptEntry?.id != targetPromptId) return@launch
+
+            _uiState.update {
+                it.copy(
+                    dependencySummary = summary?.takeIf { s -> s.totalCount > 0 },
+                    isInspectingDependencies = false,
+                )
+            }
+        }
+    }
+
+    fun syncAllMissingDependencies() {
+        val prompt = boundPromptEntry
+        val promptId = prompt?.id ?: _uiState.value.boundPromptId
+        if (prompt == null || promptId.isNullOrBlank()) {
+            _uiState.update { it.copy(statusNotice = "当前未关联提示词或工作流，暂无可检测的依赖。") }
+            return
+        }
+        if (_uiState.value.isSyncingDependencies) return
+
+        dependencySyncJob?.cancel()
+        dependencySyncJob = viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingDependencies = true, workbenchError = null) }
+
+            if (dependencySyncGateway != null) {
+                val result = runCatching {
+                    dependencySyncGateway.syncPromptDependencies(
+                        promptId = promptId,
+                        discoverySite = null,
+                        forceTriggerDownloads = true,
+                    )
+                }
+                result.fold(
+                    onSuccess = { summary ->
+                        val message = summary.toUserSummaryMessage(collectedWithWorkflow = false)
+                        _uiState.update { state ->
+                            state.copy(
+                                isSyncingDependencies = false,
+                                dependencySummary = summary.takeIf { it.totalCount > 0 } ?: state.dependencySummary,
+                                statusNotice = message,
+                            )
+                        }
+                        if (boundPromptIdFlow.value == promptId) {
+                            runCatching { promptRepository.getPromptWithImages(promptId)?.prompt }
+                                .getOrNull()
+                                ?.let { refreshed -> boundPromptEntry = refreshed }
+                        }
+                        if (_uiState.value.activeServer?.capabilities?.supportsColabDownloader == true) {
+                            refreshRemoteDownloads(silent = true)
+                        }
+                        inspectBoundPromptDependencies()
+                    },
+                    onFailure = { err ->
+                        _uiState.update {
+                            it.copy(
+                                isSyncingDependencies = false,
+                                workbenchError = "工作流依赖检测与同步失败：${UserErrorMapper.toUserMessage(err)}",
+                            )
+                        }
+                    },
+                )
+                return@launch
+            }
+
+            // Fallback path when DependencySyncGateway is not wired
+            val server = _uiState.value.activeServer
+            if (server == null) {
+                _uiState.update {
+                    it.copy(
+                        isSyncingDependencies = false,
+                        statusNotice = "未配置 ComfyUI 服务器，请先配置服务器后再检测下载。",
+                    )
+                }
+                return@launch
+            }
+
+            val latestResources = comfyUiRepository.fetchResources(server)
+                .getOrNull()
+                ?: _uiState.value.resources
+            val activeTasks = if (server.capabilities.supportsColabDownloader) {
+                comfyUiRepository.listRemoteDownloadTasks(server)
+                    .getOrNull()
+                    ?: _uiState.value.console.remoteDownloadTasks
+            } else {
+                emptyList()
+            }
+            val classified = buildFallbackDependencySummary(
+                prompt = prompt,
+                serverResources = latestResources,
+                activeTasks = activeTasks,
+            )
+            if (classified == null || classified.totalCount == 0) {
+                _uiState.update {
+                    it.copy(
+                        isSyncingDependencies = false,
+                        dependencySummary = null,
+                        statusNotice = "未检测到需要下载的模型或编码器依赖",
+                    )
+                }
+                return@launch
+            }
+
+            if (!server.capabilities.supportsColabDownloader) {
+                val summary = classified.copy(skippedReason = "当前 ComfyUI 服务器未检测到远程下载扩展")
+                _uiState.update {
+                    it.copy(
+                        isSyncingDependencies = false,
+                        dependencySummary = summary,
+                        statusNotice = summary.toUserSummaryMessage(collectedWithWorkflow = false),
+                    )
+                }
+                return@launch
+            }
+
+            val availableDirs = _uiState.value.console.remoteDownloadDirs.ifEmpty {
+                server.capabilities.colabDownloadDirs
+            }
+            val pushedItems = mutableListOf<DependencyCheckItem>()
+            val failedItems = mutableListOf<DependencyCheckItem>()
+            for (item in classified.triggered) {
+                val url = item.resource.downloadUrl?.trim().orEmpty()
+                if (url.isEmpty()) {
+                    failedItems.add(item.copy(status = DependencyInstallStatus.UNRESOLVED))
+                    continue
+                }
+                val targetDir = ModelDirMapper.resolveTargetDir(item.subdir, availableDirs)
+                val fileName = item.resource.fileName.trim().ifBlank { null }
+                val submit = comfyUiRepository.submitRemoteDownload(
+                    server = server,
+                    url = url,
+                    targetDir = targetDir,
+                    filename = fileName,
+                )
+                submit.fold(
+                    onSuccess = { task ->
+                        pushedItems.add(
+                            item.copy(
+                                status = DependencyInstallStatus.QUEUED,
+                                activeTaskId = task.id,
+                            ),
+                        )
+                    },
+                    onFailure = {
+                        failedItems.add(item)
+                    },
+                )
+            }
+
+            val finalSummary = ModelSyncSummary(
+                alreadyInstalled = classified.alreadyInstalled,
+                alreadyQueued = classified.alreadyQueued,
+                triggered = pushedItems,
+                unresolved = classified.unresolved + failedItems,
+            )
+            _uiState.update {
+                it.copy(
+                    isSyncingDependencies = false,
+                    dependencySummary = finalSummary,
+                    statusNotice = finalSummary.toUserSummaryMessage(collectedWithWorkflow = false),
+                )
+            }
+            if (pushedItems.isNotEmpty()) {
+                refreshRemoteDownloads(silent = true)
+            }
+            inspectBoundPromptDependencies()
+        }
+    }
+
+    fun pushManualDependencyDownload(
+        resource: PromptResource,
+        manualUrl: String,
+        targetSubdir: String,
+    ) {
+        val trimmedUrl = manualUrl.trim()
+        if (trimmedUrl.isEmpty() ||
+            (!trimmedUrl.startsWith("http://", ignoreCase = true) && !trimmedUrl.startsWith("https://", ignoreCase = true))
+        ) {
+            _uiState.update { it.copy(workbenchError = "请输入以 http:// 或 https:// 开头的有效模型下载链接。") }
+            return
+        }
+        val server = _uiState.value.activeServer
+        if (server == null) {
+            _uiState.update { it.copy(workbenchError = "请先配置并选择一个 ComfyUI 服务器。") }
+            return
+        }
+        if (!server.capabilities.supportsColabDownloader) {
+            _uiState.update { it.copy(workbenchError = "当前 ComfyUI 服务器未检测到远程下载扩展，无法推送后台下载。") }
+            return
+        }
+
+        val resolvedSubdir = ModelDirMapper.normalizeSubdir(targetSubdir)
+            ?: targetSubdir.trim().removePrefix("models/").trim('/')
+                .ifBlank { ComfyDependencyComparator.resolveSubdir(resource) }
+        val promptId = boundPromptEntry?.id ?: _uiState.value.boundPromptId
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingDependencies = true, workbenchError = null) }
+            val result = if (dependencySyncGateway != null && !promptId.isNullOrBlank()) {
+                runCatching {
+                    dependencySyncGateway.pushManualDependencyDownload(
+                        promptId = promptId,
+                        resource = resource,
+                        manualUrl = trimmedUrl,
+                        targetSubdir = resolvedSubdir,
+                    )
+                }.getOrElse { Result.failure(it) }
+            } else {
+                val availableDirs = _uiState.value.console.remoteDownloadDirs.ifEmpty {
+                    server.capabilities.colabDownloadDirs
+                }
+                val targetDir = ModelDirMapper.resolveTargetDir(resolvedSubdir, availableDirs)
+                val fileName = resource.fileName.trim().ifBlank {
+                    resource.name.trim().takeIf { it.contains('.') }
+                }
+                comfyUiRepository.submitRemoteDownload(
+                    server = server,
+                    url = trimmedUrl,
+                    targetDir = targetDir,
+                    filename = fileName,
+                )
+            }
+
+            result.fold(
+                onSuccess = { task ->
+                    val displayName = resource.fileName.trim()
+                        .ifBlank { resource.name.trim() }
+                        .ifBlank { task.filename }
+                    _uiState.update {
+                        it.copy(
+                            isSyncingDependencies = false,
+                            statusNotice = "已推送「$displayName」到 models/$resolvedSubdir 后台下载",
+                        )
+                    }
+                    if (!promptId.isNullOrBlank() && boundPromptIdFlow.value == promptId) {
+                        runCatching { promptRepository.getPromptWithImages(promptId)?.prompt }
+                            .getOrNull()
+                            ?.let { refreshed -> boundPromptEntry = refreshed }
+                    }
+                    refreshRemoteDownloads(silent = true)
+                    inspectBoundPromptDependencies()
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSyncingDependencies = false,
+                            workbenchError = "手动推送下载失败：${UserErrorMapper.toUserMessage(err)}",
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    private fun promptHasInspectableDependencies(prompt: PromptEntry): Boolean =
+        !prompt.workflowApiJson.isNullOrBlank() ||
+            !prompt.workflowUiJson.isNullOrBlank() ||
+            prompt.resources.isNotEmpty()
+
+    private fun buildFallbackDependencySummary(
+        prompt: PromptEntry,
+        serverResources: ServerResources,
+        activeTasks: List<RemoteDownloadTask>,
+        skippedReason: String? = null,
+    ): ModelSyncSummary? {
+        val extracted = WorkflowDependencyExtractor.extract(
+            workflowApiJson = prompt.workflowApiJson,
+            workflowUiJson = prompt.workflowUiJson,
+        )
+        val merged = WorkflowDependencyExtractor.mergeWithExternalResources(
+            externalResources = prompt.resources,
+            workflowResources = extracted,
+        )
+        if (merged.isEmpty()) return null
+        val classified = ComfyDependencyComparator.classify(
+            resources = merged,
+            serverResources = serverResources,
+            activeTasks = activeTasks,
+        )
+        return if (!skippedReason.isNullOrBlank() && classified.skippedReason.isNullOrBlank()) {
+            classified.copy(skippedReason = skippedReason)
+        } else {
+            classified
         }
     }
 
@@ -761,6 +1165,20 @@ class StudioViewModel(
         )
     }
 
+    fun saveCustomTemplate(
+        name: String,
+        description: String,
+        json: String,
+        editingId: String? = null,
+        onResult: (Result<WorkflowTemplate>) -> Unit = {},
+    ) = saveWorkflowTemplate(
+        existingId = editingId,
+        name = name,
+        description = description,
+        apiPromptJson = json,
+        onResult = onResult,
+    )
+
     fun saveWorkflowTemplate(
         existingId: String?,
         name: String,
@@ -770,23 +1188,37 @@ class StudioViewModel(
     ) {
         val trimmedName = name.trim()
         if (trimmedName.isEmpty()) {
-            onResult(Result.failure(IllegalArgumentException("请输入模板名称")))
+            onResult(Result.failure(AppError.Unknown(userMessage = "请输入模板名称")))
             return
         }
-        val validation = validateWorkflowOrTemplate(apiPromptJson)
+        val trimmedJson = apiPromptJson.trim()
+        val validation = validateWorkflowOrTemplate(trimmedJson)
         if (validation.isFailure) {
             onResult(Result.failure(validation.exceptionOrNull()!!))
             return
         }
 
         viewModelScope.launch {
+            val duplicate = runCatching {
+                templateRepository.findDuplicateByContent(
+                    apiPromptJson = trimmedJson,
+                    excludeId = existingId,
+                )
+            }.getOrNull()
+            if (duplicate != null) {
+                val duplicateMessage = "已存在相同内容的本地模板：「${duplicate.name}」，禁止重复保存"
+                _uiState.update { it.copy(workbenchError = duplicateMessage) }
+                onResult(Result.failure(AppError.Unknown(userMessage = duplicateMessage)))
+                return@launch
+            }
+
             val now = System.currentTimeMillis()
             val existing = existingId?.let { id -> _uiState.value.templates.firstOrNull { it.id == id } }
             val template = WorkflowTemplate(
                 id = existing?.id ?: UUID.randomUUID().toString(),
                 name = trimmedName,
                 description = description.trim(),
-                apiPromptJson = apiPromptJson.trim(),
+                apiPromptJson = trimmedJson,
                 createdAt = existing?.createdAt?.takeIf { it > 0L } ?: now,
                 updatedAt = now,
             )
@@ -797,6 +1229,7 @@ class StudioViewModel(
                         selectedTemplateId = saved.id,
                         customTemplateJson = saved.apiPromptJson,
                         templateValidation = TemplateValidationState.Valid,
+                        workbenchError = null,
                         statusNotice = "已保存模板「${saved.name}」",
                     )
                 }
@@ -808,24 +1241,52 @@ class StudioViewModel(
     }
 
     fun deleteWorkflowTemplate(templateId: String) {
+        val targetName = _uiState.value.templates.firstOrNull { it.id == templateId }?.name
         viewModelScope.launch {
             runCatching { templateRepository.deleteTemplate(templateId) }
                 .onSuccess {
+                    val message = if (!targetName.isNullOrBlank()) {
+                        "已删除本地模板「$targetName」"
+                    } else {
+                        "已删除工作流模板"
+                    }
                     _uiState.update { state ->
+                        val updatedConsole = if (state.console.isVisible) {
+                            state.console.copy(
+                                consoleError = null,
+                                consoleMessage = message,
+                            )
+                        } else {
+                            state.console
+                        }
                         if (state.selectedTemplateId == templateId) {
                             state.copy(
                                 selectedTemplateId = null,
                                 customTemplateJson = "",
                                 templateValidation = TemplateValidationState.Empty,
-                                statusNotice = "已删除工作流模板",
+                                statusNotice = message,
+                                console = updatedConsole,
                             )
                         } else {
-                            state.copy(statusNotice = "已删除工作流模板")
+                            state.copy(
+                                statusNotice = message,
+                                console = updatedConsole,
+                            )
                         }
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(workbenchError = UserErrorMapper.toUserMessage(err)) }
+                    val errMsg = UserErrorMapper.toUserMessage(err)
+                    _uiState.update { state ->
+                        state.copy(
+                            workbenchError = errMsg,
+                            console = if (state.console.isVisible) {
+                                state.console.copy(consoleError = errMsg)
+                            } else {
+                                state.console
+                            },
+                        )
+                    }
                 }
         }
     }
@@ -1103,6 +1564,7 @@ class StudioViewModel(
             )
         }
         refreshConsole()
+        refreshRemoteWorkflows()
         if (server.capabilities.supportsColabDownloader) {
             refreshRemoteDownloads()
             startConsoleAutoRefreshLoop()
@@ -1112,8 +1574,121 @@ class StudioViewModel(
     fun closeConsole() {
         consoleAutoRefreshJob?.cancel()
         consoleAutoRefreshJob = null
+        remoteWorkflowsJob?.cancel()
+        remoteWorkflowsJob = null
         _uiState.update {
             it.copy(console = it.console.copy(isVisible = false))
+        }
+    }
+
+    fun refreshRemoteWorkflows(silent: Boolean = false) {
+        val server = _uiState.value.activeServer ?: return
+        remoteWorkflowsJob?.cancel()
+        remoteWorkflowsJob = viewModelScope.launch {
+            if (!silent) {
+                _uiState.update {
+                    it.copy(
+                        console = it.console.copy(
+                            isLoadingWorkflows = true,
+                            consoleError = null,
+                        ),
+                    )
+                }
+            }
+            val result = comfyUiRepository.listRemoteWorkflows(server)
+            result.fold(
+                onSuccess = { workflows ->
+                    val sorted = workflows.sortedWith(
+                        compareByDescending<ComfyRemoteWorkflowInfo> {
+                            it.modifiedAtEpochSec ?: Double.NEGATIVE_INFINITY
+                        }.thenBy { it.name.lowercase() },
+                    )
+                    _uiState.update { state ->
+                        state.copy(
+                            console = state.console.copy(
+                                isLoadingWorkflows = false,
+                                remoteWorkflows = sorted,
+                            ),
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(
+                            console = state.console.copy(
+                                isLoadingWorkflows = false,
+                                consoleError = if (silent) {
+                                    state.console.consoleError
+                                } else {
+                                    "拉取远端工作流列表失败：${UserErrorMapper.toUserMessage(err)}"
+                                },
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun updateWorkflowSearchQuery(query: String) {
+        _uiState.update { state ->
+            state.copy(console = state.console.copy(workflowSearchQuery = query))
+        }
+    }
+
+    fun deleteRemoteWorkflow(fileName: String) {
+        val server = _uiState.value.activeServer ?: return
+        val target = fileName.trim()
+            .replace('\\', '/')
+            .trimStart('/')
+            .removePrefix("workflows/")
+            .trimStart('/')
+        if (target.isEmpty()) return
+
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    console = state.console.copy(
+                        deletingWorkflowName = target,
+                        consoleError = null,
+                        consoleMessage = null,
+                    ),
+                )
+            }
+            val result = comfyUiRepository.deleteRemoteWorkflow(server, target)
+            result.fold(
+                onSuccess = {
+                    val displayName = target.substringAfterLast('/')
+                    _uiState.update { state ->
+                        state.copy(
+                            console = state.console.copy(
+                                deletingWorkflowName = null,
+                                remoteWorkflows = state.console.remoteWorkflows.filterNot { info ->
+                                    val normalizedPath = info.path
+                                        .trim()
+                                        .replace('\\', '/')
+                                        .trimStart('/')
+                                        .removePrefix("workflows/")
+                                        .trimStart('/')
+                                    normalizedPath == target || info.path == target || info.name == target
+                                },
+                                consoleMessage = "已从 ComfyUI 删除远端工作流「$displayName」",
+                            ),
+                        )
+                    }
+                    refreshRemoteWorkflows(silent = true)
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(
+                            console = state.console.copy(
+                                deletingWorkflowName = null,
+                                consoleError = "删除远端工作流失败：${UserErrorMapper.toUserMessage(err)}",
+                            ),
+                        )
+                    }
+                },
+            )
         }
     }
 
@@ -1712,6 +2287,7 @@ class StudioViewModel(
             localImageStore: LocalImageStore,
             generationGateway: StudioGenerationGateway,
             discoveryFilterStore: DiscoveryFilterStore? = null,
+            dependencySyncGateway: DependencySyncGateway? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1726,6 +2302,7 @@ class StudioViewModel(
                     localImageStore = localImageStore,
                     generationGateway = generationGateway,
                     discoveryFilterStore = discoveryFilterStore,
+                    dependencySyncGateway = dependencySyncGateway,
                 ) as T
             }
         }

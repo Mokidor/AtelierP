@@ -1,22 +1,29 @@
 package com.mokidor.atelierp.data.storage
 
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.mokidor.atelierp.data.local.AtelierDatabase
 import com.mokidor.atelierp.data.local.AtelierTypeConverters
 import com.mokidor.atelierp.data.local.dao.ComfyServerDao
 import com.mokidor.atelierp.data.local.dao.DiscoverySiteDao
 import com.mokidor.atelierp.data.local.dao.PromptDao
+import com.mokidor.atelierp.data.local.dao.WorkflowTemplateDao
 import com.mokidor.atelierp.data.local.entity.ComfyServerEntity
 import com.mokidor.atelierp.data.local.entity.DiscoverySiteEntity
+import com.mokidor.atelierp.data.local.entity.PromptDedupIndexEntity
 import com.mokidor.atelierp.data.local.entity.PromptEntity
 import com.mokidor.atelierp.data.local.entity.PromptImageEntity
 import com.mokidor.atelierp.data.local.entity.PromptSummaryEntity
 import com.mokidor.atelierp.data.local.entity.PromptSummaryWithImagesRelation
 import com.mokidor.atelierp.data.local.entity.PromptWithImagesRelation
+import com.mokidor.atelierp.data.local.entity.WorkflowTemplateEntity
 import com.mokidor.atelierp.data.repository.DiscoverySiteRepositoryImpl
 import com.mokidor.atelierp.data.repository.PromptRepositoryImpl
 import com.mokidor.atelierp.data.repository.ServerRepositoryImpl
+import com.mokidor.atelierp.data.repository.WorkflowTemplateRepositoryImpl
 import com.mokidor.atelierp.domain.model.AuthType
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
+import com.mokidor.atelierp.domain.model.DuplicateMatchReason
 import com.mokidor.atelierp.domain.model.LoraSpec
 import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.PromptImage
@@ -24,6 +31,8 @@ import com.mokidor.atelierp.domain.model.PromptResource
 import com.mokidor.atelierp.domain.model.PromptSortOrder
 import com.mokidor.atelierp.domain.model.ServerCapabilities
 import com.mokidor.atelierp.domain.model.ServerSecret
+import com.mokidor.atelierp.domain.model.WorkflowTemplate
+import com.mokidor.atelierp.domain.parser.DeduplicationEngine
 import com.mokidor.atelierp.domain.repository.LocalImageStore
 import com.mokidor.atelierp.domain.repository.SecretStore
 import com.mokidor.atelierp.domain.repository.StoredImageFile
@@ -39,6 +48,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.lang.reflect.Proxy
 
 class StorageRepositoriesTest {
 
@@ -339,6 +350,478 @@ class StorageRepositoriesTest {
         assertEquals(site2.id, siteRepo.observeActiveSite().first()?.id)
     }
 
+    @Test
+    fun promptRepository_dedupIndex_andFourPriorityFindDuplicate_respectsStrictPriorityAndExcludeId() = runTest {
+        var now = 10_000L
+        val dao = InMemoryPromptDao()
+        val imageStore = FakeLocalImageStore()
+        val repo = PromptRepositoryImpl(dao, imageStore, clock = { now += 100; now })
+
+        val wfApiA = """{"1":{"class_type":"UNETLoader","inputs":{"unet_name":"flux_dev.safetensors"}},"2":{"class_type":"VAELoader","inputs":{"vae_name":"ae.safetensors"}}}"""
+        val wfApiAReordered = """{"2":{"inputs":{"vae_name":"ae.safetensors"},"class_type":"VAELoader"},"1":{"inputs":{"unet_name":"flux_dev.safetensors"},"class_type":"UNETLoader"}}"""
+
+        val pCanonical = repo.upsertPrompt(
+            PromptEntry(
+                id = "p-canonical",
+                title = "Mirror Gallery Shot",
+                positivePrompt = "golden hour mountain ridge",
+                sourceUrl = "https://mirror-one.example/images/998877?utm_source=share",
+                workflowApiJson = wfApiA,
+            ),
+        )
+        val pNormUrl = repo.upsertPrompt(
+            PromptEntry(
+                id = "p-url",
+                title = "Blog Showcase",
+                positivePrompt = "minimalist ceramic vase on linen",
+                sourceUrl = "https://Blog.Example:443/showcase/vase-01/?utm_campaign=fall#hero",
+            ),
+        )
+        val pWorkflowOnly = repo.upsertPrompt(
+            PromptEntry(
+                id = "p-wf",
+                title = "Graph Only",
+                positivePrompt = "abstract glass sculpture",
+                workflowUiJson = """{"nodes":[{"id":1,"type":"VAELoader","widgets_values":["ae.safetensors"]}],"extra":{"ds":{"scale":1.2,"offset":[10,20]}}}""",
+            ),
+        )
+        val pTitlePos = repo.upsertPrompt(
+            PromptEntry(
+                id = "p-title-pos",
+                title = "Rainy Tokyo Street",
+                positivePrompt = "neon reflections, wet asphalt, 35mm film",
+            ),
+        )
+
+        // Auto-computed canonicalSourceKey & workflowFingerprint persisted on upsert & exposed in lightweight dedup index
+        assertEquals("images:998877", pCanonical.canonicalSourceKey)
+        assertNotNull(pCanonical.workflowFingerprint)
+        assertNull(pNormUrl.canonicalSourceKey)
+        assertNotNull(pWorkflowOnly.workflowFingerprint)
+
+        val dedupIndex = repo.observePromptDedupIndex().first()
+        assertEquals(0, dao.fullObserveCallCount)
+        assertEquals(4, dedupIndex.size)
+        val canonicalIdx = dedupIndex.first { it.id == "p-canonical" }
+        assertEquals("images:998877", canonicalIdx.canonicalSourceKey)
+        assertEquals("https://mirror-one.example/images/998877", canonicalIdx.normalizedSourceUrl)
+        assertEquals(pCanonical.workflowFingerprint, canonicalIdx.workflowFingerprint)
+
+        // Priority 1: CANONICAL_SOURCE_KEY wins across different mirror/NSFW domains even if URL/title/prompt match others
+        val matchTier1 = repo.findDuplicate(
+            PromptEntry(
+                id = "cand-1",
+                title = "Rainy Tokyo Street",
+                positivePrompt = "neon reflections, wet asphalt, 35mm film",
+                sourceUrl = "https://nsfw-mirror.example/api/v1/images/998877",
+            ),
+        )
+        assertNotNull(matchTier1)
+        assertEquals(DuplicateMatchReason.CANONICAL_SOURCE_KEY, matchTier1!!.reason)
+        assertEquals("p-canonical", matchTier1.existingPrompt.id)
+
+        // Priority 2: NORMALIZED_SOURCE_URL wins over workflow/title+positive when canonical key absent
+        val matchTier2 = repo.findDuplicate(
+            PromptEntry(
+                id = "cand-2",
+                title = "Rainy Tokyo Street",
+                positivePrompt = "neon reflections, wet asphalt, 35mm film",
+                sourceUrl = "https://blog.example/showcase/vase-01?utm_medium=social",
+                workflowApiJson = wfApiAReordered,
+            ),
+        )
+        assertNotNull(matchTier2)
+        assertEquals(DuplicateMatchReason.NORMALIZED_SOURCE_URL, matchTier2!!.reason)
+        assertEquals("p-url", matchTier2.existingPrompt.id)
+
+        // Priority 3: WORKFLOW_FINGERPRINT matches reordered JSON keys & ignores extra.ds viewport state
+        val matchTier3Api = repo.findDuplicate(
+            PromptEntry(
+                id = "cand-3a",
+                title = "Rainy Tokyo Street",
+                positivePrompt = "neon reflections, wet asphalt, 35mm film",
+                workflowApiJson = wfApiAReordered,
+            ),
+        )
+        assertNotNull(matchTier3Api)
+        assertEquals(DuplicateMatchReason.WORKFLOW_FINGERPRINT, matchTier3Api!!.reason)
+        assertEquals("p-canonical", matchTier3Api.existingPrompt.id)
+
+        val matchTier3Ui = repo.findDuplicate(
+            PromptEntry(
+                id = "cand-3b",
+                title = "Different Title",
+                positivePrompt = "different prompt",
+                workflowUiJson = """{"extra":{"ds":{"scale":0.5,"offset":[999,-400]}},"nodes":[{"type":"VAELoader","id":1,"widgets_values":["ae.safetensors"]}]}""",
+            ),
+        )
+        assertNotNull(matchTier3Ui)
+        assertEquals(DuplicateMatchReason.WORKFLOW_FINGERPRINT, matchTier3Ui!!.reason)
+        assertEquals("p-wf", matchTier3Ui.existingPrompt.id)
+
+        // Priority 4: Normalized TITLE_AND_POSITIVE when Tiers 1-3 do not match
+        val matchTier4 = repo.findDuplicate(
+            PromptEntry(
+                id = "cand-4",
+                title = "  rainy   TOKYO street ",
+                positivePrompt = "  NEON reflections,   wet asphalt, 35mm film  ",
+            ),
+        )
+        assertNotNull(matchTier4)
+        assertEquals(DuplicateMatchReason.TITLE_AND_POSITIVE, matchTier4!!.reason)
+        assertEquals("p-title-pos", matchTier4.existingPrompt.id)
+
+        // excludeId excludes self cleanly during editing
+        assertNull(repo.findDuplicate(pCanonical, excludeId = pCanonical.id))
+        assertNull(repo.findDuplicate(pTitlePos, excludeId = pTitlePos.id))
+
+        // Legacy v1 migrated row (canonicalSourceKey == null, workflowFingerprint == null in DB) is still matched
+        dao.upsertPrompt(
+            PromptEntity(
+                id = "p-legacy-v1",
+                title = "Legacy Entry",
+                positivePrompt = "legacy prompt",
+                sourceUrl = "https://legacy-host.example/models/5511",
+                canonicalSourceKey = null,
+                workflowFingerprint = null,
+            ),
+        )
+        val legacyMatch = repo.findDuplicate(
+            PromptEntry(
+                id = "cand-legacy",
+                title = "Different",
+                positivePrompt = "different",
+                sourceUrl = "https://another-mirror.example/models/5511",
+            ),
+        )
+        assertNotNull(legacyMatch)
+        assertEquals(DuplicateMatchReason.CANONICAL_SOURCE_KEY, legacyMatch!!.reason)
+        assertEquals("p-legacy-v1", legacyMatch.existingPrompt.id)
+    }
+
+    @Test
+    fun promptRepository_overwritePromptEnrichingWorkflow_mergesRicherWorkflowResourcesAndPreservesIdentity() = runTest {
+        var now = 20_000L
+        val dao = InMemoryPromptDao()
+        val imageStore = FakeLocalImageStore()
+        val repo = PromptRepositoryImpl(dao, imageStore, clock = { now += 100; now })
+
+        // Existing prompt has saved cover image, createdAt, existing tag, external mislabeled Checkpoint, NO workflow
+        val existing = repo.upsertPrompt(
+            PromptEntry(
+                id = "p-existing",
+                title = "Original Draft",
+                positivePrompt = "old prompt",
+                tags = listOf("Favorites", "portrait"),
+                baseModel = "",
+                sourceUrl = "https://mirror-a.example/images/321",
+                resources = listOf(
+                    PromptResource(
+                        name = "flux_krea_dev",
+                        fileName = "flux_krea_dev.safetensors",
+                        type = "Checkpoint",
+                        modelVersionId = "8888",
+                        downloadUrl = "https://files.example/download/8888",
+                        suggestedSubdir = "checkpoints",
+                        resolutionTier = 3,
+                    ),
+                ),
+                isNsfw = false,
+                createdAt = 12_345L,
+            ),
+        )
+        val coverImg = repo.addImageToPrompt(
+            promptId = existing.id,
+            image = PromptImage(id = "img-keep", promptId = existing.id, localPath = "/gallery/keep.png"),
+        )
+
+        val richApiWorkflow = """
+            {
+              "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "flux_krea_dev.safetensors"}},
+              "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b.safetensors"}},
+              "3": {"class_type": "LoraLoader", "inputs": {"lora_name": "cinematic_light.safetensors", "strength_model": 0.75}}
+            }
+        """.trimIndent()
+        val richUiWorkflow = """
+            {
+              "nodes": [
+                {
+                  "id": 2,
+                  "type": "CLIPLoader",
+                  "properties": {
+                    "models": [
+                      {
+                        "name": "qwen_3_4b.safetensors",
+                        "url": "https://open-weights.example/qwen_3_4b.safetensors",
+                        "directory": "text_encoders"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "links": []
+            }
+        """.trimIndent()
+
+        // Incoming overwrites text, enriches with full API+UI workflow & sets isNsfw = true
+        val enriched = repo.overwritePromptEnrichingWorkflow(
+            existingId = existing.id,
+            incoming = PromptEntry(
+                id = "incoming-ignored-id",
+                title = "Enriched Cinema Portrait",
+                positivePrompt = "cinematic lighting, 85mm portrait",
+                negativePrompt = "blurry",
+                tags = listOf("cinema", "PORTRAIT"),
+                sourceUrl = "https://mirror-b.example/images/321",
+                workflowApiJson = richApiWorkflow,
+                workflowUiJson = richUiWorkflow,
+                isNsfw = true,
+                createdAt = 99_999L,
+            ),
+        )
+
+        assertEquals(existing.id, enriched.id)
+        assertEquals(12_345L, enriched.createdAt)
+        assertTrue(enriched.updatedAt > existing.updatedAt)
+        assertEquals(coverImg.id, enriched.coverImageId)
+        assertEquals("Enriched Cinema Portrait", enriched.title)
+        assertEquals("cinematic lighting, 85mm portrait", enriched.positivePrompt)
+        assertEquals(listOf("Favorites", "portrait", "cinema"), enriched.tags)
+        assertTrue(enriched.isNsfw)
+        assertEquals("images:321", enriched.canonicalSourceKey)
+        assertEquals(
+            DeduplicationEngine.computeWorkflowFingerprint(richApiWorkflow, richUiWorkflow),
+            enriched.workflowFingerprint,
+        )
+        assertEquals(richApiWorkflow, enriched.workflowApiJson)
+        assertEquals(richUiWorkflow, enriched.workflowUiJson)
+
+        // UNETLoader DiffusionModel overrode external Checkpoint mislabel while keeping downloadUrl & modelVersionId
+        val baseRes = enriched.resources.first { it.fileName == "flux_krea_dev.safetensors" }
+        assertEquals("DiffusionModel", baseRes.type)
+        assertEquals("diffusion_models", baseRes.suggestedSubdir)
+        assertEquals("8888", baseRes.modelVersionId)
+        assertEquals("https://files.example/download/8888", baseRes.downloadUrl)
+
+        // Tier-1 UI embedded URL preserved for text encoder
+        val clipRes = enriched.resources.first { it.fileName == "qwen_3_4b.safetensors" }
+        assertEquals("https://open-weights.example/qwen_3_4b.safetensors", clipRes.downloadUrl)
+        assertEquals(1, clipRes.resolutionTier)
+
+        // Backfilled baseModel & loras from merged workflow dependencies
+        assertEquals("flux_krea_dev.safetensors", enriched.baseModel)
+        assertTrue(enriched.loras.any { it.name == "cinematic_light.safetensors" && it.strengthModel == 0.75f })
+
+        // Existing images preserved untouched
+        assertEquals(1, repo.getPromptWithImages(existing.id)!!.imageCount)
+
+        // Second overwrite with NO workflow & isNsfw=false must NOT wipe existing rich workflow or isNsfw=true
+        val secondOverwrite = repo.overwritePromptEnrichingWorkflow(
+            existingId = existing.id,
+            incoming = PromptEntry(
+                id = "incoming-no-wf",
+                title = "Updated Title Only",
+                positivePrompt = "",
+                workflowApiJson = null,
+                workflowUiJson = null,
+                isNsfw = false,
+            ),
+        )
+        assertEquals("Updated Title Only", secondOverwrite.title)
+        assertEquals("cinematic lighting, 85mm portrait", secondOverwrite.positivePrompt)
+        assertEquals(richApiWorkflow, secondOverwrite.workflowApiJson)
+        assertEquals(richUiWorkflow, secondOverwrite.workflowUiJson)
+        assertTrue(secondOverwrite.isNsfw)
+    }
+
+    @Test
+    fun promptRepository_batchDelete_clearWorkflow_removeResource_andCoverNsfwSwitchWorkCleanly() = runTest {
+        var now = 30_000L
+        val dao = InMemoryPromptDao()
+        val imageStore = FakeLocalImageStore()
+        val repo = PromptRepositoryImpl(dao, imageStore, clock = { now += 100; now })
+
+        val wfApi = """{"1":{"class_type":"VAELoader","inputs":{"vae_name":"ae.safetensors"}}}"""
+        val resVae = PromptResource(name = "ae", fileName = "ae.safetensors", type = "VAE", suggestedSubdir = "vae")
+        val resLora = PromptResource(
+            name = "detail_lora",
+            fileName = "detail_lora.safetensors",
+            type = "LORA",
+            modelVersionId = "5050",
+            suggestedSubdir = "loras",
+        )
+
+        val p1 = repo.upsertPrompt(
+            PromptEntry(
+                id = "p-1",
+                title = "Prompt One",
+                positivePrompt = "cat",
+                workflowApiJson = wfApi,
+                resources = listOf(resVae, resLora),
+            ),
+        )
+        val p2 = repo.upsertPrompt(PromptEntry(id = "p-2", title = "Prompt Two", positivePrompt = "dog"))
+        val p3 = repo.upsertPrompt(PromptEntry(id = "p-3", title = "Prompt Three", positivePrompt = "bird"))
+
+        // p1 has 3 images: cover (img-1a), nsfw (img-1b), non-nsfw (img-1c)
+        val img1a = repo.addImageToPrompt(p1.id, PromptImage("img-1a", p1.id, "/gallery/p1/a.png", isNsfw = false))
+        val img1b = repo.addImageToPrompt(p1.id, PromptImage("img-1b", p1.id, "/gallery/p1/b.png", isNsfw = true))
+        val img1c = repo.addImageToPrompt(p1.id, PromptImage("img-1c", p1.id, "/gallery/p1/c.png", isNsfw = false))
+        // p2 and p3 share a file path to verify shared file is preserved when only p2 is deleted
+        repo.addImageToPrompt(p2.id, PromptImage("img-2a", p2.id, "/gallery/p2/only_p2.png"))
+        repo.addImageToPrompt(p2.id, PromptImage("img-2-shared", p2.id, "/gallery/shared.png"))
+        repo.addImageToPrompt(p3.id, PromptImage("img-3-shared", p3.id, "/gallery/shared.png"))
+
+        // Deleting cover img-1a skips NSFW img-1b and auto-switches coverImageId to non-NSFW img-1c
+        repo.deleteImage(img1a.id)
+        val afterDeleteCover = repo.getPromptWithImages(p1.id)!!
+        assertEquals(img1c.id, afterDeleteCover.prompt.coverImageId)
+        assertTrue("/gallery/p1/a.png" in imageStore.deletedPaths)
+
+        // removePromptResource removes matched resource and updates resourceCount + workflowFingerprint + updatedAt
+        val beforeRemoveUpdatedAt = repo.getPromptWithImages(p1.id)!!.prompt.updatedAt
+        repo.removePromptResource(p1.id, resLora)
+        val afterRemove = repo.getPromptWithImages(p1.id)!!.prompt
+        assertEquals(listOf(resVae), afterRemove.resources)
+        assertEquals(1, dao.getPromptById(p1.id)!!.resourceCount)
+        assertNotNull(afterRemove.workflowFingerprint)
+        assertTrue(afterRemove.updatedAt > beforeRemoveUpdatedAt)
+
+        // clearPromptWorkflow(clearResources = false) clears workflow + fingerprint, keeps resources
+        repo.clearPromptWorkflow(p1.id, clearResources = false)
+        val afterClearWfOnly = repo.getPromptWithImages(p1.id)!!.prompt
+        assertNull(afterClearWfOnly.workflowApiJson)
+        assertNull(afterClearWfOnly.workflowUiJson)
+        assertNull(afterClearWfOnly.workflowFingerprint)
+        assertEquals(1, afterClearWfOnly.resources.size)
+        assertEquals(1, dao.getPromptById(p1.id)!!.resourceCount)
+
+        // clearPromptWorkflow(clearResources = true) also clears resources & sets resourceCount = 0
+        repo.clearPromptWorkflow(p1.id, clearResources = true)
+        val afterClearAll = repo.getPromptWithImages(p1.id)!!.prompt
+        assertNull(afterClearAll.workflowFingerprint)
+        assertTrue(afterClearAll.resources.isEmpty())
+        assertEquals(0, dao.getPromptById(p1.id)!!.resourceCount)
+
+        // Batch deletePrompts(listOf(p1, p2)) deletes both in one batch transaction & removes their unshared local files
+        repo.deletePrompts(listOf(p1.id, p2.id, p1.id))
+        assertEquals(1, dao.batchDeleteCallCount)
+        assertNull(repo.getPromptWithImages(p1.id))
+        assertNull(repo.getPromptWithImages(p2.id))
+        assertNotNull(repo.getPromptWithImages(p3.id))
+        assertTrue("/gallery/p1/b.png" in imageStore.deletedPaths)
+        assertTrue("/gallery/p1/c.png" in imageStore.deletedPaths)
+        assertTrue("/gallery/p2/only_p2.png" in imageStore.deletedPaths)
+        assertFalse("/gallery/shared.png" in imageStore.deletedPaths)
+        assertNotNull(img1b.id)
+    }
+
+    @Test
+    fun workflowTemplateRepository_computesContentFingerprintAndDetectsDuplicatesIgnoringKeyOrderAndViewport() = runTest {
+        var now = 40_000L
+        val dao = InMemoryWorkflowTemplateDao()
+        val repo = WorkflowTemplateRepositoryImpl(dao, clock = { now += 100; now })
+
+        val originalJson = """{"1":{"class_type":"KSampler","inputs":{"seed":42,"steps":20}},"extra":{"ds":{"scale":1.5,"offset":[10,20]}}}"""
+        val equivalentJson = """{"extra":{"ds":{"scale":0.7,"offset":[-99,500]}},"1":{"inputs":{"steps":20,"seed":42},"class_type":"KSampler"}}"""
+        val differentJson = """{"1":{"class_type":"KSampler","inputs":{"seed":42,"steps":30}}}"""
+
+        val saved = repo.saveTemplate(
+            WorkflowTemplate(
+                id = "tpl-1",
+                name = "Fast KSampler",
+                apiPromptJson = originalJson,
+            ),
+        )
+        assertNotNull(saved.contentFingerprint)
+        assertEquals(DeduplicationEngine.computeContentFingerprint(originalJson), saved.contentFingerprint)
+
+        // Equivalent canonical JSON matches via indexed fingerprint lookup
+        val found = repo.findDuplicateByContent(equivalentJson)
+        assertNotNull(found)
+        assertEquals("tpl-1", found!!.id)
+
+        // excludeId ignores self
+        assertNull(repo.findDuplicateByContent(equivalentJson, excludeId = "tpl-1"))
+
+        // Different workflow content returns null
+        assertNull(repo.findDuplicateByContent(differentJson))
+
+        // Legacy v1 template row with NULL contentFingerprint is still detected
+        dao.upsert(
+            WorkflowTemplateEntity(
+                id = "tpl-legacy",
+                name = "Legacy Template",
+                apiPromptJson = differentJson,
+                contentFingerprint = null,
+            ),
+        )
+        val legacyHit = repo.findDuplicateByContent("""{"1":{"inputs":{"steps":30,"seed":42},"class_type":"KSampler"}}""")
+        assertNotNull(legacyHit)
+        assertEquals("tpl-legacy", legacyHit!!.id)
+    }
+
+    @Test
+    fun atelierDatabase_migration1To2_executesExactLosslessDdlMatchingRoomSchemas() {
+        val migration = AtelierDatabase.MIGRATION_1_2
+        assertEquals(1, migration.startVersion)
+        assertEquals(2, migration.endVersion)
+
+        val executedSql = mutableListOf<String>()
+        val recordingDb = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java),
+        ) { _, method, args ->
+            if (method.name == "execSQL" && args != null && args.isNotEmpty()) {
+                executedSql.add(args[0] as String)
+                return@newProxyInstance null
+            }
+            when (method.returnType) {
+                Boolean::class.javaPrimitiveType -> false
+                Int::class.javaPrimitiveType -> 0
+                Long::class.javaPrimitiveType -> 0L
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+
+        migration.migrate(recordingDb)
+
+        assertEquals(
+            listOf(
+                "ALTER TABLE prompts ADD COLUMN canonicalSourceKey TEXT",
+                "ALTER TABLE prompts ADD COLUMN workflowFingerprint TEXT",
+                "CREATE INDEX IF NOT EXISTS index_prompts_canonicalSourceKey ON prompts(canonicalSourceKey)",
+                "CREATE INDEX IF NOT EXISTS index_prompts_workflowFingerprint ON prompts(workflowFingerprint)",
+                "ALTER TABLE workflow_templates ADD COLUMN contentFingerprint TEXT",
+                "CREATE INDEX IF NOT EXISTS index_workflow_templates_contentFingerprint ON workflow_templates(contentFingerprint)",
+            ),
+            executedSql,
+        )
+
+        // Verify exported Room schema files 1.json (intact) and 2.json (matching v2 columns & indices)
+        val schemaDir = listOf(
+            File("schemas/com.mokidor.atelierp.data.local.AtelierDatabase"),
+            File("app/schemas/com.mokidor.atelierp.data.local.AtelierDatabase"),
+        ).firstOrNull { it.isDirectory }
+        assertNotNull("Expected Room schema directory to exist", schemaDir)
+
+        val v1Json = File(schemaDir!!, "1.json").readText()
+        val v2Json = File(schemaDir, "2.json").readText()
+
+        assertTrue(v1Json.contains("\"version\": 1"))
+        assertFalse(v1Json.contains("canonicalSourceKey"))
+        assertFalse(v1Json.contains("workflowFingerprint"))
+        assertFalse(v1Json.contains("contentFingerprint"))
+
+        assertTrue(v2Json.contains("\"version\": 2"))
+        assertTrue(v2Json.contains("\"columnName\": \"canonicalSourceKey\""))
+        assertTrue(v2Json.contains("\"columnName\": \"workflowFingerprint\""))
+        assertTrue(v2Json.contains("\"name\": \"index_prompts_canonicalSourceKey\""))
+        assertTrue(v2Json.contains("\"name\": \"index_prompts_workflowFingerprint\""))
+        assertTrue(v2Json.contains("\"columnName\": \"contentFingerprint\""))
+        assertTrue(v2Json.contains("\"name\": \"index_workflow_templates_contentFingerprint\""))
+    }
+
     // --- Fakes ---
 
     private class FakeLocalImageStore : LocalImageStore {
@@ -395,6 +878,7 @@ class StorageRepositoriesTest {
         private val images = MutableStateFlow<Map<String, PromptImageEntity>>(linkedMapOf())
         var fullObserveCallCount: Int = 0
         var summaryObserveCallCount: Int = 0
+        var batchDeleteCallCount: Int = 0
 
         override fun observeAllPromptsWithImages(): Flow<List<PromptWithImagesRelation>> {
             fullObserveCallCount++
@@ -432,6 +916,8 @@ class StorageRepositoriesTest {
                         createdAt = p.createdAt,
                         updatedAt = p.updatedAt,
                         isNsfw = p.isNsfw,
+                        canonicalSourceKey = p.canonicalSourceKey,
+                        workflowFingerprint = p.workflowFingerprint,
                     )
                     PromptSummaryWithImagesRelation(
                         prompt = summary,
@@ -440,6 +926,19 @@ class StorageRepositoriesTest {
                 }
             }
         }
+
+        override fun observePromptDedupIndex(): Flow<List<PromptDedupIndexEntity>> =
+            prompts.map { map ->
+                map.values.map { p ->
+                    PromptDedupIndexEntity(
+                        id = p.id,
+                        title = p.title,
+                        canonicalSourceKey = p.canonicalSourceKey,
+                        sourceUrl = p.sourceUrl,
+                        workflowFingerprint = p.workflowFingerprint,
+                    )
+                }
+            }
 
         override suspend fun getAllPromptsWithImagesOnce(): List<PromptWithImagesRelation> =
             observeAllPromptsWithImages().first()
@@ -460,6 +959,16 @@ class StorageRepositoriesTest {
 
         override suspend fun getPromptById(promptId: String): PromptEntity? = prompts.value[promptId]
 
+        override suspend fun findByCanonicalSourceKey(canonicalSourceKey: String): List<PromptEntity> =
+            prompts.value.values.filter {
+                it.canonicalSourceKey?.equals(canonicalSourceKey, ignoreCase = true) == true
+            }
+
+        override suspend fun findByWorkflowFingerprint(workflowFingerprint: String): List<PromptEntity> =
+            prompts.value.values.filter {
+                it.workflowFingerprint?.equals(workflowFingerprint, ignoreCase = true) == true
+            }
+
         override fun observeAllTagJsonRows(): Flow<List<String>> =
             prompts.map { map -> map.values.map { converters.fromStringList(it.tags) } }
 
@@ -473,6 +982,13 @@ class StorageRepositoriesTest {
         override suspend fun deletePrompt(promptId: String) {
             prompts.value = prompts.value.toMutableMap().apply { remove(promptId) }
             images.value = images.value.filterValues { it.promptId != promptId }
+        }
+
+        override suspend fun deletePromptsByIdsChunk(ids: List<String>) {
+            batchDeleteCallCount++
+            val idSet = ids.toSet()
+            prompts.value = prompts.value.filterKeys { it !in idSet }
+            images.value = images.value.filterValues { it.promptId !in idSet }
         }
 
         override suspend fun updateCoverImage(promptId: String, coverImageId: String?, updatedAt: Long) {
@@ -489,6 +1005,7 @@ class StorageRepositoriesTest {
             promptId: String,
             workflowApiJson: String?,
             workflowUiJson: String?,
+            workflowFingerprint: String?,
             resourcesJson: String?,
             resourceCount: Int?,
             updatedAt: Long,
@@ -498,8 +1015,27 @@ class StorageRepositoriesTest {
                 current.copy(
                     workflowApiJson = workflowApiJson,
                     workflowUiJson = workflowUiJson,
+                    workflowFingerprint = workflowFingerprint,
                     resourcesJson = resourcesJson ?: current.resourcesJson,
                     resourceCount = resourceCount ?: current.resourceCount,
+                    updatedAt = updatedAt,
+                ),
+            )
+        }
+
+        override suspend fun clearWorkflow(
+            promptId: String,
+            clearResources: Boolean,
+            updatedAt: Long,
+        ) {
+            val current = prompts.value[promptId] ?: return
+            upsertPrompt(
+                current.copy(
+                    workflowApiJson = null,
+                    workflowUiJson = null,
+                    workflowFingerprint = null,
+                    resourcesJson = if (clearResources) "[]" else current.resourcesJson,
+                    resourceCount = if (clearResources) 0 else current.resourceCount,
                     updatedAt = updatedAt,
                 ),
             )
@@ -521,6 +1057,13 @@ class StorageRepositoriesTest {
                 .filter { it.promptId == promptId }
                 .sortedWith(compareBy<PromptImageEntity> { it.createdAt }.thenBy { it.id })
 
+        override suspend fun getImagesForPromptsChunk(promptIds: List<String>): List<PromptImageEntity> {
+            val idSet = promptIds.toSet()
+            return images.value.values
+                .filter { it.promptId in idSet }
+                .sortedWith(compareBy<PromptImageEntity> { it.createdAt }.thenBy { it.id })
+        }
+
         override suspend fun findImageBySourceRef(sourceRef: String): PromptImageEntity? =
             images.value.values.firstOrNull { it.sourceRef == sourceRef }
 
@@ -541,6 +1084,27 @@ class StorageRepositoriesTest {
 
         override suspend fun deleteImage(imageId: String) {
             images.value = images.value.toMutableMap().apply { remove(imageId) }
+        }
+    }
+
+    private class InMemoryWorkflowTemplateDao : WorkflowTemplateDao {
+        private val items = MutableStateFlow<List<WorkflowTemplateEntity>>(emptyList())
+
+        override fun observeAll(): Flow<List<WorkflowTemplateEntity>> = items
+
+        override suspend fun getAllOnce(): List<WorkflowTemplateEntity> = items.value
+
+        override suspend fun getById(id: String): WorkflowTemplateEntity? = items.value.firstOrNull { it.id == id }
+
+        override suspend fun findByContentFingerprint(fingerprint: String): List<WorkflowTemplateEntity> =
+            items.value.filter { it.contentFingerprint?.equals(fingerprint, ignoreCase = true) == true }
+
+        override suspend fun upsert(entity: WorkflowTemplateEntity) {
+            items.value = items.value.filterNot { it.id == entity.id } + entity
+        }
+
+        override suspend fun deleteById(id: String) {
+            items.value = items.value.filterNot { it.id == id }
         }
     }
 

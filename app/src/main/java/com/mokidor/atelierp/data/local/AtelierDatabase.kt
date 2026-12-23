@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.mokidor.atelierp.data.local.dao.ComfyServerDao
 import com.mokidor.atelierp.data.local.dao.DiscoverySiteDao
 import com.mokidor.atelierp.data.local.dao.PromptDao
@@ -113,7 +115,7 @@ class AtelierTypeConverters {
         DiscoverySiteEntity::class,
         WorkflowTemplateEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 @TypeConverters(AtelierTypeConverters::class)
@@ -127,12 +129,30 @@ abstract class AtelierDatabase : RoomDatabase() {
     companion object {
         const val DATABASE_NAME: String = "atelierp.db"
 
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE prompts ADD COLUMN canonicalSourceKey TEXT")
+                db.execSQL("ALTER TABLE prompts ADD COLUMN workflowFingerprint TEXT")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_prompts_canonicalSourceKey ON prompts(canonicalSourceKey)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_prompts_workflowFingerprint ON prompts(workflowFingerprint)",
+                )
+                db.execSQL("ALTER TABLE workflow_templates ADD COLUMN contentFingerprint TEXT")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_workflow_templates_contentFingerprint ON workflow_templates(contentFingerprint)",
+                )
+            }
+        }
+
         fun create(context: Context): AtelierDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 AtelierDatabase::class.java,
                 DATABASE_NAME,
             )
+                .addMigrations(MIGRATION_1_2)
                 .fallbackToDestructiveMigrationOnDowngrade()
                 .build()
     }

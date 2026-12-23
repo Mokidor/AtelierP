@@ -2,8 +2,10 @@ package com.mokidor.atelierp.di
 
 import android.content.Context
 import androidx.lifecycle.ViewModelProvider
+import com.mokidor.atelierp.BuildConfig
 import com.mokidor.atelierp.data.local.AppSettingsStore
 import com.mokidor.atelierp.data.local.AtelierDatabase
+import com.mokidor.atelierp.data.local.DependencySettingsPreferencesStore
 import com.mokidor.atelierp.data.local.DiscoveryFilterPreferencesStore
 import com.mokidor.atelierp.data.local.EncryptedSecretStore
 import com.mokidor.atelierp.data.local.LocalImageStoreImpl
@@ -18,12 +20,21 @@ import com.mokidor.atelierp.data.repository.DiscoverySiteRepositoryImpl
 import com.mokidor.atelierp.data.repository.PromptRepositoryImpl
 import com.mokidor.atelierp.data.repository.ServerRepositoryImpl
 import com.mokidor.atelierp.data.repository.WorkflowTemplateRepositoryImpl
+import com.mokidor.atelierp.data.sync.ComfyModelSyncEngine
+import com.mokidor.atelierp.data.sync.ModelDownloadUrlResolver
+import com.mokidor.atelierp.data.sync.ModelSyncWorkerDependencies
+import com.mokidor.atelierp.data.update.AppUpdatePreferencesStore
+import com.mokidor.atelierp.data.update.AppUpdateRepositoryImpl
+import com.mokidor.atelierp.data.update.ProxyDetector
 import com.mokidor.atelierp.data.worker.GenerationOrchestrator
 import com.mokidor.atelierp.data.worker.GenerationWorkerDependencies
 import com.mokidor.atelierp.domain.model.GenerationJobState
 import com.mokidor.atelierp.domain.model.GenerationRequest
+import com.mokidor.atelierp.domain.repository.AppUpdateRepository
 import com.mokidor.atelierp.domain.repository.BackupRepository
 import com.mokidor.atelierp.domain.repository.ComfyUiRepository
+import com.mokidor.atelierp.domain.repository.DependencySettingsStore
+import com.mokidor.atelierp.domain.repository.DependencySyncGateway
 import com.mokidor.atelierp.domain.repository.DiscoveryFilterStore
 import com.mokidor.atelierp.domain.repository.DiscoveryRepository
 import com.mokidor.atelierp.domain.repository.DiscoverySiteRepository
@@ -37,14 +48,16 @@ import com.mokidor.atelierp.ui.library.LibraryViewModel
 import com.mokidor.atelierp.ui.settings.SettingsViewModel
 import com.mokidor.atelierp.ui.studio.StudioGenerationGateway
 import com.mokidor.atelierp.ui.studio.StudioViewModel
+import com.mokidor.atelierp.ui.update.AppUpdateViewModel
 import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Manual application-scoped dependency container for AtelierP.
- * Owns Room, encrypted credential storage, DataStore filter/Safe-Mode preferences,
- * shared OkHttp clients, repositories, background generation orchestration, and ViewModel factories.
+ * Owns Room, encrypted credential storage, DataStore preferences, shared OkHttp clients,
+ * repositories, workflow dependency sync engine, in-app updater, background generation
+ * orchestration, and ViewModel factories.
  */
-class AppContainer(context: Context) : GenerationWorkerDependencies {
+class AppContainer(context: Context) : GenerationWorkerDependencies, ModelSyncWorkerDependencies {
 
     private val appContext: Context = context.applicationContext
 
@@ -53,6 +66,7 @@ class AppContainer(context: Context) : GenerationWorkerDependencies {
     override val localImageStore: LocalImageStore = LocalImageStoreImpl(appContext)
     val appSettingsStore: AppSettingsStore = AppSettingsStore(appContext)
     val discoveryFilterStore: DiscoveryFilterStore = DiscoveryFilterPreferencesStore(appContext)
+    val dependencySettingsStore: DependencySettingsStore = DependencySettingsPreferencesStore(appContext)
 
     val comfyUiApiClient: ComfyUiApiClient = ComfyUiApiClient(
         baseClient = AtelierHttpClientFactory.sharedBaseClient,
@@ -74,7 +88,7 @@ class AppContainer(context: Context) : GenerationWorkerDependencies {
         secretStore = secretStore,
     )
 
-    val discoverySiteRepository: DiscoverySiteRepository = DiscoverySiteRepositoryImpl(
+    override val discoverySiteRepository: DiscoverySiteRepository = DiscoverySiteRepositoryImpl(
         siteDao = database.discoverySiteDao(),
         secretStore = secretStore,
     )
@@ -99,6 +113,34 @@ class AppContainer(context: Context) : GenerationWorkerDependencies {
     val discoveryRepository: DiscoveryRepository = DiscoveryRepositoryImpl(
         apiClient = discoveryApiClient,
         secretStore = secretStore,
+    )
+
+    val modelDownloadUrlResolver: ModelDownloadUrlResolver = ModelDownloadUrlResolver(
+        discoveryRepository = discoveryRepository,
+        dependencySettingsStore = dependencySettingsStore,
+        httpClient = AtelierHttpClientFactory.sharedBaseClient,
+    )
+
+    val comfyModelSyncEngine: ComfyModelSyncEngine = ComfyModelSyncEngine(
+        context = appContext,
+        serverRepository = serverRepository,
+        comfyUiRepository = comfyUiRepository,
+        promptRepository = promptRepository,
+        discoverySiteRepository = discoverySiteRepository,
+        dependencySettingsStore = dependencySettingsStore,
+        urlResolver = modelDownloadUrlResolver,
+    )
+
+    override val dependencySyncGateway: DependencySyncGateway = comfyModelSyncEngine
+
+    val proxyDetector: ProxyDetector = ProxyDetector(appContext)
+    val appUpdatePreferencesStore: AppUpdatePreferencesStore = AppUpdatePreferencesStore(appContext)
+    val appUpdateRepository: AppUpdateRepository = AppUpdateRepositoryImpl(
+        context = appContext,
+        httpClient = AtelierHttpClientFactory.sharedBaseClient,
+        proxyStatusProvider = proxyDetector,
+        preferencesStore = appUpdatePreferencesStore,
+        currentVersionName = BuildConfig.VERSION_NAME,
     )
 
     override val generationOrchestrator: GenerationOrchestrator = GenerationOrchestrator(
@@ -128,6 +170,7 @@ class AppContainer(context: Context) : GenerationWorkerDependencies {
             serverRepository = serverRepository,
             comfyUiRepository = comfyUiRepository,
             discoveryFilterStore = discoveryFilterStore,
+            dependencySyncGateway = dependencySyncGateway,
         )
     }
 
@@ -140,6 +183,7 @@ class AppContainer(context: Context) : GenerationWorkerDependencies {
             localImageStore = localImageStore,
             generationGateway = studioGenerationGateway,
             discoveryFilterStore = discoveryFilterStore,
+            dependencySyncGateway = dependencySyncGateway,
         )
     }
 
@@ -153,6 +197,7 @@ class AppContainer(context: Context) : GenerationWorkerDependencies {
             comfyUiRepository = comfyUiRepository,
             workflowTemplateRepository = workflowTemplateRepository,
             discoveryFilterStore = discoveryFilterStore,
+            dependencySyncGateway = dependencySyncGateway,
         )
     }
 
@@ -164,6 +209,14 @@ class AppContainer(context: Context) : GenerationWorkerDependencies {
             comfyUiRepository = comfyUiRepository,
             backupRepository = backupRepository,
             discoveryFilterStore = discoveryFilterStore,
+            dependencySettingsStore = dependencySettingsStore,
+        )
+    }
+
+    val appUpdateViewModelFactory: ViewModelProvider.Factory by lazy {
+        AppUpdateViewModel.factory(
+            updateRepository = appUpdateRepository,
+            preferencesStore = appUpdatePreferencesStore,
         )
     }
 }

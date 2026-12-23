@@ -11,6 +11,7 @@ import com.mokidor.atelierp.domain.comfyui.DiscoveryUrlBuilder
 import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
 import com.mokidor.atelierp.domain.comfyui.NsfwContentDetector
 import com.mokidor.atelierp.domain.model.AppError
+import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.DiscoveryContentFilters
 import com.mokidor.atelierp.domain.model.DiscoveryImageItem
@@ -22,17 +23,24 @@ import com.mokidor.atelierp.domain.model.DiscoveryQuery
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
 import com.mokidor.atelierp.domain.model.DiscoverySort
 import com.mokidor.atelierp.domain.model.DiscoveryTab
+import com.mokidor.atelierp.domain.model.DuplicateMatch
+import com.mokidor.atelierp.domain.model.DuplicateResolutionAction
 import com.mokidor.atelierp.domain.model.LoraSpec
 import com.mokidor.atelierp.domain.model.MediaFilter
 import com.mokidor.atelierp.domain.model.ParsedMetadata
+import com.mokidor.atelierp.domain.model.PromptDedupIndex
 import com.mokidor.atelierp.domain.model.PromptEntry
 import com.mokidor.atelierp.domain.model.PromptImage
 import com.mokidor.atelierp.domain.model.PromptResource
+import com.mokidor.atelierp.domain.model.RemoteWorkflowConflict
 import com.mokidor.atelierp.domain.model.UserErrorMapper
 import com.mokidor.atelierp.domain.model.WorkflowTemplate
+import com.mokidor.atelierp.domain.parser.DeduplicationEngine
 import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
 import com.mokidor.atelierp.domain.parser.PngMetadataParser
+import com.mokidor.atelierp.domain.parser.WorkflowDependencyExtractor
 import com.mokidor.atelierp.domain.repository.ComfyUiRepository
+import com.mokidor.atelierp.domain.repository.DependencySyncGateway
 import com.mokidor.atelierp.domain.repository.DiscoveryFilterStore
 import com.mokidor.atelierp.domain.repository.DiscoveryRepository
 import com.mokidor.atelierp.domain.repository.DiscoverySiteRepository
@@ -50,6 +58,59 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+data class PendingCollectDuplicate(
+    val match: DuplicateMatch,
+    val candidate: PromptEntry,
+    val downloadedImageBytes: ByteArray? = null,
+    val imageExtension: String? = null,
+    val imageSourceRef: String? = null,
+    val imageWidth: Int = 0,
+    val imageHeight: Int = 0,
+    val isVideo: Boolean = false,
+    val activeSite: DiscoverySiteConfig? = null,
+    val thenGenerate: Boolean = false,
+    val onCollected: (promptId: String, thenGenerate: Boolean) -> Unit = { _, _ -> },
+    val requestId: String = UUID.randomUUID().toString(),
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PendingCollectDuplicate) return false
+        return requestId == other.requestId &&
+            match == other.match &&
+            candidate == other.candidate &&
+            downloadedImageBytes.contentEquals(other.downloadedImageBytes) &&
+            imageExtension == other.imageExtension &&
+            imageSourceRef == other.imageSourceRef &&
+            imageWidth == other.imageWidth &&
+            imageHeight == other.imageHeight &&
+            isVideo == other.isVideo &&
+            activeSite == other.activeSite &&
+            thenGenerate == other.thenGenerate
+    }
+
+    override fun hashCode(): Int {
+        var result = requestId.hashCode()
+        result = 31 * result + match.hashCode()
+        result = 31 * result + candidate.hashCode()
+        result = 31 * result + (downloadedImageBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (imageExtension?.hashCode() ?: 0)
+        result = 31 * result + (imageSourceRef?.hashCode() ?: 0)
+        result = 31 * result + imageWidth
+        result = 31 * result + imageHeight
+        result = 31 * result + isVideo.hashCode()
+        result = 31 * result + (activeSite?.hashCode() ?: 0)
+        result = 31 * result + thenGenerate.hashCode()
+        return result
+    }
+}
+
+data class PendingRemoteWorkflowConflict(
+    val conflict: RemoteWorkflowConflict,
+    val server: ComfyServerConfig,
+    val workflowJson: String,
+    val modelName: String,
+)
+
 data class DiscoverUiState(
     val sites: List<DiscoverySiteConfig> = emptyList(),
     val hiddenNsfwSiteCount: Int = 0,
@@ -66,6 +127,11 @@ data class DiscoverUiState(
     val blurNsfw: Boolean = true,
     val images: List<DiscoveryImageItem> = emptyList(),
     val models: List<DiscoveryModelItem> = emptyList(),
+    val collectedPromptIndex: List<PromptDedupIndex> = emptyList(),
+    val remoteWorkflows: List<ComfyRemoteWorkflowInfo> = emptyList(),
+    val isLoadingRemoteWorkflows: Boolean = false,
+    val pendingDuplicateConflict: PendingCollectDuplicate? = null,
+    val pendingRemoteWorkflowConflict: PendingRemoteWorkflowConflict? = null,
     val nextCursor: String? = null,
     val nextPageUrl: String? = null,
     val totalScannedCount: Int = 0,
@@ -110,6 +176,139 @@ data class DiscoverUiState(
 
     val matchedCount: Int
         get() = if (tab == DiscoveryTab.IMAGES) displayedImages.size else models.size
+
+    fun collectedPromptIdForImage(item: DiscoveryImageItem): String? {
+        if (collectedPromptIndex.isEmpty()) return null
+
+        // 1. Canonical source key (cross-mirror / NSFW domain invariant)
+        val canonicalKeys = buildList {
+            DeduplicationEngine.extractCanonicalSourceKey(item.sourcePageUrl)?.let(::add)
+            val cleanId = item.id.trim()
+            if (cleanId.isNotEmpty()) add("images:$cleanId")
+        }
+        for (key in canonicalKeys) {
+            collectedPromptIndex.firstOrNull { entry ->
+                !entry.canonicalSourceKey.isNullOrBlank() &&
+                    entry.canonicalSourceKey.equals(key, ignoreCase = true)
+            }?.let { return it.id }
+        }
+
+        // 2. Normalized source URL
+        val candidateNormUrls = buildSet {
+            DeduplicationEngine.normalizeSourceUrl(item.sourcePageUrl)
+                .takeIf { it.isNotBlank() }
+                ?.let(::add)
+            val siteBase = activeSite?.baseUrl
+            if (!siteBase.isNullOrBlank() && item.id.isNotBlank()) {
+                runCatching { DiscoveryUrlBuilder.buildImagePageUrl(siteBase, item.id) }
+                    .getOrNull()
+                    ?.let { DeduplicationEngine.normalizeSourceUrl(it) }
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(::add)
+            }
+            if (item.sourcePageUrl.isBlank() && item.url.isNotBlank()) {
+                DeduplicationEngine.normalizeSourceUrl(item.url)
+                    .takeIf { it.isNotBlank() }
+                    ?.let(::add)
+            }
+        }
+        if (candidateNormUrls.isNotEmpty()) {
+            collectedPromptIndex.firstOrNull { entry ->
+                entry.normalizedSourceUrl.isNotBlank() && entry.normalizedSourceUrl in candidateNormUrls
+            }?.let { return it.id }
+        }
+
+        // 3. Workflow fingerprint
+        val hasApiOrUi = !item.meta?.workflowApiJson.isNullOrBlank() ||
+            !item.meta?.workflowUiJson.isNullOrBlank()
+        if (hasApiOrUi && collectedPromptIndex.any { !it.workflowFingerprint.isNullOrBlank() }) {
+            val fp = DeduplicationEngine.computeWorkflowFingerprint(
+                workflowApiJson = item.meta?.workflowApiJson,
+                workflowUiJson = item.meta?.workflowUiJson,
+            )
+            if (!fp.isNullOrBlank()) {
+                collectedPromptIndex.firstOrNull { entry ->
+                    !entry.workflowFingerprint.isNullOrBlank() &&
+                        entry.workflowFingerprint.equals(fp, ignoreCase = true)
+                }?.let { return it.id }
+            }
+        }
+
+        return null
+    }
+
+    fun collectedPromptIdForModel(model: DiscoveryModelItem): String? {
+        if (collectedPromptIndex.isEmpty()) return null
+
+        // 1. Canonical source key
+        val canonicalKeys = buildList {
+            DeduplicationEngine.extractCanonicalSourceKey(model.sourcePageUrl)?.let(::add)
+            val cleanId = model.id.trim()
+            if (cleanId.isNotEmpty()) add("models:$cleanId")
+        }
+        for (key in canonicalKeys) {
+            collectedPromptIndex.firstOrNull { entry ->
+                !entry.canonicalSourceKey.isNullOrBlank() &&
+                    entry.canonicalSourceKey.equals(key, ignoreCase = true)
+            }?.let { return it.id }
+        }
+
+        // 2. Normalized source URL
+        val candidateNormUrls = buildSet {
+            DeduplicationEngine.normalizeSourceUrl(model.sourcePageUrl)
+                .takeIf { it.isNotBlank() }
+                ?.let(::add)
+            val siteBase = activeSite?.baseUrl
+            if (!siteBase.isNullOrBlank() && model.id.isNotBlank()) {
+                runCatching { DiscoveryUrlBuilder.buildModelPageUrl(siteBase, model.id) }
+                    .getOrNull()
+                    ?.let { DeduplicationEngine.normalizeSourceUrl(it) }
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(::add)
+            }
+        }
+        if (candidateNormUrls.isNotEmpty()) {
+            collectedPromptIndex.firstOrNull { entry ->
+                entry.normalizedSourceUrl.isNotBlank() && entry.normalizedSourceUrl in candidateNormUrls
+            }?.let { return it.id }
+        }
+
+        // 3. Workflow fingerprint from selected preview (when available)
+        val previewMeta = model.selectedPreview?.meta
+        val hasApiOrUi = !previewMeta?.workflowApiJson.isNullOrBlank() ||
+            !previewMeta?.workflowUiJson.isNullOrBlank()
+        if (hasApiOrUi && collectedPromptIndex.any { !it.workflowFingerprint.isNullOrBlank() }) {
+            val fp = DeduplicationEngine.computeWorkflowFingerprint(
+                workflowApiJson = previewMeta?.workflowApiJson,
+                workflowUiJson = previewMeta?.workflowUiJson,
+            )
+            if (!fp.isNullOrBlank()) {
+                collectedPromptIndex.firstOrNull { entry ->
+                    !entry.workflowFingerprint.isNullOrBlank() &&
+                        entry.workflowFingerprint.equals(fp, ignoreCase = true)
+                }?.let { return it.id }
+            }
+        }
+
+        return null
+    }
+
+    fun importedRemoteWorkflowsFor(
+        remoteItemId: String,
+        targetFileName: String = "",
+    ): List<ComfyRemoteWorkflowInfo> {
+        if (remoteWorkflows.isEmpty()) return emptyList()
+        return DeduplicationEngine.findRemoteWorkflowConflicts(
+            remoteFiles = remoteWorkflows,
+            remoteItemId = remoteItemId,
+            targetFileName = targetFileName,
+        )
+    }
+
+    fun importedRemoteWorkflowFor(
+        remoteItemId: String,
+        targetFileName: String = "",
+    ): ComfyRemoteWorkflowInfo? = importedRemoteWorkflowsFor(remoteItemId, targetFileName).firstOrNull()
 }
 
 class DiscoverViewModel(
@@ -121,6 +320,7 @@ class DiscoverViewModel(
     private val comfyUiRepository: ComfyUiRepository,
     private val workflowTemplateRepository: WorkflowTemplateRepository,
     private val discoveryFilterStore: DiscoveryFilterStore? = null,
+    private val dependencySyncGateway: DependencySyncGateway? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(DiscoverUiState())
@@ -130,11 +330,45 @@ class DiscoverViewModel(
     private val seenIds = HashSet<Long>()
     private var fetchJob: Job? = null
     private var searchDebounceJob: Job? = null
+    private var remoteWorkflowsJob: Job? = null
+    private var lastConsumedSyncNoticeTimestamp: Long = 0L
 
     init {
         observeContentFilters()
         observeSitesAndSafeMode()
         observeActiveComfyServer()
+        observeCollectedPromptIndex()
+        observeSyncNotices()
+    }
+
+    private fun observeCollectedPromptIndex() {
+        viewModelScope.launch {
+            promptRepository.observePromptDedupIndex().collect { index ->
+                _uiState.update { it.copy(collectedPromptIndex = index) }
+            }
+        }
+    }
+
+    private fun observeSyncNotices() {
+        val gateway = dependencySyncGateway ?: return
+        viewModelScope.launch {
+            gateway.latestSyncNotice.collect { notice ->
+                if (notice == null) return@collect
+                if (notice.timestamp <= lastConsumedSyncNoticeTimestamp) return@collect
+                lastConsumedSyncNoticeTimestamp = notice.timestamp
+                val msg = notice.message.trim()
+                if (msg.isNotEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            actionMessage = msg,
+                            lastCollectedPromptId = notice.promptId.takeIf { id -> id.isNotBlank() }
+                                ?: it.lastCollectedPromptId,
+                        )
+                    }
+                }
+                gateway.clearSyncNotice()
+            }
+        }
     }
 
     private fun observeContentFilters() {
@@ -226,8 +460,46 @@ class DiscoverViewModel(
     private fun observeActiveComfyServer() {
         viewModelScope.launch {
             serverRepository.observeActiveServer().collect { server ->
-                _uiState.update { it.copy(activeComfyServer = server) }
+                val prev = _uiState.value.activeComfyServer
+                val serverChanged = prev?.id != server?.id || prev?.baseUrl != server?.baseUrl
+                _uiState.update {
+                    it.copy(
+                        activeComfyServer = server,
+                        remoteWorkflows = if (server == null || serverChanged) emptyList() else it.remoteWorkflows,
+                    )
+                }
+                if (server != null) {
+                    refreshRemoteWorkflowsInternal(server)
+                } else {
+                    remoteWorkflowsJob?.cancel()
+                }
             }
+        }
+    }
+
+    fun refreshRemoteWorkflows() {
+        val server = _uiState.value.activeComfyServer ?: return
+        refreshRemoteWorkflowsInternal(server)
+    }
+
+    private fun refreshRemoteWorkflowsInternal(server: ComfyServerConfig) {
+        remoteWorkflowsJob?.cancel()
+        remoteWorkflowsJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingRemoteWorkflows = true) }
+            comfyUiRepository.listRemoteWorkflows(server)
+                .onSuccess { list ->
+                    if (_uiState.value.activeComfyServer?.id == server.id) {
+                        _uiState.update {
+                            it.copy(
+                                remoteWorkflows = list,
+                                isLoadingRemoteWorkflows = false,
+                            )
+                        }
+                    }
+                }
+                .onFailure {
+                    _uiState.update { it.copy(isLoadingRemoteWorkflows = false) }
+                }
         }
     }
 
@@ -398,6 +670,7 @@ class DiscoverViewModel(
 
     fun refresh() {
         resetAndLoadFirstPage()
+        refreshRemoteWorkflows()
     }
 
     fun loadFirstPage() {
@@ -595,7 +868,7 @@ class DiscoverViewModel(
             _uiState.update {
                 it.copy(
                     isPerformingAction = true,
-                    actionProgressMessage = "正在补拉工作流并反查 LoRA/底模资源...",
+                    actionProgressMessage = "正在补拉工作流并解析全量模型依赖...",
                 )
             }
             try {
@@ -612,7 +885,7 @@ class DiscoverViewModel(
 
                 if (needsPostFallback) {
                     _uiState.update {
-                        it.copy(actionProgressMessage = "正在补拉工作流并反查 LoRA/底模资源...")
+                        it.copy(actionProgressMessage = "正在补拉工作流并解析全量模型依赖...")
                     }
                     val postItem = runCatching {
                         discoveryRepository.fetchImageByPostId(
@@ -673,22 +946,35 @@ class DiscoverViewModel(
                     }
                 }
 
-                val dedupedResources = MetaResourceExtractor.mergeResources(resourceCandidates)
+                val workflowApiJson = mergedMeta.workflowApiJson?.takeIf { it.isNotBlank() }
+                val workflowUiJson = mergedMeta.workflowUiJson?.takeIf { it.isNotBlank() }
+                val hasCapturedWorkflow = workflowApiJson != null || workflowUiJson != null
 
-                // Step 3: Auto-resolve download URLs & filenames against active configured site
+                // Extract all 8 ComfyUI dependency categories from both API and UI workflow graphs
+                val workflowDependencies = if (hasCapturedWorkflow) {
+                    WorkflowDependencyExtractor.extract(
+                        workflowApiJson = workflowApiJson,
+                        workflowUiJson = workflowUiJson,
+                    )
+                } else {
+                    emptyList()
+                }
+                val dedupedResources = WorkflowDependencyExtractor.mergeWithExternalResources(
+                    externalResources = MetaResourceExtractor.mergeResources(resourceCandidates),
+                    workflowResources = workflowDependencies,
+                )
+
+                // Step 3: 4-tier download URL resolution (embedded -> open-weights catalog -> discovery site -> index)
                 val enrichedResources = if (dedupedResources.isNotEmpty()) {
                     _uiState.update {
-                        it.copy(actionProgressMessage = "正在补拉工作流并反查 LoRA/底模资源...")
+                        it.copy(actionProgressMessage = "正在解析全量模型依赖与下载链接...")
                     }
-                    val resolved = runCatching {
-                        discoveryRepository.enrichResources(site, dedupedResources)
-                    }.getOrDefault(dedupedResources)
-                    MetaResourceExtractor.mergeResources(resolved)
+                    resolveResourcesWithFallback(dedupedResources, site)
                 } else {
                     emptyList()
                 }
 
-                // Step 4: Backfill baseModel & loras onto PromptEntry and save
+                // Step 4: Build complete candidate PromptEntry
                 val finalBaseModel = resolveBackfilledBaseModel(
                     currentBaseModel = mergedMeta.baseModel,
                     resources = enrichedResources,
@@ -697,9 +983,6 @@ class DiscoverViewModel(
                     existingLoras = mergedMeta.loras,
                     resources = enrichedResources,
                 )
-                val workflowApiJson = mergedMeta.workflowApiJson?.takeIf { it.isNotBlank() }
-                val workflowUiJson = mergedMeta.workflowUiJson?.takeIf { it.isNotBlank() }
-                val hasCapturedWorkflow = workflowApiJson != null || workflowUiJson != null
 
                 val now = System.currentTimeMillis()
                 val promptId = UUID.randomUUID().toString()
@@ -735,7 +1018,7 @@ class DiscoverViewModel(
                         explicitFlag = item.isNsfw,
                     )
 
-                val entry = PromptEntry(
+                val candidate = PromptEntry(
                     id = promptId,
                     title = buildImageTitle(item, mergedMeta),
                     positivePrompt = mergedMeta.positivePrompt,
@@ -758,37 +1041,55 @@ class DiscoverViewModel(
                     workflowUiJson = workflowUiJson,
                     resources = enrichedResources,
                     isNsfw = entryIsNsfw,
+                    canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(sourceUrl),
+                    workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
+                        workflowApiJson = workflowApiJson,
+                        workflowUiJson = workflowUiJson,
+                    ),
                 )
 
-                val savedEntry = promptRepository.upsertPrompt(entry)
+                val imageExtension = downloadedBytes?.let { detectImageExtension(item.url, it) }
+                val imageSourceRef = "discover:${site.id}:image:${item.id}"
 
-                if (downloadedBytes != null) {
-                    val ext = detectImageExtension(item.url, downloadedBytes)
-                    val stored = localImageStore.importImageBytes(downloadedBytes, extension = ext)
-                    val imageId = UUID.randomUUID().toString()
-                    val promptImage = PromptImage(
-                        id = imageId,
-                        promptId = savedEntry.id,
-                        localPath = stored.localPath,
-                        sourceRef = "discover:${site.id}:image:${item.id}",
-                        width = stored.width.takeIf { it > 0 } ?: item.width,
-                        height = stored.height.takeIf { it > 0 } ?: item.height,
-                        fileSize = stored.fileSize,
-                        isCover = true,
-                        createdAt = now,
-                        isNsfw = entryIsNsfw,
-                    )
-                    val savedImage = promptRepository.addImageToPrompt(
-                        promptId = savedEntry.id,
-                        image = promptImage,
-                        setAsCoverIfFirst = true,
-                    )
-                    promptRepository.setCoverImage(savedEntry.id, savedImage.id)
+                // Step 5: 4-tier Duplicate Guard BEFORE inserting
+                val duplicateMatch = runCatching { promptRepository.findDuplicate(candidate) }.getOrNull()
+                if (duplicateMatch != null) {
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionProgressMessage = null,
+                            pendingDuplicateConflict = PendingCollectDuplicate(
+                                match = duplicateMatch,
+                                candidate = candidate,
+                                downloadedImageBytes = downloadedBytes,
+                                imageExtension = imageExtension,
+                                imageSourceRef = imageSourceRef,
+                                imageWidth = item.width,
+                                imageHeight = item.height,
+                                isVideo = isVideo,
+                                activeSite = site,
+                                thenGenerate = thenGenerate,
+                                onCollected = onCollected,
+                            ),
+                        )
+                    }
+                    return@launch
                 }
+
+                // Step 6: Insert + trigger background auto-dependency sync
+                val savedEntry = persistNewPromptWithImage(
+                    entry = candidate,
+                    downloadedBytes = downloadedBytes,
+                    imageExtension = imageExtension,
+                    imageSourceRef = imageSourceRef,
+                    fallbackWidth = item.width,
+                    fallbackHeight = item.height,
+                )
+                triggerAutoSyncQuietly(savedEntry.id, site)
 
                 val capturedSummary = buildList {
                     if (!isVideo && downloadedBytes != null) add("原图")
-                    if (finalLoras.isNotEmpty()) add("${finalLoras.size} 个 LoRA")
+                    if (enrichedResources.isNotEmpty()) add("${enrichedResources.size} 项依赖")
                     if (hasCapturedWorkflow) add("原工作流")
                 }.joinToString(" + ")
 
@@ -839,7 +1140,7 @@ class DiscoverViewModel(
             _uiState.update {
                 it.copy(
                     isPerformingAction = true,
-                    actionProgressMessage = "正在收录示例提示词与关联资源...",
+                    actionProgressMessage = "正在收录示例提示词与全量依赖...",
                 )
             }
             try {
@@ -891,13 +1192,31 @@ class DiscoverViewModel(
                     suggestedSubdir = ModelDirMapper.defaultDirForModelType(model.type),
                 )
 
-                val allResources = MetaResourceExtractor.mergeResources(
-                    buildList {
-                        add(modelSelfResource)
-                        preview?.resources?.let(::addAll)
-                        addAll(mergedMeta.resources)
-                    },
+                val workflowApiJson = mergedMeta.workflowApiJson?.takeIf { it.isNotBlank() }
+                val workflowUiJson = mergedMeta.workflowUiJson?.takeIf { it.isNotBlank() }
+                val workflowDeps = if (workflowApiJson != null || workflowUiJson != null) {
+                    WorkflowDependencyExtractor.extract(
+                        workflowApiJson = workflowApiJson,
+                        workflowUiJson = workflowUiJson,
+                    )
+                } else {
+                    emptyList()
+                }
+                val mergedResources = WorkflowDependencyExtractor.mergeWithExternalResources(
+                    externalResources = MetaResourceExtractor.mergeResources(
+                        buildList {
+                            add(modelSelfResource)
+                            preview?.resources?.let(::addAll)
+                            addAll(mergedMeta.resources)
+                        },
+                    ),
+                    workflowResources = workflowDeps,
                 )
+                val allResources = if (mergedResources.isNotEmpty()) {
+                    resolveResourcesWithFallback(mergedResources, site)
+                } else {
+                    emptyList()
+                }
 
                 val loras = resolveBackfilledLoras(
                     existingLoras = mergedMeta.loras,
@@ -943,7 +1262,7 @@ class DiscoverViewModel(
                         explicitFlag = model.nsfw || (preview?.isNsfw == true),
                     )
 
-                val entry = PromptEntry(
+                val candidate = PromptEntry(
                     id = promptId,
                     title = listOf(model.name, version.name)
                         .filter { it.isNotBlank() }
@@ -966,36 +1285,60 @@ class DiscoverViewModel(
                     notes = notes,
                     createdAt = now,
                     updatedAt = now,
-                    workflowApiJson = mergedMeta.workflowApiJson?.takeIf { it.isNotBlank() },
-                    workflowUiJson = mergedMeta.workflowUiJson?.takeIf { it.isNotBlank() },
+                    workflowApiJson = workflowApiJson,
+                    workflowUiJson = workflowUiJson,
                     resources = allResources,
                     isNsfw = entryIsNsfw,
+                    canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(sourceUrl),
+                    workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
+                        workflowApiJson = workflowApiJson,
+                        workflowUiJson = workflowUiJson,
+                    ),
                 )
 
-                val savedEntry = promptRepository.upsertPrompt(entry)
-
-                if (downloadedBytes != null && preview != null) {
-                    val ext = detectImageExtension(preview.url, downloadedBytes)
-                    val stored = localImageStore.importImageBytes(downloadedBytes, extension = ext)
-                    val promptImage = PromptImage(
-                        id = UUID.randomUUID().toString(),
-                        promptId = savedEntry.id,
-                        localPath = stored.localPath,
-                        sourceRef = "discover:${site.id}:model:${model.id}:v:${version.id}:img:${preview.id}",
-                        width = stored.width.takeIf { it > 0 } ?: preview.width,
-                        height = stored.height.takeIf { it > 0 } ?: preview.height,
-                        fileSize = stored.fileSize,
-                        isCover = true,
-                        createdAt = now,
-                        isNsfw = entryIsNsfw,
-                    )
-                    val savedImg = promptRepository.addImageToPrompt(
-                        promptId = savedEntry.id,
-                        image = promptImage,
-                        setAsCoverIfFirst = true,
-                    )
-                    promptRepository.setCoverImage(savedEntry.id, savedImg.id)
+                val imageExtension = if (downloadedBytes != null && preview != null) {
+                    detectImageExtension(preview.url, downloadedBytes)
+                } else {
+                    null
                 }
+                val imageSourceRef = preview?.let {
+                    "discover:${site.id}:model:${model.id}:v:${version.id}:img:${it.id}"
+                }
+
+                // Duplicate Guard BEFORE inserting
+                val duplicateMatch = runCatching { promptRepository.findDuplicate(candidate) }.getOrNull()
+                if (duplicateMatch != null) {
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionProgressMessage = null,
+                            pendingDuplicateConflict = PendingCollectDuplicate(
+                                match = duplicateMatch,
+                                candidate = candidate,
+                                downloadedImageBytes = downloadedBytes,
+                                imageExtension = imageExtension,
+                                imageSourceRef = imageSourceRef,
+                                imageWidth = preview?.width ?: 0,
+                                imageHeight = preview?.height ?: 0,
+                                isVideo = isPreviewVideo,
+                                activeSite = site,
+                                thenGenerate = false,
+                                onCollected = { id, _ -> onCollected(id) },
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                val savedEntry = persistNewPromptWithImage(
+                    entry = candidate,
+                    downloadedBytes = if (preview != null) downloadedBytes else null,
+                    imageExtension = imageExtension,
+                    imageSourceRef = imageSourceRef,
+                    fallbackWidth = preview?.width ?: 0,
+                    fallbackHeight = preview?.height ?: 0,
+                )
+                triggerAutoSyncQuietly(savedEntry.id, site)
 
                 _uiState.update {
                     it.copy(
@@ -1015,6 +1358,319 @@ class DiscoverViewModel(
                     )
                 }
             }
+        }
+    }
+
+    fun dismissDuplicateConflict() {
+        _uiState.update { it.copy(pendingDuplicateConflict = null) }
+    }
+
+    fun resolveDuplicateCollect(
+        action: DuplicateResolutionAction,
+        onOpenExisting: (promptId: String) -> Unit = {},
+    ) {
+        val pending = _uiState.value.pendingDuplicateConflict ?: return
+        _uiState.update { it.copy(pendingDuplicateConflict = null) }
+
+        val existing = pending.match.existingPrompt
+        when (action) {
+            DuplicateResolutionAction.OPEN_EXISTING -> {
+                _uiState.update {
+                    it.copy(
+                        selectedImage = null,
+                        selectedModel = null,
+                    )
+                }
+                if (pending.thenGenerate) {
+                    pending.onCollected(existing.id, true)
+                } else {
+                    onOpenExisting(existing.id)
+                    pending.onCollected(existing.id, false)
+                }
+            }
+            DuplicateResolutionAction.OVERWRITE_AND_ENRICH -> {
+                viewModelScope.launch {
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = true,
+                            actionProgressMessage = "正在覆盖更新已有条目并补全工作流与依赖...",
+                        )
+                    }
+                    try {
+                        val updated = promptRepository.overwritePromptEnrichingWorkflow(
+                            existingId = existing.id,
+                            incoming = pending.candidate,
+                        )
+                        if (pending.downloadedImageBytes != null) {
+                            val existingWithImages = runCatching {
+                                promptRepository.getPromptWithImages(updated.id)
+                            }.getOrNull()
+                            val alreadyHasMatchingRef = !pending.imageSourceRef.isNullOrBlank() &&
+                                existingWithImages?.images?.any { it.sourceRef == pending.imageSourceRef } == true
+                            val hasAnyImage = !existingWithImages?.images.isNullOrEmpty()
+                            if (!alreadyHasMatchingRef && (!hasAnyImage || pending.imageSourceRef != null)) {
+                                attachImageToPrompt(
+                                    promptId = updated.id,
+                                    downloadedBytes = pending.downloadedImageBytes,
+                                    imageExtension = pending.imageExtension ?: "png",
+                                    sourceRef = pending.imageSourceRef,
+                                    fallbackWidth = pending.imageWidth,
+                                    fallbackHeight = pending.imageHeight,
+                                    isNsfw = updated.isNsfw,
+                                    forceCover = existingWithImages?.coverImage == null,
+                                )
+                            }
+                        }
+                        triggerAutoSyncQuietly(updated.id, pending.activeSite)
+
+                        _uiState.update {
+                            it.copy(
+                                isPerformingAction = false,
+                                actionProgressMessage = null,
+                                actionMessage = if (pending.thenGenerate) {
+                                    "已覆盖更新「${updated.title}」，正在前往生图工作台"
+                                } else {
+                                    "已覆盖更新「${updated.title}」并补全工作流与依赖"
+                                },
+                                lastCollectedPromptId = if (pending.thenGenerate) null else updated.id,
+                                selectedImage = if (pending.thenGenerate) null else it.selectedImage,
+                            )
+                        }
+                        pending.onCollected(updated.id, pending.thenGenerate)
+                    } catch (e: Exception) {
+                        _uiState.update {
+                            it.copy(
+                                isPerformingAction = false,
+                                actionProgressMessage = null,
+                                actionMessage = "覆盖更新失败：${UserErrorMapper.toUserMessage(e)}",
+                            )
+                        }
+                    }
+                }
+            }
+            DuplicateResolutionAction.DELETE_EXISTING -> {
+                viewModelScope.launch {
+                    _uiState.update { it.copy(isPerformingAction = true) }
+                    runCatching { promptRepository.deletePrompt(existing.id) }
+                        .onSuccess {
+                            _uiState.update {
+                                it.copy(
+                                    isPerformingAction = false,
+                                    actionMessage = "已删除已有条目「${existing.title}」，可重新收录",
+                                    lastCollectedPromptId = if (it.lastCollectedPromptId == existing.id) {
+                                        null
+                                    } else {
+                                        it.lastCollectedPromptId
+                                    },
+                                )
+                            }
+                        }
+                        .onFailure { err ->
+                            _uiState.update {
+                                it.copy(
+                                    isPerformingAction = false,
+                                    actionMessage = "删除已有条目失败：${UserErrorMapper.toUserMessage(err)}",
+                                )
+                            }
+                        }
+                }
+            }
+            DuplicateResolutionAction.INSERT_AS_NEW -> {
+                viewModelScope.launch {
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = true,
+                            actionProgressMessage = "正在作为新条目收录...",
+                        )
+                    }
+                    try {
+                        val freshCandidate = pending.candidate.copy(
+                            id = UUID.randomUUID().toString(),
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                        val saved = persistNewPromptWithImage(
+                            entry = freshCandidate,
+                            downloadedBytes = pending.downloadedImageBytes,
+                            imageExtension = pending.imageExtension,
+                            imageSourceRef = pending.imageSourceRef,
+                            fallbackWidth = pending.imageWidth,
+                            fallbackHeight = pending.imageHeight,
+                        )
+                        triggerAutoSyncQuietly(saved.id, pending.activeSite)
+
+                        _uiState.update {
+                            it.copy(
+                                isPerformingAction = false,
+                                actionProgressMessage = null,
+                                actionMessage = if (pending.thenGenerate) {
+                                    "已作为新条目收录，正在前往生图工作台"
+                                } else {
+                                    "已作为新条目收录到提示词库"
+                                },
+                                lastCollectedPromptId = if (pending.thenGenerate) null else saved.id,
+                                selectedImage = if (pending.thenGenerate) null else it.selectedImage,
+                            )
+                        }
+                        pending.onCollected(saved.id, pending.thenGenerate)
+                    } catch (e: Exception) {
+                        _uiState.update {
+                            it.copy(
+                                isPerformingAction = false,
+                                actionProgressMessage = null,
+                                actionMessage = "新增收录失败：${UserErrorMapper.toUserMessage(e)}",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun deleteCollectedPrompt(promptId: String) {
+        if (promptId.isBlank() || _uiState.value.isPerformingAction) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPerformingAction = true) }
+            runCatching { promptRepository.deletePrompt(promptId) }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionMessage = "已删除已收录条目及关联本地图片",
+                            lastCollectedPromptId = if (it.lastCollectedPromptId == promptId) null else it.lastCollectedPromptId,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionMessage = "删除已收录条目失败：${UserErrorMapper.toUserMessage(err)}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun deleteImportedRemoteWorkflow(fileName: String) {
+        val server = _uiState.value.activeComfyServer
+        if (server == null) {
+            _uiState.update { it.copy(actionMessage = "请先激活 ComfyUI 服务器") }
+            return
+        }
+        val cleanName = fileName.trim()
+        if (cleanName.isEmpty() || _uiState.value.isPerformingAction) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPerformingAction = true) }
+            comfyUiRepository.deleteRemoteWorkflow(server, cleanName)
+                .onSuccess {
+                    _uiState.update { state ->
+                        state.copy(
+                            isPerformingAction = false,
+                            remoteWorkflows = removeRemoteWorkflowLocally(state.remoteWorkflows, cleanName),
+                            actionMessage = "已从「${server.alias}」删除云端工作流「$cleanName」",
+                        )
+                    }
+                    refreshRemoteWorkflowsInternal(server)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionMessage = "删除 ComfyUI 云端工作流失败：${UserErrorMapper.toUserMessage(err)}",
+                        )
+                    }
+                }
+        }
+    }
+
+    private suspend fun resolveResourcesWithFallback(
+        resources: List<PromptResource>,
+        site: DiscoverySiteConfig,
+    ): List<PromptResource> {
+        val gateway = dependencySyncGateway
+        val resolved = if (gateway != null) {
+            runCatching {
+                gateway.resolveMissingUrls(
+                    resources = resources,
+                    discoverySite = site,
+                )
+            }.getOrDefault(resources)
+        } else {
+            runCatching {
+                discoveryRepository.enrichResources(site, resources)
+            }.getOrDefault(resources)
+        }
+        return MetaResourceExtractor.mergeResources(resolved)
+    }
+
+    private suspend fun persistNewPromptWithImage(
+        entry: PromptEntry,
+        downloadedBytes: ByteArray?,
+        imageExtension: String?,
+        imageSourceRef: String?,
+        fallbackWidth: Int,
+        fallbackHeight: Int,
+    ): PromptEntry {
+        val savedEntry = promptRepository.upsertPrompt(entry)
+        if (downloadedBytes != null) {
+            attachImageToPrompt(
+                promptId = savedEntry.id,
+                downloadedBytes = downloadedBytes,
+                imageExtension = imageExtension ?: "png",
+                sourceRef = imageSourceRef,
+                fallbackWidth = fallbackWidth,
+                fallbackHeight = fallbackHeight,
+                isNsfw = savedEntry.isNsfw,
+                forceCover = true,
+            )
+        }
+        return savedEntry
+    }
+
+    private suspend fun attachImageToPrompt(
+        promptId: String,
+        downloadedBytes: ByteArray,
+        imageExtension: String,
+        sourceRef: String?,
+        fallbackWidth: Int,
+        fallbackHeight: Int,
+        isNsfw: Boolean,
+        forceCover: Boolean,
+    ) {
+        val now = System.currentTimeMillis()
+        val stored = localImageStore.importImageBytes(downloadedBytes, extension = imageExtension)
+        val promptImage = PromptImage(
+            id = UUID.randomUUID().toString(),
+            promptId = promptId,
+            localPath = stored.localPath,
+            sourceRef = sourceRef,
+            width = stored.width.takeIf { it > 0 } ?: fallbackWidth,
+            height = stored.height.takeIf { it > 0 } ?: fallbackHeight,
+            fileSize = stored.fileSize,
+            isCover = forceCover,
+            createdAt = now,
+            isNsfw = isNsfw,
+        )
+        val savedImage = promptRepository.addImageToPrompt(
+            promptId = promptId,
+            image = promptImage,
+            setAsCoverIfFirst = true,
+        )
+        if (forceCover) {
+            promptRepository.setCoverImage(promptId, savedImage.id)
+        }
+    }
+
+    private fun triggerAutoSyncQuietly(
+        promptId: String,
+        discoverySite: DiscoverySiteConfig?,
+    ) {
+        runCatching {
+            dependencySyncGateway?.enqueueAutoSyncAfterCollect(
+                promptId = promptId,
+                discoverySite = discoverySite,
+            )
         }
     }
 
@@ -1097,13 +1753,19 @@ class DiscoverViewModel(
         if (_uiState.value.isPerformingAction) return
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isPerformingAction = true) }
+            _uiState.update {
+                it.copy(
+                    isPerformingAction = true,
+                    actionProgressMessage = "正在下载工作流并检查 ComfyUI 云端重复...",
+                )
+            }
             val jsonResult = discoveryRepository.downloadWorkflowJson(site, downloadUrl)
             if (jsonResult.isFailure) {
                 val err = jsonResult.exceptionOrNull()
                 _uiState.update {
                     it.copy(
                         isPerformingAction = false,
+                        actionProgressMessage = null,
                         actionMessage = "下载工作流 JSON 失败：${
                             err?.let { t -> UserErrorMapper.toUserMessage(t) } ?: "未知错误"
                         }",
@@ -1113,28 +1775,215 @@ class DiscoverViewModel(
             }
 
             val rawJson = jsonResult.getOrThrow()
-            val safeFilename = sanitizeWorkflowFilename(
-                file.name.ifBlank { "${model.name}_${version.name}" },
+            val slugSource = listOf(model.name, file.name.ifBlank { version.name })
+                .filter { it.isNotBlank() }
+                .joinToString("_")
+            val targetFileName = DeduplicationEngine.buildRemoteWorkflowFileName(
+                remoteItemId = model.id,
+                slugOrTitle = slugSource,
             )
-            comfyUiRepository.uploadWorkflowToUserdata(
-                server = server,
-                filename = safeFilename,
-                contentJson = rawJson,
-            ).onSuccess {
+
+            // Refresh remote workflows and check for conflicts before upload
+            val remoteFiles = comfyUiRepository.listRemoteWorkflows(server)
+                .onSuccess { list -> _uiState.update { it.copy(remoteWorkflows = list) } }
+                .getOrDefault(_uiState.value.remoteWorkflows)
+
+            val conflicts = DeduplicationEngine.findRemoteWorkflowConflicts(
+                remoteFiles = remoteFiles,
+                remoteItemId = model.id,
+                targetFileName = targetFileName,
+            )
+            if (conflicts.isNotEmpty()) {
                 _uiState.update {
                     it.copy(
                         isPerformingAction = false,
-                        actionMessage = "已导入工作流「$safeFilename」到服务器「${server.alias}」",
+                        actionProgressMessage = null,
+                        pendingRemoteWorkflowConflict = PendingRemoteWorkflowConflict(
+                            conflict = RemoteWorkflowConflict(
+                                existingFiles = conflicts,
+                                targetFileName = targetFileName,
+                                remoteItemId = model.id,
+                            ),
+                            server = server,
+                            workflowJson = rawJson,
+                            modelName = model.name,
+                        ),
                     )
                 }
+                return@launch
+            }
+
+            // Default guarded upload (?overwrite=false)
+            comfyUiRepository.uploadWorkflowToUserdataWithOverwrite(
+                server = server,
+                fileName = targetFileName,
+                workflowJson = rawJson,
+                overwrite = false,
+            ).onSuccess { uploadedName ->
+                val finalName = uploadedName.ifBlank { targetFileName }
+                _uiState.update { state ->
+                    state.copy(
+                        isPerformingAction = false,
+                        actionProgressMessage = null,
+                        remoteWorkflows = upsertRemoteWorkflowLocally(state.remoteWorkflows, finalName),
+                        actionMessage = "已导入工作流「$finalName」到服务器「${server.alias}」",
+                    )
+                }
+                refreshRemoteWorkflowsInternal(server)
+            }.onFailure { err ->
+                if (isHttpConflict409(err)) {
+                    val fallbackConflictFiles = conflicts.ifEmpty {
+                        listOf(
+                            ComfyRemoteWorkflowInfo(
+                                name = targetFileName,
+                                path = "workflows/$targetFileName",
+                            ),
+                        )
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionProgressMessage = null,
+                            pendingRemoteWorkflowConflict = PendingRemoteWorkflowConflict(
+                                conflict = RemoteWorkflowConflict(
+                                    existingFiles = fallbackConflictFiles,
+                                    targetFileName = targetFileName,
+                                    remoteItemId = model.id,
+                                ),
+                                server = server,
+                                workflowJson = rawJson,
+                                modelName = model.name,
+                            ),
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionProgressMessage = null,
+                            actionMessage = "上传工作流到服务器失败：${UserErrorMapper.toUserMessage(err)}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissRemoteWorkflowConflict() {
+        _uiState.update { it.copy(pendingRemoteWorkflowConflict = null) }
+    }
+
+    fun forceOverwriteRemoteWorkflow() {
+        val pending = _uiState.value.pendingRemoteWorkflowConflict ?: return
+        if (_uiState.value.isPerformingAction) return
+        _uiState.update {
+            it.copy(
+                pendingRemoteWorkflowConflict = null,
+                isPerformingAction = true,
+                actionProgressMessage = "正在强制覆盖上传工作流...",
+            )
+        }
+        viewModelScope.launch {
+            comfyUiRepository.uploadWorkflowToUserdataWithOverwrite(
+                server = pending.server,
+                fileName = pending.conflict.targetFileName,
+                workflowJson = pending.workflowJson,
+                overwrite = true,
+            ).onSuccess { uploadedName ->
+                val finalName = uploadedName.ifBlank { pending.conflict.targetFileName }
+                _uiState.update { state ->
+                    state.copy(
+                        isPerformingAction = false,
+                        actionProgressMessage = null,
+                        remoteWorkflows = upsertRemoteWorkflowLocally(state.remoteWorkflows, finalName),
+                        actionMessage = "已强制覆盖导入工作流「$finalName」到服务器「${pending.server.alias}」",
+                    )
+                }
+                refreshRemoteWorkflowsInternal(pending.server)
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
                         isPerformingAction = false,
-                        actionMessage = "上传工作流到服务器失败：${UserErrorMapper.toUserMessage(err)}",
+                        actionProgressMessage = null,
+                        actionMessage = "强制覆盖工作流失败：${UserErrorMapper.toUserMessage(err)}",
                     )
                 }
             }
+        }
+    }
+
+    fun deleteConflictingRemoteWorkflow(fileName: String) {
+        val pending = _uiState.value.pendingRemoteWorkflowConflict ?: return
+        val cleanName = fileName.trim()
+        if (cleanName.isEmpty() || _uiState.value.isPerformingAction) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPerformingAction = true) }
+            comfyUiRepository.deleteRemoteWorkflow(pending.server, cleanName)
+                .onSuccess {
+                    val remainingConflicts = pending.conflict.existingFiles.filterNot {
+                        it.name.equals(cleanName, ignoreCase = true) ||
+                            it.path.substringAfterLast('/').equals(cleanName, ignoreCase = true)
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            isPerformingAction = false,
+                            remoteWorkflows = removeRemoteWorkflowLocally(state.remoteWorkflows, cleanName),
+                            pendingRemoteWorkflowConflict = if (remainingConflicts.isEmpty()) {
+                                null
+                            } else {
+                                pending.copy(
+                                    conflict = pending.conflict.copy(existingFiles = remainingConflicts),
+                                )
+                            },
+                            actionMessage = "已从「${pending.server.alias}」删除云端工作流「$cleanName」",
+                        )
+                    }
+                    refreshRemoteWorkflowsInternal(pending.server)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionMessage = "删除云端工作流失败：${UserErrorMapper.toUserMessage(err)}",
+                        )
+                    }
+                }
+        }
+    }
+
+    private fun isHttpConflict409(err: Throwable): Boolean {
+        if (err is AppError.HttpError && err.statusCode == 409) return true
+        val msg = err.message.orEmpty()
+        return msg.contains("409") ||
+            msg.contains("already exists", ignoreCase = true) ||
+            msg.contains("conflict", ignoreCase = true)
+    }
+
+    private fun upsertRemoteWorkflowLocally(
+        existing: List<ComfyRemoteWorkflowInfo>,
+        fileName: String,
+    ): List<ComfyRemoteWorkflowInfo> {
+        val leaf = fileName.substringAfterLast('/').trim()
+        if (leaf.isEmpty()) return existing
+        val filtered = existing.filterNot {
+            it.name.equals(leaf, ignoreCase = true) ||
+                it.path.substringAfterLast('/').equals(leaf, ignoreCase = true)
+        }
+        return filtered + ComfyRemoteWorkflowInfo(
+            name = leaf,
+            path = "workflows/$leaf",
+        )
+    }
+
+    private fun removeRemoteWorkflowLocally(
+        existing: List<ComfyRemoteWorkflowInfo>,
+        fileName: String,
+    ): List<ComfyRemoteWorkflowInfo> {
+        val leaf = fileName.substringAfterLast('/').trim()
+        return existing.filterNot {
+            it.name.equals(leaf, ignoreCase = true) ||
+                it.path.substringAfterLast('/').equals(leaf, ignoreCase = true)
         }
     }
 
@@ -1219,6 +2068,19 @@ class DiscoverViewModel(
             return
         }
 
+        val duplicateTemplate = runCatching {
+            workflowTemplateRepository.findDuplicateByContent(json)
+        }.getOrNull()
+        if (duplicateTemplate != null) {
+            _uiState.update {
+                it.copy(
+                    isPerformingAction = false,
+                    actionMessage = "本地模板库已存在相同内容模板：「${duplicateTemplate.name}」，无需重复保存",
+                )
+            }
+            return
+        }
+
         val now = System.currentTimeMillis()
         val template = WorkflowTemplate(
             id = UUID.randomUUID().toString(),
@@ -1227,6 +2089,7 @@ class DiscoverViewModel(
             apiPromptJson = json,
             createdAt = now,
             updatedAt = now,
+            contentFingerprint = DeduplicationEngine.computeContentFingerprint(json),
         )
         runCatching { workflowTemplateRepository.saveTemplate(template) }
             .onSuccess {
@@ -1402,16 +2265,6 @@ class DiscoverViewModel(
         }
     }
 
-    private fun sanitizeWorkflowFilename(raw: String): String {
-        val base = raw
-            .substringAfterLast('/')
-            .substringAfterLast('\\')
-            .replace(Regex("""[^\w\u4e00-\u9fa5.-]+"""), "_")
-            .trim('_', '.')
-            .ifBlank { "workflow_${System.currentTimeMillis()}" }
-        return if (base.endsWith(".json", ignoreCase = true)) base else "$base.json"
-    }
-
     companion object {
         const val PAGE_SIZE = 24
 
@@ -1463,6 +2316,7 @@ class DiscoverViewModel(
             comfyUiRepository: ComfyUiRepository,
             workflowTemplateRepository: WorkflowTemplateRepository,
             discoveryFilterStore: DiscoveryFilterStore? = null,
+            dependencySyncGateway: DependencySyncGateway? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1475,6 +2329,7 @@ class DiscoverViewModel(
                     comfyUiRepository = comfyUiRepository,
                     workflowTemplateRepository = workflowTemplateRepository,
                     discoveryFilterStore = discoveryFilterStore,
+                    dependencySyncGateway = dependencySyncGateway,
                 ) as T
             }
         }

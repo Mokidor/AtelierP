@@ -3,6 +3,7 @@ package com.mokidor.atelierp.data.network
 import com.mokidor.atelierp.domain.model.AppError
 import com.mokidor.atelierp.domain.model.ComfyOutputImageRef
 import com.mokidor.atelierp.domain.model.ComfyPromptSubmitResult
+import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.ConnectionProbeResult
 import com.mokidor.atelierp.domain.model.GpuDeviceInfo
@@ -178,6 +179,42 @@ class ComfyUiApiClient(
                     secret = secret,
                 )
             }
+            val controlnetsDeferred = async {
+                fetchModelListWithFallback(
+                    baseUrl = baseUrl,
+                    modelFolder = "controlnet",
+                    fallbackNodeClass = "ControlNetLoader",
+                    fallbackInputKey = "control_net_name",
+                    server = server,
+                    secret = secret,
+                    fallbackWhenEmpty = true,
+                )
+            }
+            val upscaleModelsDeferred = async {
+                fetchModelListWithFallback(
+                    baseUrl = baseUrl,
+                    modelFolder = "upscale_models",
+                    fallbackNodeClass = "UpscaleModelLoader",
+                    fallbackInputKey = "model_name",
+                    server = server,
+                    secret = secret,
+                    fallbackWhenEmpty = true,
+                )
+            }
+            val clipVisionsDeferred = async {
+                fetchModelListWithFallback(
+                    baseUrl = baseUrl,
+                    modelFolder = "clip_vision",
+                    fallbackNodeClass = "CLIPVisionLoader",
+                    fallbackInputKey = "clip_name",
+                    server = server,
+                    secret = secret,
+                    fallbackWhenEmpty = true,
+                )
+            }
+            val embeddingsDeferred = async {
+                fetchOptionalModelList("$baseUrl/api/models/embeddings", server, secret)
+            }
 
             val kSamplerOutcome = kSamplerInfoDeferred.await()
             val clipLoaderOutcome = clipLoaderInfoDeferred.await()
@@ -187,6 +224,10 @@ class ComfyUiApiClient(
             val clipsOutcome = clipsDeferred.await()
             val vaesOutcome = vaesDeferred.await()
             val lorasOutcome = lorasDeferred.await()
+            val controlnetsOutcome = controlnetsDeferred.await()
+            val upscaleModelsOutcome = upscaleModelsDeferred.await()
+            val clipVisionsOutcome = clipVisionsDeferred.await()
+            val embeddingsOutcome = embeddingsDeferred.await()
 
             val allOutcomes = listOf(
                 kSamplerOutcome,
@@ -197,6 +238,10 @@ class ComfyUiApiClient(
                 clipsOutcome,
                 vaesOutcome,
                 lorasOutcome,
+                controlnetsOutcome,
+                upscaleModelsOutcome,
+                clipVisionsOutcome,
+                embeddingsOutcome,
             )
 
             // Propagate auth errors immediately, or propagate network/gateway errors when nothing succeeded.
@@ -242,6 +287,10 @@ class ComfyUiApiClient(
                 samplers = samplers,
                 schedulers = schedulers,
                 clipTypes = clipTypes,
+                controlnets = controlnetsOutcome.value,
+                upscaleModels = upscaleModelsOutcome.value,
+                clipVisions = clipVisionsOutcome.value,
+                embeddings = embeddingsOutcome.value,
             )
         }
     }
@@ -395,17 +444,75 @@ class ComfyUiApiClient(
         secret: ServerSecret?,
         filename: String,
         contentJson: String,
-    ): Result<Unit> = runNetworkCatching {
+    ): Result<Unit> = uploadWorkflowToUserdataWithOverwrite(
+        server = server,
+        secret = secret,
+        fileName = filename,
+        workflowJson = contentJson,
+        overwrite = true,
+    ).map { Unit }
+
+    suspend fun listRemoteWorkflows(
+        server: ComfyServerConfig,
+        secret: ServerSecret?,
+    ): Result<List<ComfyRemoteWorkflowInfo>> = runNetworkCatching {
         val baseUrl = AtelierHttpClientFactory.normalizeBaseUrl(server.baseUrl)
-        val normalizedName = normalizeWorkflowFilename(filename)
+        val body = executeStringRequest(
+            client = baseClient,
+            request = buildGetRequest("$baseUrl/api/userdata?dir=workflows&full_info=true", server, secret),
+        )
+        parseRemoteWorkflows(body)
+    }
+
+    suspend fun uploadWorkflowToUserdataWithOverwrite(
+        server: ComfyServerConfig,
+        secret: ServerSecret?,
+        fileName: String,
+        workflowJson: String,
+        overwrite: Boolean = false,
+    ): Result<String> = runNetworkCatching {
+        val baseUrl = AtelierHttpClientFactory.normalizeBaseUrl(server.baseUrl)
+        val normalizedName = normalizeWorkflowFilename(fileName)
         val encodedName = encodePathSegment(normalizedName)
-        val url = "$baseUrl/api/userdata/workflows%2F$encodedName?overwrite=true"
+        val url = "$baseUrl/api/userdata/workflows%2F$encodedName?overwrite=$overwrite"
 
         val request = buildBaseRequest(url, server, secret)
-            .post(contentJson.toRequestBody(JSON_MEDIA_TYPE))
+            .post(workflowJson.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        executeStringRequest(longRunningClient, request)
+        withContext(Dispatchers.IO) {
+            longRunningClient.newCall(request).awaitResponse().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                if (response.code == 409) {
+                    throw AppError.HttpError(
+                        statusCode = 409,
+                        rawBody = bodyText,
+                        userMessage = "远程工作流文件已存在（HTTP 409）：$normalizedName，请确认是否覆盖或改名上传。",
+                    )
+                }
+                if (!response.isSuccessful) {
+                    throw UserErrorMapper.fromHttpStatus(response.code, bodyText)
+                }
+            }
+        }
+        normalizedName
+    }
+
+    suspend fun deleteRemoteWorkflow(
+        server: ComfyServerConfig,
+        secret: ServerSecret?,
+        fileName: String,
+    ): Result<Unit> = runNetworkCatching {
+        val baseUrl = AtelierHttpClientFactory.normalizeBaseUrl(server.baseUrl)
+        val normalizedName = normalizeWorkflowFilename(fileName)
+        val encodedName = encodePathSegment(normalizedName)
+        val url = "$baseUrl/api/userdata/workflows%2F$encodedName"
+
+        val request = buildBaseRequest(url, server, secret)
+            .delete()
+            .build()
+
+        executeStringRequest(baseClient, request)
         Unit
     }
 
@@ -534,24 +641,32 @@ class ComfyUiApiClient(
         fallbackInputKey: String,
         server: ComfyServerConfig,
         secret: ServerSecret?,
+        fallbackWhenEmpty: Boolean = false,
     ): OptionalOutcome<List<String>> {
         val primary = fetchOptionalModelList("$baseUrl/api/models/$modelFolder", server, secret)
-        if (primary.succeeded) return primary
+        if (primary.succeeded && (!fallbackWhenEmpty || primary.value.isNotEmpty())) {
+            return primary
+        }
 
         val err = primary.error
         if (err is AppError.Unauthorized401 || err is AppError.Forbidden403) {
             return primary
         }
 
-        // Fallback to /api/object_info/{Loader} when /api/models/* returns 404 on older ComfyUI
+        // Fallback to /api/object_info/{Loader} when /api/models/* fails or returns empty
         val fallbackObj = fetchOptionalJsonObject(
             url = "$baseUrl/api/object_info/$fallbackNodeClass",
             server = server,
             secret = secret,
         )
+        if (fallbackObj.error is AppError.Unauthorized401 || fallbackObj.error is AppError.Forbidden403) {
+            return OptionalOutcome(value = emptyList(), succeeded = false, error = fallbackObj.error)
+        }
         return if (fallbackObj.succeeded && fallbackObj.value != null) {
             val names = extractObjectInfoEnum(fallbackObj.value, fallbackNodeClass, fallbackInputKey)
             OptionalOutcome(value = names, succeeded = true)
+        } else if (primary.succeeded) {
+            primary
         } else {
             OptionalOutcome(
                 value = emptyList(),
@@ -969,8 +1084,92 @@ class ComfyUiApiClient(
             ?: throw AppError.ParseError("$label 不是合法的 JSON 对象")
     }
 
+    internal fun parseRemoteWorkflows(rawBody: String): List<ComfyRemoteWorkflowInfo> {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = parseJsonElement(trimmed, "远程工作流列表")
+        val itemsArray = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["files"] ?: element["items"] ?: element["workflows"] ?: element["data"]) as? JsonArray
+            else -> null
+        } ?: return emptyList()
+
+        val seenPaths = LinkedHashSet<String>()
+        val results = mutableListOf<ComfyRemoteWorkflowInfo>()
+
+        for (item in itemsArray) {
+            val parsed = when (item) {
+                is JsonPrimitive -> {
+                    val rawPath = item.contentOrNull?.trim().orEmpty()
+                    buildRemoteWorkflowInfo(
+                        rawPath = rawPath,
+                        rawName = "",
+                        sizeBytes = 0L,
+                        modifiedAtEpochSec = null,
+                    )
+                }
+                is JsonObject -> {
+                    val itemType = item.stringField("type")
+                    if (itemType.equals("directory", ignoreCase = true) ||
+                        itemType.equals("dir", ignoreCase = true)
+                    ) {
+                        null
+                    } else {
+                        val rawPath = item.stringField("path").ifBlank { item.stringField("name") }
+                        val rawName = item.stringField("name")
+                        val sizeBytes = item.longField("size")
+                            ?: item.longField("sizeBytes")
+                            ?: item.longField("size_bytes")
+                            ?: 0L
+                        val modified = item.doubleField("modified")
+                            ?: item.doubleField("modifiedAt")
+                            ?: item.doubleField("mtime")
+                        buildRemoteWorkflowInfo(
+                            rawPath = rawPath,
+                            rawName = rawName,
+                            sizeBytes = sizeBytes.coerceAtLeast(0L),
+                            modifiedAtEpochSec = modified,
+                        )
+                    }
+                }
+                else -> null
+            } ?: continue
+
+            if (seenPaths.add(parsed.path.lowercase())) {
+                results.add(parsed)
+            }
+        }
+        return results
+    }
+
+    private fun buildRemoteWorkflowInfo(
+        rawPath: String,
+        rawName: String,
+        sizeBytes: Long,
+        modifiedAtEpochSec: Double?,
+    ): ComfyRemoteWorkflowInfo? {
+        var cleanPath = rawPath.trim().replace('\\', '/').trimStart('/')
+        if (cleanPath.startsWith("workflows/", ignoreCase = true)) {
+            cleanPath = cleanPath.substring("workflows/".length)
+        }
+        if (cleanPath.isBlank() || !cleanPath.endsWith(".json", ignoreCase = true)) {
+            return null
+        }
+        val cleanName = rawName.trim()
+            .replace('\\', '/')
+            .substringAfterLast('/')
+            .takeIf { it.isNotBlank() && it.endsWith(".json", ignoreCase = true) }
+            ?: cleanPath.substringAfterLast('/')
+        return ComfyRemoteWorkflowInfo(
+            name = cleanName,
+            path = cleanPath,
+            sizeBytes = sizeBytes,
+            modifiedAtEpochSec = modifiedAtEpochSec,
+        )
+    }
+
     private fun normalizeWorkflowFilename(rawName: String): String {
-        var name = rawName.trim().trimStart('/', '\\')
+        var name = rawName.trim().replace('\\', '/').trimStart('/')
         if (name.startsWith("workflows/", ignoreCase = true)) {
             name = name.substring("workflows/".length)
         }
@@ -1021,6 +1220,10 @@ class ComfyUiApiClient(
         (this[key] as? JsonPrimitive)?.longOrNull
             ?: (this[key] as? JsonPrimitive)?.doubleOrNull?.toLong()
             ?: (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.toLongOrNull()
+
+    private fun JsonObject.doubleField(key: String): Double? =
+        (this[key] as? JsonPrimitive)?.doubleOrNull
+            ?: (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.toDoubleOrNull()
 
     private fun JsonObject.floatField(key: String): Float? =
         (this[key] as? JsonPrimitive)?.floatOrNull

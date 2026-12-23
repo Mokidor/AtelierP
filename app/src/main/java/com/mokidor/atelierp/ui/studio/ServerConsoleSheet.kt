@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,10 +22,15 @@ import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,6 +42,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,12 +52,16 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -63,26 +74,42 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.GpuDeviceInfo
 import com.mokidor.atelierp.domain.model.RemoteDownloadTask
+import com.mokidor.atelierp.domain.model.WorkflowTemplate
 import com.mokidor.atelierp.ui.theme.AtelierPMonoTextStyle
 import com.mokidor.atelierp.ui.theme.StudioSuccessDark
 import com.mokidor.atelierp.ui.theme.StudioSuccessLight
 import com.mokidor.atelierp.ui.theme.StudioWarningDark
 import com.mokidor.atelierp.ui.theme.StudioWarningLight
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private enum class ServerConsoleTab(val label: String) {
+    STATUS("状态与显存"),
+    WORKFLOWS("工作流管理"),
+    DOWNLOADER("远程下载"),
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ServerConsoleSheet(
     server: ComfyServerConfig,
     consoleState: ServerConsoleState,
+    localTemplates: List<WorkflowTemplate> = emptyList(),
     onDismiss: () -> Unit,
     onRefreshConsole: () -> Unit,
     onFreeVram: () -> Unit,
     onInterruptServer: () -> Unit,
+    onRefreshRemoteWorkflows: () -> Unit = {},
+    onUpdateWorkflowSearchQuery: (String) -> Unit = {},
+    onDeleteRemoteWorkflow: (fileName: String) -> Unit = {},
+    onDeleteLocalTemplate: (templateId: String) -> Unit = {},
     onRefreshRemoteDownloads: () -> Unit,
     onSubmitRemoteDownload: (url: String, targetDir: String, filename: String?) -> Unit,
     onDismissFeedback: () -> Unit,
@@ -91,6 +118,25 @@ fun ServerConsoleSheet(
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val successColor = if (isDarkTheme) StudioSuccessDark else StudioSuccessLight
     val warningColor = if (isDarkTheme) StudioWarningDark else StudioWarningLight
+
+    val tabs = remember(server.capabilities.supportsColabDownloader) {
+        buildList {
+            add(ServerConsoleTab.STATUS)
+            add(ServerConsoleTab.WORKFLOWS)
+            if (server.capabilities.supportsColabDownloader) {
+                add(ServerConsoleTab.DOWNLOADER)
+            }
+        }
+    }
+    var selectedTabIndex by rememberSaveable(server.id) { mutableIntStateOf(0) }
+    val safeTabIndex = selectedTabIndex.coerceIn(0, tabs.lastIndex)
+    val currentTab = tabs[safeTabIndex]
+
+    val isHeaderRefreshing = when (currentTab) {
+        ServerConsoleTab.STATUS -> consoleState.isLoadingConsole
+        ServerConsoleTab.WORKFLOWS -> consoleState.isLoadingWorkflows
+        ServerConsoleTab.DOWNLOADER -> consoleState.isLoadingRemoteDownloads
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -102,15 +148,13 @@ fun ServerConsoleSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .imePadding(),
         ) {
             // Header
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -130,10 +174,16 @@ fun ServerConsoleSheet(
                     )
                 }
                 IconButton(
-                    onClick = onRefreshConsole,
-                    enabled = !consoleState.isLoadingConsole,
+                    onClick = {
+                        when (currentTab) {
+                            ServerConsoleTab.STATUS -> onRefreshConsole()
+                            ServerConsoleTab.WORKFLOWS -> onRefreshRemoteWorkflows()
+                            ServerConsoleTab.DOWNLOADER -> onRefreshRemoteDownloads()
+                        }
+                    },
+                    enabled = !isHeaderRefreshing,
                 ) {
-                    if (consoleState.isLoadingConsole) {
+                    if (isHeaderRefreshing) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
@@ -141,225 +191,288 @@ fun ServerConsoleSheet(
                     } else {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "刷新状态",
+                            contentDescription = "刷新当前页",
                         )
                     }
                 }
             }
 
-            // System version badges
-            consoleState.systemStats?.let { stats ->
-                val badges = buildList {
-                    if (stats.comfyuiVersion.isNotBlank()) add("ComfyUI ${stats.comfyuiVersion}")
-                    if (stats.os.isNotBlank()) add("OS ${stats.os}")
-                    if (stats.pythonVersion.isNotBlank()) {
-                        add("Python ${stats.pythonVersion.substringBefore(" ").take(24)}")
-                    }
-                }
-                if (badges.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        badges.forEach { badge ->
-                            Surface(
-                                shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ) {
-                                Text(
-                                    text = badge,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            Spacer(Modifier.height(8.dp))
 
-            // Feedback banners
-            consoleState.consoleMessage?.let { message ->
-                ConsoleStatusBanner(
-                    text = message,
-                    isError = false,
-                    accentColor = successColor,
-                    onDismiss = onDismissFeedback,
-                )
-            }
-            consoleState.consoleError?.let { error ->
-                ConsoleStatusBanner(
-                    text = error,
-                    isError = true,
-                    accentColor = MaterialTheme.colorScheme.error,
-                    onDismiss = onDismissFeedback,
-                )
-            }
-
-            // GPU Devices section
-            Text(
-                text = "GPU 与显存监控",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-
-            val devices = consoleState.systemStats?.devices.orEmpty()
-            when {
-                consoleState.isLoadingConsole && devices.isEmpty() -> {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        ),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                            )
+            PrimaryTabRow(
+                selectedTabIndex = safeTabIndex,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                tabs.forEachIndexed { index, tab ->
+                    Tab(
+                        selected = safeTabIndex == index,
+                        onClick = { selectedTabIndex = index },
+                        text = {
                             Text(
-                                text = "正在获取服务器系统与显存信息…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = tab.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 14.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                // Feedback banners shared across tabs
+                consoleState.consoleMessage?.let { message ->
+                    ConsoleStatusBanner(
+                        text = message,
+                        isError = false,
+                        accentColor = successColor,
+                        onDismiss = onDismissFeedback,
+                    )
+                }
+                consoleState.consoleError?.let { error ->
+                    ConsoleStatusBanner(
+                        text = error,
+                        isError = true,
+                        accentColor = MaterialTheme.colorScheme.error,
+                        onDismiss = onDismissFeedback,
+                    )
+                }
+
+                when (currentTab) {
+                    ServerConsoleTab.STATUS -> {
+                        ServerStatusAndVramTab(
+                            consoleState = consoleState,
+                            warningColor = warningColor,
+                            onRefreshConsole = onRefreshConsole,
+                            onFreeVram = onFreeVram,
+                            onInterruptServer = onInterruptServer,
+                        )
+                    }
+                    ServerConsoleTab.WORKFLOWS -> {
+                        WorkflowManagementTab(
+                            serverAlias = server.alias,
+                            consoleState = consoleState,
+                            localTemplates = localTemplates,
+                            onRefreshRemoteWorkflows = onRefreshRemoteWorkflows,
+                            onUpdateSearchQuery = onUpdateWorkflowSearchQuery,
+                            onDeleteRemoteWorkflow = onDeleteRemoteWorkflow,
+                            onDeleteLocalTemplate = onDeleteLocalTemplate,
+                        )
+                    }
+                    ServerConsoleTab.DOWNLOADER -> {
+                        if (server.capabilities.supportsColabDownloader) {
+                            RemoteDownloaderPanel(
+                                availableDirs = consoleState.remoteDownloadDirs.ifEmpty {
+                                    server.capabilities.colabDownloadDirs
+                                },
+                                consoleState = consoleState,
+                                successColor = successColor,
+                                onRefreshTasks = onRefreshRemoteDownloads,
+                                onSubmitDownload = onSubmitRemoteDownload,
+                                onDismissFeedback = onDismissFeedback,
                             )
                         }
                     }
                 }
-                devices.isEmpty() -> {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        ),
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ServerStatusAndVramTab(
+    consoleState: ServerConsoleState,
+    warningColor: androidx.compose.ui.graphics.Color,
+    onRefreshConsole: () -> Unit,
+    onFreeVram: () -> Unit,
+    onInterruptServer: () -> Unit,
+) {
+    // System version badges
+    consoleState.systemStats?.let { stats ->
+        val badges = buildList {
+            if (stats.comfyuiVersion.isNotBlank()) add("ComfyUI ${stats.comfyuiVersion}")
+            if (stats.os.isNotBlank()) add("OS ${stats.os}")
+            if (stats.pythonVersion.isNotBlank()) {
+                add("Python ${stats.pythonVersion.substringBefore(" ").take(24)}")
+            }
+        }
+        if (badges.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                badges.forEach { badge ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ) {
                         Text(
-                            text = "暂未获取到 GPU 设备数据，请点击「刷新状态」重试。",
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = badge,
+                            style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp),
-                        )
-                    }
-                }
-                else -> {
-                    devices.forEach { device ->
-                        GpuDeviceCard(
-                            device = device,
-                            warningColor = warningColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
                 }
             }
+        }
+    }
 
-            // Queue & Server Actions card
+    // GPU Devices section
+    Text(
+        text = "GPU 与显存监控",
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
+
+    val devices = consoleState.systemStats?.devices.orEmpty()
+    when {
+        consoleState.isLoadingConsole && devices.isEmpty() -> {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainer,
                 ),
             ) {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text(
-                        text = "队列与控制操作",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
                     )
-
-                    val running = consoleState.queueStatus?.runningCount ?: 0
-                    val pending = consoleState.queueStatus?.pendingCount ?: 0
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        QueueMetricTile(
-                            label = "运行中",
-                            value = running.toString(),
-                            highlighted = running > 0,
-                            modifier = Modifier.weight(1f),
-                        )
-                        QueueMetricTile(
-                            label = "排队中",
-                            value = pending.toString(),
-                            highlighted = pending > 0,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FilledTonalButton(
-                            onClick = onRefreshConsole,
-                            enabled = !consoleState.isLoadingConsole && !consoleState.isRunningAction,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("刷新状态")
-                        }
-
-                        FilledTonalButton(
-                            onClick = onFreeVram,
-                            enabled = !consoleState.isRunningAction,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CleaningServices,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("释放显存 (Free VRAM)")
-                        }
-
-                        OutlinedButton(
-                            onClick = onInterruptServer,
-                            enabled = !consoleState.isRunningAction,
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error,
-                            ),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.StopCircle,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("中断当前任务 (Interrupt)")
-                        }
-                    }
+                    Text(
+                        text = "正在获取服务器系统与显存信息…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
-
-            // Conditional Remote Model Downloader panel — ONLY shown when supported by the server
-            if (server.capabilities.supportsColabDownloader) {
-                RemoteDownloaderPanel(
-                    availableDirs = consoleState.remoteDownloadDirs.ifEmpty {
-                        server.capabilities.colabDownloadDirs
-                    },
-                    consoleState = consoleState,
-                    successColor = successColor,
-                    onRefreshTasks = onRefreshRemoteDownloads,
-                    onSubmitDownload = onSubmitRemoteDownload,
-                    onDismissFeedback = onDismissFeedback,
+        }
+        devices.isEmpty() -> {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                ),
+            ) {
+                Text(
+                    text = "暂未获取到 GPU 设备数据，请点击「刷新状态」重试。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
                 )
+            }
+        }
+        else -> {
+            devices.forEach { device ->
+                GpuDeviceCard(
+                    device = device,
+                    warningColor = warningColor,
+                )
+            }
+        }
+    }
+
+    // Queue & Server Actions card
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "队列与控制操作",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+
+            val running = consoleState.queueStatus?.runningCount ?: 0
+            val pending = consoleState.queueStatus?.pendingCount ?: 0
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                QueueMetricTile(
+                    label = "运行中",
+                    value = running.toString(),
+                    highlighted = running > 0,
+                    modifier = Modifier.weight(1f),
+                )
+                QueueMetricTile(
+                    label = "排队中",
+                    value = pending.toString(),
+                    highlighted = pending > 0,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onRefreshConsole,
+                    enabled = !consoleState.isLoadingConsole && !consoleState.isRunningAction,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("刷新状态")
+                }
+
+                FilledTonalButton(
+                    onClick = onFreeVram,
+                    enabled = !consoleState.isRunningAction,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CleaningServices,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("释放显存 (Free VRAM)")
+                }
+
+                OutlinedButton(
+                    onClick = onInterruptServer,
+                    enabled = !consoleState.isRunningAction,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.StopCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("中断当前任务 (Interrupt)")
+                }
             }
         }
     }
@@ -861,6 +974,525 @@ private fun ConsoleStatusBanner(
             }
         }
     }
+}
+
+@Composable
+private fun WorkflowManagementTab(
+    serverAlias: String,
+    consoleState: ServerConsoleState,
+    localTemplates: List<WorkflowTemplate>,
+    onRefreshRemoteWorkflows: () -> Unit,
+    onUpdateSearchQuery: (String) -> Unit,
+    onDeleteRemoteWorkflow: (fileName: String) -> Unit,
+    onDeleteLocalTemplate: (templateId: String) -> Unit,
+) {
+    var pendingDeleteRemote by remember { mutableStateOf<ComfyRemoteWorkflowInfo?>(null) }
+    var pendingDeleteLocal by remember { mutableStateOf<WorkflowTemplate?>(null) }
+
+    val query = consoleState.workflowSearchQuery.trim()
+    val filteredRemote = remember(consoleState.remoteWorkflows, query) {
+        if (query.isEmpty()) {
+            consoleState.remoteWorkflows
+        } else {
+            consoleState.remoteWorkflows.filter { info ->
+                info.name.contains(query, ignoreCase = true) ||
+                    info.path.contains(query, ignoreCase = true)
+            }
+        }
+    }
+    val filteredLocal = remember(localTemplates, query) {
+        if (query.isEmpty()) {
+            localTemplates
+        } else {
+            localTemplates.filter { tpl ->
+                tpl.name.contains(query, ignoreCase = true) ||
+                    tpl.description.contains(query, ignoreCase = true)
+            }
+        }
+    }
+
+    // Search bar + Refresh button
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        OutlinedTextField(
+            value = consoleState.workflowSearchQuery,
+            onValueChange = onUpdateSearchQuery,
+            modifier = Modifier.weight(1f),
+            placeholder = { Text("搜索远端工作流或本地模板…") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            },
+            trailingIcon = {
+                if (consoleState.workflowSearchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onUpdateSearchQuery("") }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "清除搜索",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            },
+            singleLine = true,
+        )
+
+        FilledTonalIconButton(
+            onClick = onRefreshRemoteWorkflows,
+            enabled = !consoleState.isLoadingWorkflows,
+        ) {
+            if (consoleState.isLoadingWorkflows) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "刷新远端工作流列表",
+                )
+            }
+        }
+    }
+
+    // Section 1: Remote ComfyUI Workflows (workflows/*.json)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudQueue,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = "远端 ComfyUI 工作流 (workflows/*.json)",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (query.isEmpty()) {
+                        "${consoleState.remoteWorkflows.size} 项"
+                    } else {
+                        "${filteredRemote.size}/${consoleState.remoteWorkflows.size}"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            when {
+                consoleState.isLoadingWorkflows && consoleState.remoteWorkflows.isEmpty() -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Text(
+                            text = "正在读取 ComfyUI workflows 目录…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                consoleState.remoteWorkflows.isEmpty() -> {
+                    Text(
+                        text = "服务端 workflows 目录暂无 .json 工作流文件。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                filteredRemote.isEmpty() -> {
+                    Text(
+                        text = "未找到匹配「$query」的远端工作流。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                else -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        filteredRemote.forEach { info ->
+                            val deleteTarget = remoteDeleteTarget(info)
+                            val isDeleting = consoleState.deletingWorkflowName == deleteTarget
+                            RemoteWorkflowRowCard(
+                                info = info,
+                                deleteTarget = deleteTarget,
+                                isDeleting = isDeleting,
+                                onRequestDelete = { pendingDeleteRemote = info },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Section 2: Local Custom Templates
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Code,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = "本地自定义模板",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Text(
+                    text = if (query.isEmpty()) {
+                        "${localTemplates.size} 项"
+                    } else {
+                        "${filteredLocal.size}/${localTemplates.size}"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            when {
+                localTemplates.isEmpty() -> {
+                    Text(
+                        text = "暂无已保存的本地自定义工作流模板。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                filteredLocal.isEmpty() -> {
+                    Text(
+                        text = "未找到匹配「$query」的本地模板。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                else -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        filteredLocal.forEach { template ->
+                            LocalTemplateRowCard(
+                                template = template,
+                                onRequestDelete = { pendingDeleteLocal = template },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Confirm delete remote ComfyUI workflow AlertDialog
+    pendingDeleteRemote?.let { targetInfo ->
+        val deleteTarget = remoteDeleteTarget(targetInfo)
+        val displayName = targetInfo.name.ifBlank { deleteTarget.substringAfterLast('/') }
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRemote = null },
+            title = { Text("删除远端 ComfyUI 工作流") },
+            text = {
+                Text(
+                    text = "确定要从服务器「$serverAlias」的 workflows 目录删除「$displayName」吗？此操作不可撤销。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteRemote = null
+                        onDeleteRemoteWorkflow(deleteTarget)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("确认删除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteRemote = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    // Confirm delete local custom template AlertDialog
+    pendingDeleteLocal?.let { targetTemplate ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteLocal = null },
+            title = { Text("删除本地自定义模板") },
+            text = {
+                Text(
+                    text = "确定要删除本地模板「${targetTemplate.name}」吗？此操作仅删除本地保存的模板，不影响提示词图库条目。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteLocal = null
+                        onDeleteLocalTemplate(targetTemplate.id)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("确认删除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteLocal = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RemoteWorkflowRowCard(
+    info: ComfyRemoteWorkflowInfo,
+    deleteTarget: String,
+    isDeleting: Boolean,
+    onRequestDelete: () -> Unit,
+) {
+    val displayName = info.name.ifBlank { deleteTarget.substringAfterLast('/') }
+    val sizeText = formatFileSize(info.sizeBytes)
+    val modifiedText = remember(info.modifiedAtEpochSec) {
+        formatEpochSeconds(info.modifiedAtEpochSec)
+    }
+    val metaLine = buildList {
+        if (deleteTarget != displayName && deleteTarget.isNotBlank()) {
+            add(deleteTarget)
+        }
+        add("大小：$sizeText")
+        if (modifiedText != null) {
+            add("修改：$modifiedText")
+        }
+    }.joinToString(" · ")
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = displayName,
+                    style = AtelierPMonoTextStyle.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = metaLine,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            TextButton(
+                onClick = onRequestDelete,
+                enabled = !isDeleting,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+            ) {
+                if (isDeleting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("删除", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalTemplateRowCard(
+    template: WorkflowTemplate,
+    onRequestDelete: () -> Unit,
+) {
+    val updatedText = remember(template.updatedAt) { formatEpochMillis(template.updatedAt) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = template.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (template.description.isNotBlank()) {
+                    Text(
+                        text = template.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (updatedText != null) {
+                    Text(
+                        text = "更新：$updatedText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            TextButton(
+                onClick = onRequestDelete,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("删除", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+private fun remoteDeleteTarget(info: ComfyRemoteWorkflowInfo): String {
+    val cleanPath = info.path
+        .trim()
+        .replace('\\', '/')
+        .trimStart('/')
+        .removePrefix("workflows/")
+        .trimStart('/')
+    return cleanPath.ifBlank { info.name.trim() }
+}
+
+private fun formatFileSize(bytes: Long): String {
+    if (bytes <= 0L) return "-"
+    val kib = 1024.0
+    val mib = kib * 1024.0
+    return when {
+        bytes >= mib -> String.format(Locale.US, "%.2f MB", bytes / mib)
+        bytes >= kib -> String.format(Locale.US, "%.1f KB", bytes / kib)
+        else -> "$bytes B"
+    }
+}
+
+private fun formatEpochSeconds(epochSec: Double?): String? {
+    if (epochSec == null || !epochSec.isFinite() || epochSec <= 0.0) return null
+    val epochMillis = if (epochSec > 100_000_000_000.0) {
+        epochSec.toLong()
+    } else {
+        (epochSec * 1000.0).toLong()
+    }
+    return formatEpochMillis(epochMillis)
+}
+
+private fun formatEpochMillis(epochMs: Long): String? {
+    if (epochMs <= 0L) return null
+    return runCatching {
+        val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.getDefault())
+            .withZone(ZoneId.systemDefault())
+        formatter.format(Instant.ofEpochMilli(epochMs))
+    }.getOrNull()
 }
 
 private fun formatGiB(bytes: Long): String {

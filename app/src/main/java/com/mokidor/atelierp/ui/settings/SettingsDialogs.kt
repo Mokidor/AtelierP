@@ -1,12 +1,15 @@
 package com.mokidor.atelierp.ui.settings
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -15,6 +18,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -22,7 +28,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,14 +47,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
+import com.mokidor.atelierp.domain.comfyui.OpenWeightsStandardCatalog
 import com.mokidor.atelierp.domain.model.AuthType
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
+import com.mokidor.atelierp.domain.model.OpenWeightCatalogEntry
 import com.mokidor.atelierp.domain.model.ServerSecret
+import com.mokidor.atelierp.ui.theme.AtelierPMonoTextStyle
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -666,4 +680,458 @@ internal fun authTypeLabel(authType: AuthType): String = when (authType) {
     AuthType.X_API_KEY -> "X-API-Key"
     AuthType.BASIC -> "Basic"
     AuthType.CUSTOM_HEADER -> "自定义 Header"
+}
+
+private data class CatalogSubdirOption(
+    val subdir: String,
+    val resourceType: String,
+)
+
+private val CATALOG_SUBDIR_OPTIONS = listOf(
+    CatalogSubdirOption("text_encoders", "TextEncoder"),
+    CatalogSubdirOption("vae", "VAE"),
+    CatalogSubdirOption("diffusion_models", "DiffusionModel"),
+    CatalogSubdirOption("checkpoints", "Checkpoint"),
+    CatalogSubdirOption("loras", "LORA"),
+    CatalogSubdirOption("controlnet", "ControlNet"),
+    CatalogSubdirOption("upscale_models", "Upscaler"),
+    CatalogSubdirOption("clip_vision", "CLIPVision"),
+    CatalogSubdirOption("embeddings", "Embedding"),
+)
+
+@Composable
+internal fun OpenWeightsCatalogDialog(
+    customOverrides: List<OpenWeightCatalogEntry>,
+    onDismiss: () -> Unit,
+    onUpsertOverride: (OpenWeightCatalogEntry) -> Unit,
+    onRemoveOverride: (fileName: String) -> Unit,
+) {
+    val builtInEntries = OpenWeightsStandardCatalog.builtInEntries
+    val overriddenBasenames = remember(customOverrides) {
+        customOverrides.map { OpenWeightsStandardCatalog.normalizeBasename(it.fileName) }.toSet()
+    }
+    var editorTarget by remember { mutableStateOf<OpenWeightCatalogEntry?>(null) }
+    var showEditor by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "内置/自定义权重目录",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f),
+                )
+                FilledTonalButton(
+                    onClick = {
+                        editorTarget = null
+                        showEditor = true
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("新增", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "自动解析缺失依赖时优先匹配自定义覆盖，其次匹配内置标准开源权重目录（相对路径将拼接上方「开放权重 Hub 地址」）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                // Custom overrides section
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "自定义覆盖 / 新增条目（${customOverrides.size}）",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    if (customOverrides.isEmpty()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "尚未添加自定义权重条目。可点击右上角「新增」，或在下方内置条目上点击「覆写」替换为自定义直链或镜像仓库路径。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    } else {
+                        customOverrides.forEach { entry ->
+                            CatalogEntryCard(
+                                entry = entry,
+                                isCustom = true,
+                                isOverriddenBuiltIn = false,
+                                onEditOrOverride = {
+                                    editorTarget = entry
+                                    showEditor = true
+                                },
+                                onDelete = { onRemoveOverride(entry.fileName) },
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
+
+                // Built-in standard catalog section
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "内置标准开源权重（${builtInEntries.size}）",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    builtInEntries.forEach { entry ->
+                        val isOverridden = OpenWeightsStandardCatalog.normalizeBasename(entry.fileName) in overriddenBasenames
+                        CatalogEntryCard(
+                            entry = entry,
+                            isCustom = false,
+                            isOverriddenBuiltIn = isOverridden,
+                            onEditOrOverride = {
+                                val existingCustom = customOverrides.firstOrNull {
+                                    OpenWeightsStandardCatalog.normalizeBasename(it.fileName) ==
+                                        OpenWeightsStandardCatalog.normalizeBasename(entry.fileName)
+                                }
+                                editorTarget = existingCustom ?: entry
+                                showEditor = true
+                            },
+                            onDelete = null,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) {
+                Text("完成")
+            }
+        },
+    )
+
+    if (showEditor) {
+        CatalogOverrideEditorDialog(
+            initialEntry = editorTarget,
+            onDismiss = { showEditor = false },
+            onSave = { entry ->
+                onUpsertOverride(entry)
+                showEditor = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun CatalogEntryCard(
+    entry: OpenWeightCatalogEntry,
+    isCustom: Boolean,
+    isOverriddenBuiltIn: Boolean,
+    onEditOrOverride: () -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    val categoryZh = ModelDirMapper.displayTypeZh(entry.resourceType, entry.suggestedSubdir)
+    val sourcePreview = entry.directUrl?.takeIf { it.isNotBlank() }?.let { "直链：$it" }
+        ?: entry.repoPath.takeIf { it.isNotBlank() }?.let { "仓库：$it" }
+        ?: "未设置来源"
+
+    Surface(
+        color = if (isCustom) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isCustom) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            },
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = entry.fileName,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(5.dp),
+                        ) {
+                            Text(
+                                text = categoryZh,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                        Text(
+                            text = "models/${entry.suggestedSubdir}",
+                            style = AtelierPMonoTextStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isOverriddenBuiltIn) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(5.dp),
+                            ) {
+                                Text(
+                                    text = "已覆写",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isCustom) {
+                        IconButton(
+                            onClick = onEditOrOverride,
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = "编辑权重条目",
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        if (onDelete != null) {
+                            IconButton(
+                                onClick = onDelete,
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = "删除自定义覆盖",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        TextButton(
+                            onClick = onEditOrOverride,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = if (isOverriddenBuiltIn) "编辑覆写" else "覆写",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = sourcePreview,
+                style = AtelierPMonoTextStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CatalogOverrideEditorDialog(
+    initialEntry: OpenWeightCatalogEntry?,
+    onDismiss: () -> Unit,
+    onSave: (OpenWeightCatalogEntry) -> Unit,
+) {
+    var fileName by remember(initialEntry?.fileName) {
+        mutableStateOf(initialEntry?.fileName.orEmpty())
+    }
+    var selectedSubdir by remember(initialEntry?.suggestedSubdir) {
+        mutableStateOf(
+            initialEntry?.suggestedSubdir?.takeIf { it.isNotBlank() } ?: "text_encoders",
+        )
+    }
+    var resourceType by remember(initialEntry?.resourceType) {
+        mutableStateOf(
+            initialEntry?.resourceType?.takeIf { it.isNotBlank() } ?: "TextEncoder",
+        )
+    }
+    var directUrl by remember(initialEntry?.directUrl) {
+        mutableStateOf(initialEntry?.directUrl.orEmpty())
+    }
+    var repoPath by remember(initialEntry?.repoPath) {
+        mutableStateOf(initialEntry?.repoPath.orEmpty())
+    }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (initialEntry == null) "新增自定义权重条目" else "编辑 / 覆写权重条目",
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = fileName,
+                    onValueChange = {
+                        fileName = it
+                        validationError = null
+                    },
+                    label = { Text("模型文件名（精确匹配 basename）") },
+                    placeholder = { Text("例如 qwen_3_4b.safetensors") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "目标目录（models/$selectedSubdir）",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CATALOG_SUBDIR_OPTIONS.forEach { option ->
+                            FilterChip(
+                                selected = selectedSubdir == option.subdir,
+                                onClick = {
+                                    selectedSubdir = option.subdir
+                                    resourceType = option.resourceType
+                                },
+                                label = {
+                                    Text(ModelDirMapper.displayTypeZh(option.resourceType, option.subdir))
+                                },
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = directUrl,
+                    onValueChange = {
+                        directUrl = it
+                        validationError = null
+                    },
+                    label = { Text("直链下载 URL（可选，优先于相对路径）") },
+                    placeholder = { Text("例如 https://your-mirror.example/models/file.safetensors") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = repoPath,
+                    onValueChange = {
+                        repoPath = it
+                        validationError = null
+                    },
+                    label = { Text("相对 Hub 仓库路径（未填直链时生效）") },
+                    placeholder = { Text("例如 owner/repo/resolve/main/path/file.safetensors") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                validationError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val trimmedFile = fileName.trim()
+                    val trimmedDirect = directUrl.trim()
+                    val trimmedRepo = repoPath.trim().trimStart('/')
+                    val lowerDirect = trimmedDirect.lowercase()
+                    when {
+                        trimmedFile.isEmpty() -> {
+                            validationError = "请输入模型文件名"
+                        }
+                        trimmedDirect.isEmpty() && trimmedRepo.isEmpty() -> {
+                            validationError = "请至少填写直链 URL 或相对 Hub 仓库路径"
+                        }
+                        trimmedDirect.isNotEmpty() &&
+                            !(lowerDirect.startsWith("http://") || lowerDirect.startsWith("https://")) -> {
+                            validationError = "直链 URL 必须以 http:// 或 https:// 开头"
+                        }
+                        else -> {
+                            onSave(
+                                OpenWeightCatalogEntry(
+                                    fileName = trimmedFile,
+                                    suggestedSubdir = selectedSubdir,
+                                    resourceType = resourceType,
+                                    repoPath = trimmedRepo,
+                                    directUrl = trimmedDirect.takeIf { it.isNotEmpty() },
+                                ),
+                            )
+                        }
+                    }
+                },
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }

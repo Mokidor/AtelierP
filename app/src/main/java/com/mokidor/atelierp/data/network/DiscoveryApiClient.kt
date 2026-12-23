@@ -1,5 +1,6 @@
 package com.mokidor.atelierp.data.network
 
+import com.mokidor.atelierp.domain.comfyui.ComfyDependencyComparator
 import com.mokidor.atelierp.domain.comfyui.DiscoveryUrlBuilder
 import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
 import com.mokidor.atelierp.domain.model.AppError
@@ -28,6 +29,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -228,6 +230,129 @@ class DiscoveryApiClient(
 
         val bodyText = executeOptionalStringRequest(baseClient, request) ?: return@runNetworkCatching null
         parseResolvedModelVersion(bodyText, fallbackHash = cleanHash)
+    }
+
+    /**
+     * Searches user-configured discovery site models by filename stem via
+     * `GET {apiV1}/models?query=<stem>&nsfw=<site.nsfwEnabled>` (strictly omitting `browsingLevel`
+     * and `period`) and matches exact basename or normalized stem across `modelVersions[].files[]`.
+     */
+    suspend fun searchModelsByFilename(
+        site: DiscoverySiteConfig,
+        apiKey: String?,
+        fileName: String,
+    ): Result<List<ResolvedModelVersion>> = runNetworkCatching {
+        val rawBase = fileName.trim().replace('\\', '/').substringAfterLast('/').trim()
+        val queryStem = MetaResourceExtractor.stripModelExtension(rawBase).trim()
+        if (queryStem.isEmpty()) return@runNetworkCatching emptyList()
+
+        val normalizedBase = AtelierHttpClientFactory.normalizeBaseUrl(site.baseUrl)
+        val endpoint = "${DiscoveryUrlBuilder.apiV1BaseUrl(normalizedBase)}/models"
+        val httpUrl = endpoint.toHttpUrl().newBuilder()
+            .addQueryParameter("query", queryStem)
+            .addQueryParameter("nsfw", if (site.nsfwEnabled) "true" else "false")
+            .build()
+
+        val request = AtelierHttpClientFactory
+            .applyDiscoveryAuth(Request.Builder().url(httpUrl), apiKey)
+            .get()
+            .build()
+
+        val bodyText = executeStringRequest(baseClient, request)
+        val root = parseJsonObject(bodyText, "文件名模型搜索响应")
+        val itemsArr = root["items"] as? JsonArray ?: JsonArray(emptyList())
+
+        val targetBasename = ComfyDependencyComparator.normalizeBasename(rawBase)
+        val targetStem = ComfyDependencyComparator.normalizeStem(rawBase)
+        val targetStemKey = MetaResourceExtractor.normalizeStemKey(rawBase)
+
+        data class RankedMatch(
+            val rank: Int,
+            val primary: Boolean,
+            val resolved: ResolvedModelVersion,
+        )
+
+        val candidates = mutableListOf<RankedMatch>()
+
+        for (itemElem in itemsArr) {
+            val modelObj = itemElem as? JsonObject ?: continue
+            val modelName = modelObj.stringField("name")
+            val rawModelType = modelObj.stringField("type")
+            val normalizedType = MetaResourceExtractor.normalizeResourceType(rawModelType)
+            val suggestedSubdir = normalizedType
+                .takeIf { it.isNotBlank() }
+                ?.let(ModelDirMapper::defaultDirForModelType)
+                .orEmpty()
+
+            val versionsArr = modelObj["modelVersions"] as? JsonArray ?: continue
+            for (vElem in versionsArr) {
+                val vObj = vElem as? JsonObject ?: continue
+                val versionId = vObj.rawPrimitiveField("id")
+                val versionName = vObj.stringField("name")
+                val baseModel = vObj.stringField("baseModel")
+                val versionDownloadUrl = vObj.stringField("downloadUrl")
+                val trainedWords = (vObj["trainedWords"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    .orEmpty()
+
+                val filesArr = vObj["files"] as? JsonArray ?: continue
+                for (fElem in filesArr) {
+                    val fObj = fElem as? JsonObject ?: continue
+                    val fName = fObj.stringField("name")
+                    val fUrl = fObj.stringField("downloadUrl").ifBlank { versionDownloadUrl }
+                    if (fName.isBlank() || fUrl.isBlank()) continue
+
+                    val fBasename = ComfyDependencyComparator.normalizeBasename(fName)
+                    val fStem = ComfyDependencyComparator.normalizeStem(fName)
+                    val fStemKey = MetaResourceExtractor.normalizeStemKey(fName)
+
+                    val rank = when {
+                        targetBasename.isNotEmpty() && fBasename == targetBasename -> 0
+                        targetStem.isNotEmpty() && fStem == targetStem -> 1
+                        targetStemKey.length >= 3 && fStemKey == targetStemKey -> 2
+                        else -> continue
+                    }
+
+                    val hashesObj = fObj["hashes"] as? JsonObject
+                    val resolvedHash = hashesObj?.let { h ->
+                        h.stringField("AutoV2")
+                            .ifBlank { h.stringField("autoV2") }
+                            .ifBlank { h.stringField("SHA256") }
+                            .ifBlank { h.stringField("sha256") }
+                            .ifBlank { h.stringField("AutoV3") }
+                            .ifBlank { h.stringField("AutoV1") }
+                    }.orEmpty()
+
+                    candidates.add(
+                        RankedMatch(
+                            rank = rank,
+                            primary = fObj.booleanField("primary") ?: false,
+                            resolved = ResolvedModelVersion(
+                                modelVersionId = versionId,
+                                modelName = modelName,
+                                versionName = versionName,
+                                modelType = normalizedType,
+                                baseModel = baseModel,
+                                fileName = fName,
+                                downloadUrl = fUrl,
+                                sha256OrAutoV2Hash = resolvedHash,
+                                suggestedSubdir = suggestedSubdir,
+                                trainedWords = trainedWords,
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+
+        val seenKeys = LinkedHashSet<String>()
+        candidates
+            .sortedWith(compareBy<RankedMatch>({ it.rank }, { if (it.primary) 0 else 1 }))
+            .map { it.resolved }
+            .filter { resolved ->
+                val dedupKey = "${resolved.modelVersionId}|${resolved.fileName.lowercase()}|${resolved.downloadUrl}"
+                seenKeys.add(dedupKey)
+            }
     }
 
     suspend fun downloadWorkflowJson(

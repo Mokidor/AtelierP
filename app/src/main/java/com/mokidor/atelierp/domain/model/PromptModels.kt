@@ -19,6 +19,7 @@ data class PromptResource(
     val hash: String? = null,
     val downloadUrl: String? = null,
     val suggestedSubdir: String? = null,
+    val resolutionTier: Int? = null,
 )
 
 @Serializable
@@ -46,6 +47,8 @@ data class PromptEntry(
     val workflowUiJson: String? = null,
     val resources: List<PromptResource> = emptyList(),
     val isNsfw: Boolean = false,
+    val canonicalSourceKey: String? = null,
+    val workflowFingerprint: String? = null,
 )
 
 @Serializable
@@ -72,6 +75,8 @@ data class PromptSummary(
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
     val isNsfw: Boolean = false,
+    val canonicalSourceKey: String? = null,
+    val workflowFingerprint: String? = null,
 )
 
 @Serializable
@@ -143,6 +148,8 @@ fun PromptEntry.toSummary(): PromptSummary = PromptSummary(
     createdAt = createdAt,
     updatedAt = updatedAt,
     isNsfw = isNsfw,
+    canonicalSourceKey = canonicalSourceKey,
+    workflowFingerprint = workflowFingerprint,
 )
 
 fun PromptWithImages.toSummaryWithImages(): PromptSummaryWithImages = PromptSummaryWithImages(

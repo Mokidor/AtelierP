@@ -26,7 +26,6 @@ object MetaResourceExtractor {
     private val loraIndexNameRegex = Regex("""^lora_(\d+)\s+model\s+name$""", RegexOption.IGNORE_CASE)
     private val loraIndexStrengthRegex = Regex("""^lora_(\d+)\s+strength\s+model$""", RegexOption.IGNORE_CASE)
     private val loraIndexHashRegex = Regex("""^lora_(\d+)\s+model\s+hash$""", RegexOption.IGNORE_CASE)
-    private val powerLoraKeyRegex = Regex("""^lora_(\d+)$""", RegexOption.IGNORE_CASE)
     private val inlineLoraRegex = Regex(
         pattern = """<(?:lora|lyco):([^:>]+)(?::(-?\d+(?:\.\d+)?))?(?::(-?\d+(?:\.\d+)?))?>""",
         option = RegexOption.IGNORE_CASE,
@@ -68,12 +67,9 @@ object MetaResourceExtractor {
         // Source 5: hashes
         extractFromHashesObject(meta, target = candidates)
 
-        // Source 6: comfy / workflowApiJson nodes
-        val apiGraph = extractedWorkflow?.apiGraphObject
-            ?: ComfyMetaExtractor.extractFromMeta(meta).apiGraphObject
-        if (apiGraph != null) {
-            candidates.addAll(extractFromComfyApiGraph(apiGraph))
-        }
+        // Source 6: comfy / workflowApiJson + workflowUiJson (all 8 dependency categories + UI properties.models)
+        val resolvedWorkflow = extractedWorkflow ?: ComfyMetaExtractor.extractFromMeta(meta)
+        val workflowResources = WorkflowDependencyExtractor.extract(resolvedWorkflow)
 
         // Source 7: positive prompt inline <lora:name:weight> / <lyco:name:weight>
         val promptText = rawPositivePrompt ?: meta.stringField("prompt")
@@ -81,113 +77,17 @@ object MetaResourceExtractor {
             candidates.addAll(extractFromInlinePromptTags(promptText))
         }
 
-        return mergeResources(candidates)
+        return WorkflowDependencyExtractor.mergeWithExternalResources(
+            externalResources = candidates,
+            workflowResources = workflowResources,
+        )
     }
 
     /**
      * Source 6 standalone extractor for ComfyUI API prompt graphs (e.g. PNG `prompt` chunks).
      */
-    fun extractFromComfyApiGraph(apiGraph: JsonObject): List<PromptResource> {
-        val candidates = mutableListOf<PromptResource>()
-        val sortedEntries = apiGraph.entries.sortedWith(
-            compareBy<Map.Entry<String, kotlinx.serialization.json.JsonElement>>(
-                { it.key.toLongOrNull() ?: Long.MAX_VALUE },
-                { it.key },
-            ),
-        )
-
-        for ((_, elem) in sortedEntries) {
-            val node = elem as? JsonObject ?: continue
-            val classType = node.stringField("class_type")
-            val inputs = node["inputs"] as? JsonObject ?: continue
-
-            when (classType) {
-                "LoraLoader", "LoraLoaderModelOnly" -> {
-                    val rawFile = inputs.stringField("lora_name")
-                    if (isValidModelName(rawFile)) {
-                        val weight = inputs.floatField("strength_model") ?: 1.0f
-                        candidates.add(
-                            buildResource(
-                                rawName = rawFile,
-                                rawFileName = rawFile,
-                                rawType = "LORA",
-                                weight = weight,
-                            ),
-                        )
-                    }
-                }
-                "UNETLoader", "DiffusionModelLoader", "UnetLoaderGGUF" -> {
-                    val rawFile = inputs.stringField("unet_name")
-                    if (isValidModelName(rawFile)) {
-                        candidates.add(
-                            buildResource(
-                                rawName = rawFile,
-                                rawFileName = rawFile,
-                                rawType = "DiffusionModel",
-                            ),
-                        )
-                    }
-                }
-                "CheckpointLoaderSimple", "CheckpointLoader", "CheckpointLoaderNF4" -> {
-                    val rawFile = inputs.stringField("ckpt_name")
-                    if (isValidModelName(rawFile)) {
-                        candidates.add(
-                            buildResource(
-                                rawName = rawFile,
-                                rawFileName = rawFile,
-                                rawType = "Checkpoint",
-                            ),
-                        )
-                    }
-                }
-                "VAELoader" -> {
-                    val rawFile = inputs.stringField("vae_name")
-                    if (isValidModelName(rawFile)) {
-                        candidates.add(
-                            buildResource(
-                                rawName = rawFile,
-                                rawFileName = rawFile,
-                                rawType = "VAE",
-                            ),
-                        )
-                    }
-                }
-                "ControlNetLoader" -> {
-                    val rawFile = inputs.stringField("control_net_name")
-                    if (isValidModelName(rawFile)) {
-                        candidates.add(
-                            buildResource(
-                                rawName = rawFile,
-                                rawFileName = rawFile,
-                                rawType = "ControlNet",
-                            ),
-                        )
-                    }
-                }
-                "UpscaleModelLoader" -> {
-                    val rawFile = inputs.stringField("model_name")
-                    if (isValidModelName(rawFile)) {
-                        candidates.add(
-                            buildResource(
-                                rawName = rawFile,
-                                rawFileName = rawFile,
-                                rawType = "Upscaler",
-                            ),
-                        )
-                    }
-                }
-                else -> {
-                    if (classType.contains("Power Lora Loader", ignoreCase = true) ||
-                        (classType.contains("Lora", ignoreCase = true) && inputs.keys.any { powerLoraKeyRegex.matches(it) })
-                    ) {
-                        extractPowerLoraNode(inputs, candidates)
-                    }
-                }
-            }
-        }
-
-        return mergeResources(candidates)
-    }
+    fun extractFromComfyApiGraph(apiGraph: JsonObject): List<PromptResource> =
+        WorkflowDependencyExtractor.extractFromApiGraph(apiGraph)
 
     /**
      * Source 7 standalone extractor for `<lora:name:weight>` and `<lyco:name:weight>` prompt tags.
@@ -224,8 +124,9 @@ object MetaResourceExtractor {
             "vae", "vaes" -> "VAE"
             "controlnet", "controlnets", "t2iadapter" -> "ControlNet"
             "embed", "embedding", "embeddings", "textualinversion", "ti" -> "TextualInversion"
-            "upscaler", "upscalers", "upscale", "esrgan" -> "Upscaler"
-            "textencoder", "clip" -> "TextEncoder"
+            "upscaler", "upscalers", "upscale", "upscalemodel", "upscalemodels", "esrgan" -> "Upscaler"
+            "clipvision", "clipvisions", "sigclip" -> "CLIPVision"
+            "textencoder", "textencoders", "clip", "clips", "t5", "umt5" -> "TextEncoder"
             else -> rawType.trim()
         }
     }
@@ -465,36 +366,6 @@ object MetaResourceExtractor {
         }
     }
 
-    private fun extractPowerLoraNode(
-        inputs: JsonObject,
-        target: MutableList<PromptResource>,
-    ) {
-        val entries = inputs.entries
-            .mapNotNull { (key, value) ->
-                val idx = powerLoraKeyRegex.matchEntire(key)?.groupValues?.get(1)?.toIntOrNull()
-                    ?: return@mapNotNull null
-                val obj = value as? JsonObject ?: return@mapNotNull null
-                idx to obj
-            }
-            .sortedBy { it.first }
-
-        for ((_, obj) in entries) {
-            val enabled = (obj["on"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull() ?: true
-            if (!enabled) continue
-            val loraFile = obj.stringField("lora")
-            if (!isValidModelName(loraFile)) continue
-            val weight = obj.floatField("strength") ?: 1.0f
-            target.add(
-                buildResource(
-                    rawName = loraFile,
-                    rawFileName = loraFile,
-                    rawType = "LORA",
-                    weight = weight,
-                ),
-            )
-        }
-    }
-
     private fun buildResource(
         rawName: String,
         rawFileName: String,
@@ -512,10 +383,15 @@ object MetaResourceExtractor {
     }
 
     private fun ensureSuggestedSubdir(resource: PromptResource): PromptResource {
-        val normalizedType = normalizeResourceType(resource.type)
-        val subdir = resource.suggestedSubdir?.takeIf { it.isNotBlank() }
+        val rawSubdir = resource.suggestedSubdir?.takeIf { it.isNotBlank() }
+        val normalizedSubdir = rawSubdir?.let { ModelDirMapper.normalizeSubdir(it) ?: it.trim() }
+        var normalizedType = normalizeResourceType(resource.type)
+        if (normalizedSubdir == "diffusion_models" && (normalizedType.isBlank() || normalizedType == "Checkpoint")) {
+            normalizedType = "DiffusionModel"
+        }
+        val finalSubdir = normalizedSubdir
             ?: normalizedType.takeIf { it.isNotBlank() }?.let(ModelDirMapper::defaultDirForModelType)
-        return resource.copy(type = normalizedType, suggestedSubdir = subdir)
+        return resource.copy(type = normalizedType, suggestedSubdir = finalSubdir)
     }
 
     private fun isSameResource(a: PromptResource, b: PromptResource): Boolean {
@@ -531,7 +407,7 @@ object MetaResourceExtractor {
             return typesCompatible(a.type, b.type, allowBaseModelCrossMatch = true)
         }
 
-        if (!typesCompatible(a.type, b.type, allowBaseModelCrossMatch = false)) {
+        if (!typesCompatible(a.type, b.type, allowBaseModelCrossMatch = true)) {
             return false
         }
 
@@ -541,8 +417,13 @@ object MetaResourceExtractor {
     }
 
     private fun combineResources(existing: PromptResource, incoming: PromptResource): PromptResource {
+        val isDiffusion = existing.type == "DiffusionModel" ||
+            incoming.type == "DiffusionModel" ||
+            existing.suggestedSubdir == "diffusion_models" ||
+            incoming.suggestedSubdir == "diffusion_models"
+
         val mergedType = when {
-            existing.type == "DiffusionModel" || incoming.type == "DiffusionModel" -> "DiffusionModel"
+            isDiffusion -> "DiffusionModel"
             existing.type.isNotBlank() -> existing.type
             else -> incoming.type
         }
@@ -552,11 +433,12 @@ object MetaResourceExtractor {
         val mergedVersionId = existing.modelVersionId?.takeIf { it.isNotBlank() }
             ?: incoming.modelVersionId?.takeIf { it.isNotBlank() }
         val mergedHash = chooseBetterHash(existing.hash, incoming.hash)
-        val mergedDownloadUrl = existing.downloadUrl?.takeIf { it.isNotBlank() }
-            ?: incoming.downloadUrl?.takeIf { it.isNotBlank() }
-        val mergedSubdir = mergedType.takeIf { it.isNotBlank() }?.let(ModelDirMapper::defaultDirForModelType)
-            ?: existing.suggestedSubdir
-            ?: incoming.suggestedSubdir
+        val (mergedDownloadUrl, mergedResolutionTier) = chooseBetterDownloadUrlAndTier(existing, incoming)
+        val mergedSubdir = when {
+            isDiffusion -> "diffusion_models"
+            mergedType.isNotBlank() -> ModelDirMapper.defaultDirForModelType(mergedType)
+            else -> existing.suggestedSubdir ?: incoming.suggestedSubdir
+        }
 
         return PromptResource(
             name = mergedName,
@@ -567,7 +449,30 @@ object MetaResourceExtractor {
             hash = mergedHash,
             downloadUrl = mergedDownloadUrl,
             suggestedSubdir = mergedSubdir,
+            resolutionTier = mergedResolutionTier,
         )
+    }
+
+    private fun chooseBetterDownloadUrlAndTier(
+        existing: PromptResource,
+        incoming: PromptResource,
+    ): Pair<String?, Int?> {
+        val eUrl = existing.downloadUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val iUrl = incoming.downloadUrl?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            eUrl == null && iUrl == null -> null to (existing.resolutionTier ?: incoming.resolutionTier)
+            eUrl != null && iUrl == null -> eUrl to existing.resolutionTier
+            eUrl == null && iUrl != null -> iUrl to incoming.resolutionTier
+            else -> {
+                val eTier = existing.resolutionTier
+                val iTier = incoming.resolutionTier
+                if (iTier != null && (eTier == null || iTier < eTier)) {
+                    iUrl to iTier
+                } else {
+                    eUrl to eTier
+                }
+            }
+        }
     }
 
     private fun chooseBetterName(existing: String, incoming: String): String {

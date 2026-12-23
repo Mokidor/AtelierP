@@ -49,9 +49,14 @@ object ModelDirMapper {
             dirAliases = listOf("upscale_models", "upscalers", "upscale", "esrgan"),
         ),
         DirRule(
+            canonicalDir = "clip_vision",
+            typeKeywords = setOf("clipvision", "clipvisions", "sigclip", "visionencoder"),
+            dirAliases = listOf("clip_vision", "clipvision", "clip_visions"),
+        ),
+        DirRule(
             canonicalDir = "text_encoders",
-            typeKeywords = setOf("textencoder", "textencoders", "clip", "t5", "encoder"),
-            dirAliases = listOf("text_encoders", "clip", "clips"),
+            typeKeywords = setOf("textencoder", "textencoders", "clip", "clips", "t5", "umt5", "encoder"),
+            dirAliases = listOf("text_encoders", "text_encoder", "clip", "clips"),
         ),
         DirRule(
             canonicalDir = "hypernetworks",
@@ -69,6 +74,39 @@ object ModelDirMapper {
     }
 
     /**
+     * Normalizes a raw directory or model-type hint (including paths such as `models/text_encoders`
+     * or aliases such as `clip` / `unet`) into a canonical ComfyUI `models/<subdir>` name,
+     * or returns `null` if [rawDirOrType] does not match a known category.
+     */
+    fun normalizeSubdir(rawDirOrType: String): String? {
+        val trimmed = rawDirOrType.trim().trimEnd('/', '\\')
+        if (trimmed.isEmpty()) return null
+        val leaf = trimmed.substringAfterLast('/').substringAfterLast('\\')
+        return findRule(leaf)?.canonicalDir ?: findRule(trimmed)?.canonicalDir
+    }
+
+    /**
+     * Returns the standardized Chinese UI badge for a dependency's [type] and/or [suggestedSubdir].
+     */
+    fun displayTypeZh(type: String, suggestedSubdir: String? = null): String {
+        val canonicalDir = suggestedSubdir?.takeIf { it.isNotBlank() }?.let(::normalizeSubdir)
+            ?: normalizeSubdir(type)
+        return when (canonicalDir) {
+            "checkpoints" -> "底模"
+            "diffusion_models" -> "扩散模型"
+            "text_encoders" -> "文本编码器"
+            "vae" -> "VAE"
+            "loras" -> "LoRA"
+            "controlnet" -> "ControlNet"
+            "upscale_models" -> "放大模型"
+            "clip_vision" -> "CLIP Vision"
+            "embeddings" -> "Embedding"
+            "hypernetworks" -> "Hypernetwork"
+            else -> type.trim().ifBlank { "模型" }
+        }
+    }
+
+    /**
      * Resolves the best target directory for [modelType], preferring a fuzzy match inside
      * [availableDirs] (from the server's Colab Downloader capability) and falling back to
      * [defaultDirForModelType].
@@ -82,7 +120,7 @@ object ModelDirMapper {
         val fallback = rule?.canonicalDir ?: "checkpoints"
 
         if (availableDirs.isEmpty()) return fallback
-        return matchAvailableDir(aliases, availableDirs) ?: fallback
+        return matchAvailableDir(aliases, availableDirs, expectedCanonicalDir = rule?.canonicalDir) ?: fallback
     }
 
     /**
@@ -94,10 +132,14 @@ object ModelDirMapper {
     ): String? {
         if (availableDirs.isEmpty()) return null
         val rule = findRule(modelType) ?: return null
-        return matchAvailableDir(rule.dirAliases, availableDirs)
+        return matchAvailableDir(rule.dirAliases, availableDirs, expectedCanonicalDir = rule.canonicalDir)
     }
 
-    private fun matchAvailableDir(aliases: List<String>, availableDirs: List<String>): String? {
+    private fun matchAvailableDir(
+        aliases: List<String>,
+        availableDirs: List<String>,
+        expectedCanonicalDir: String? = null,
+    ): String? {
         val cleanDirs = availableDirs.filter { it.isNotBlank() }
         if (cleanDirs.isEmpty()) return null
 
@@ -121,14 +163,19 @@ object ModelDirMapper {
             }?.let { return it }
         }
 
-        // Pass 3: substring containment on normalized leaf.
+        // Pass 3: substring containment on normalized leaf (never hijacking a dir owned by another canonical category).
         for (alias in aliases) {
             val aliasNorm = normalizeToken(alias)
             if (aliasNorm.length < 3) continue
             cleanDirs.firstOrNull { dir ->
-                val leafNorm = normalizeToken(
-                    dir.trim().trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\'),
-                )
+                val leaf = dir.trim().trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                val leafNorm = normalizeToken(leaf)
+                if (expectedCanonicalDir != null) {
+                    val exactOwner = rules.firstOrNull { leafNorm in it.typeKeywords }?.canonicalDir
+                    if (exactOwner != null && exactOwner != expectedCanonicalDir) {
+                        return@firstOrNull false
+                    }
+                }
                 leafNorm.contains(aliasNorm) || aliasNorm.contains(leafNorm)
             }?.let { return it }
         }
@@ -137,7 +184,15 @@ object ModelDirMapper {
     }
 
     private fun findRule(modelType: String): DirRule? {
-        val norm = normalizeToken(modelType)
+        val trimmed = modelType.trim().trimEnd('/', '\\')
+        if (trimmed.isEmpty()) return null
+        val leaf = trimmed.substringAfterLast('/').substringAfterLast('\\')
+        val normLeaf = normalizeToken(leaf)
+        if (normLeaf.isNotEmpty()) {
+            rules.firstOrNull { normLeaf in it.typeKeywords }?.let { return it }
+        }
+
+        val norm = normalizeToken(trimmed)
         if (norm.isEmpty()) return null
 
         // Exact keyword match first

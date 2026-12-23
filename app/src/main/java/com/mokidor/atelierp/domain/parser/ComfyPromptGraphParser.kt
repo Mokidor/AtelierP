@@ -661,6 +661,12 @@ object ComfyPromptGraphParser {
             if (textEncodes.size > 1) negativePrompt = textEncodes[1]
         }
 
+        val uiWorkflowResources = WorkflowDependencyExtractor.extractFromUiGraph(root)
+        val mergedUiResources = WorkflowDependencyExtractor.mergeWithExternalResources(
+            externalResources = resources,
+            workflowResources = uiWorkflowResources,
+        )
+
         val parsed = ParsedMetadata(
             positivePrompt = positivePrompt.trim(),
             negativePrompt = negativePrompt.trim(),
@@ -674,7 +680,7 @@ object ComfyPromptGraphParser {
             width = width,
             height = height,
             rawFormat = "comfyui_workflow",
-            resources = MetaResourceExtractor.mergeResources(resources),
+            resources = mergedUiResources,
             workflowUiJson = root.toString(),
             workflowNodeCount = nodesArray.size,
         )

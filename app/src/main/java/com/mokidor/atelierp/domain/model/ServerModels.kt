@@ -63,6 +63,10 @@ data class ServerResources(
     val samplers: List<String> = emptyList(),
     val schedulers: List<String> = emptyList(),
     val clipTypes: List<String> = emptyList(),
+    val controlnets: List<String> = emptyList(),
+    val upscaleModels: List<String> = emptyList(),
+    val clipVisions: List<String> = emptyList(),
+    val embeddings: List<String> = emptyList(),
 )
 
 @Serializable

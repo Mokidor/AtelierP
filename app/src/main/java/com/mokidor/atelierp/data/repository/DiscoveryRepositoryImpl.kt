@@ -110,6 +110,16 @@ class DiscoveryRepositoryImpl(
             hash = hash,
         )
 
+    override suspend fun searchModelsByFilename(
+        site: DiscoverySiteConfig,
+        fileName: String,
+    ): Result<List<ResolvedModelVersion>> =
+        apiClient.searchModelsByFilename(
+            site = site,
+            apiKey = resolveApiKey(site),
+            fileName = fileName,
+        )
+
     override suspend fun enrichResources(
         site: DiscoverySiteConfig,
         resources: List<PromptResource>,

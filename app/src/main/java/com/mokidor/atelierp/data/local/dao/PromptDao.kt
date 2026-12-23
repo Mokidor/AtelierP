@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
+import com.mokidor.atelierp.data.local.entity.PromptDedupIndexEntity
 import com.mokidor.atelierp.data.local.entity.PromptEntity
 import com.mokidor.atelierp.data.local.entity.PromptImageEntity
 import com.mokidor.atelierp.data.local.entity.PromptSummaryWithImagesRelation
@@ -47,12 +48,23 @@ interface PromptDao {
             resourceCount,
             createdAt,
             updatedAt,
-            isNsfw
+            isNsfw,
+            canonicalSourceKey,
+            workflowFingerprint
         FROM prompts
         ORDER BY updatedAt DESC, createdAt DESC
         """,
     )
     fun observePromptSummariesWithImages(): Flow<List<PromptSummaryWithImagesRelation>>
+
+    @Query(
+        """
+        SELECT id, title, canonicalSourceKey, sourceUrl, workflowFingerprint
+        FROM prompts
+        ORDER BY updatedAt DESC, createdAt DESC
+        """,
+    )
+    fun observePromptDedupIndex(): Flow<List<PromptDedupIndexEntity>>
 
     @Transaction
     @Query("SELECT * FROM prompts ORDER BY updatedAt DESC, createdAt DESC")
@@ -72,6 +84,24 @@ interface PromptDao {
     @Query("SELECT * FROM prompts WHERE id = :promptId LIMIT 1")
     suspend fun getPromptById(promptId: String): PromptEntity?
 
+    @Query(
+        """
+        SELECT * FROM prompts
+        WHERE canonicalSourceKey = :canonicalSourceKey COLLATE NOCASE
+        ORDER BY updatedAt DESC, createdAt DESC
+        """,
+    )
+    suspend fun findByCanonicalSourceKey(canonicalSourceKey: String): List<PromptEntity>
+
+    @Query(
+        """
+        SELECT * FROM prompts
+        WHERE workflowFingerprint = :workflowFingerprint COLLATE NOCASE
+        ORDER BY updatedAt DESC, createdAt DESC
+        """,
+    )
+    suspend fun findByWorkflowFingerprint(workflowFingerprint: String): List<PromptEntity>
+
     @Query("SELECT tags FROM prompts WHERE tags != '' AND tags != '[]'")
     fun observeAllTagJsonRows(): Flow<List<String>>
 
@@ -84,6 +114,22 @@ interface PromptDao {
     @Query("DELETE FROM prompts WHERE id = :promptId")
     suspend fun deletePrompt(promptId: String)
 
+    @Query("DELETE FROM prompts WHERE id IN (:ids)")
+    suspend fun deletePromptsByIdsChunk(ids: List<String>)
+
+    @Transaction
+    suspend fun deletePromptsByIds(ids: List<String>) {
+        val distinctIds = ids.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        if (distinctIds.isEmpty()) return
+        distinctIds.chunked(SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
+            deletePromptsByIdsChunk(chunk)
+        }
+    }
+
     @Query("UPDATE prompts SET coverImageId = :coverImageId, updatedAt = :updatedAt WHERE id = :promptId")
     suspend fun updateCoverImage(promptId: String, coverImageId: String?, updatedAt: Long)
 
@@ -95,6 +141,7 @@ interface PromptDao {
         UPDATE prompts
         SET workflowApiJson = :workflowApiJson,
             workflowUiJson = :workflowUiJson,
+            workflowFingerprint = :workflowFingerprint,
             resourcesJson = COALESCE(:resourcesJson, resourcesJson),
             resourceCount = COALESCE(:resourceCount, resourceCount),
             updatedAt = :updatedAt
@@ -105,8 +152,27 @@ interface PromptDao {
         promptId: String,
         workflowApiJson: String?,
         workflowUiJson: String?,
+        workflowFingerprint: String?,
         resourcesJson: String?,
         resourceCount: Int?,
+        updatedAt: Long,
+    )
+
+    @Query(
+        """
+        UPDATE prompts
+        SET workflowApiJson = NULL,
+            workflowUiJson = NULL,
+            workflowFingerprint = NULL,
+            resourcesJson = CASE WHEN :clearResources = 1 THEN '[]' ELSE resourcesJson END,
+            resourceCount = CASE WHEN :clearResources = 1 THEN 0 ELSE resourceCount END,
+            updatedAt = :updatedAt
+        WHERE id = :promptId
+        """,
+    )
+    suspend fun clearWorkflow(
+        promptId: String,
+        clearResources: Boolean,
         updatedAt: Long,
     )
 
@@ -121,6 +187,22 @@ interface PromptDao {
 
     @Query("SELECT * FROM prompt_images WHERE promptId = :promptId ORDER BY createdAt ASC, id ASC")
     suspend fun getImagesForPrompt(promptId: String): List<PromptImageEntity>
+
+    @Query("SELECT * FROM prompt_images WHERE promptId IN (:promptIds) ORDER BY createdAt ASC, id ASC")
+    suspend fun getImagesForPromptsChunk(promptIds: List<String>): List<PromptImageEntity>
+
+    @Transaction
+    suspend fun getImagesForPrompts(promptIds: List<String>): List<PromptImageEntity> {
+        val distinctIds = promptIds.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        if (distinctIds.isEmpty()) return emptyList()
+        return distinctIds.chunked(SQLITE_BIND_CHUNK_SIZE).flatMap { chunk ->
+            getImagesForPromptsChunk(chunk)
+        }
+    }
 
     @Query("SELECT * FROM prompt_images WHERE sourceRef = :sourceRef LIMIT 1")
     suspend fun findImageBySourceRef(sourceRef: String): PromptImageEntity?
@@ -148,5 +230,9 @@ interface PromptDao {
             markImageAsCover(promptId, imageId)
         }
         updateCoverImage(promptId, imageId, updatedAt)
+    }
+
+    companion object {
+        private const val SQLITE_BIND_CHUNK_SIZE = 500
     }
 }
