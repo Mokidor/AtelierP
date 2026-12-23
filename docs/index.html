@@ -3,488 +3,1033 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AtelierP — 原生安卓 AI 提示词图库与 ComfyUI 移动工作台</title>
-  <meta name="description" content="AtelierP v1.1.0 是一款原生 Kotlin + Jetpack Compose + Material 3 安卓应用：集离线 AI 提示词图库、全量 8 大类 ComfyUI 工作流依赖自动同步、全链路防重与精细化删除、可配置多站点发现榜及智能代理/国内 CDN 自动更新于一体，坚持零硬编码域名与本地加密凭据存储。" />
+  <title>AtelierP · 词画集 — 原生安卓 AI 提示词画室与 ComfyUI 工作台</title>
+  <meta
+    name="description"
+    content="AtelierP（词画集）是一款离线优先的原生 Kotlin + Jetpack Compose 安卓 AI 绘画提示词图库、5 模式 ComfyUI 移动工作台、8 类工作流依赖自动同步与可配置动态发现客户端，坚持零硬编码域名与本地 Keystore 加密存储。"
+  />
+  <meta property="og:title" content="AtelierP · 词画集 — 原生安卓 AI 提示词画室与 ComfyUI 工作台" />
+  <meta
+    property="og:description"
+    content="离线优先提示词图库、8 类 ComfyUI 依赖自动补齐、5 模式生图工作台、动态发现榜与代理/国内 CDN 智能自动更新。"
+  />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://mokidor.github.io/AtelierP/" />
+  <link rel="canonical" href="https://mokidor.github.io/AtelierP/" />
+  <link rel="icon" type="image/png" sizes="64x64" href="favicon-64.png" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
   <script>
     (function () {
       try {
         var saved = localStorage.getItem("atelierp-theme");
         var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
-      } catch (e) {
-        document.documentElement.setAttribute("data-theme", "light");
+        var isDark = saved === "dark" || (!saved && prefersDark);
+        document.documentElement.classList.toggle("dark", isDark);
+      } catch (_) {
+        // Fallback to light mode if storage is unavailable
       }
     })();
   </script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand" href="#top">
-        <img class="brand-mark" src="favicon.svg" alt="AtelierP Icon" width="34" height="34" />
-        <span>AtelierP</span>
-      </a>
+  <a class="skip-link" href="#main-content">跳至主要内容</a>
 
-      <nav class="nav-links" aria-label="主导航">
-        <a href="#download">下载 APK</a>
-        <a href="#features">核心模块</a>
-        <a href="#architecture">架构与技术栈</a>
-        <a href="#abi">打包矩阵</a>
-        <a href="#quickstart">快速上手</a>
-        <a href="#license">开源协议</a>
-      </nav>
-
-      <div class="header-actions">
-        <button id="theme-toggle" class="icon-btn" type="button" aria-label="切换主题">
-          <span id="theme-toggle-label">深色</span>
-        </button>
-        <a class="icon-btn" href="https://github.com/Mokidor/AtelierP" target="_blank" rel="noopener noreferrer">
-          GitHub
+  <!-- 1. Sticky Frosted-Glass Header -->
+  <header id="site-nav" class="site-nav">
+    <div class="container-outer site-nav-inner">
+      <div class="nav-left">
+        <a class="nav-brand" href="#top" aria-label="AtelierP 首页">
+          <span class="nav-brand-icon" aria-hidden="true">
+            <img class="theme-icon-light" src="icon-512.png" alt="" width="32" height="32" />
+            <img class="theme-icon-dark" src="icon-dark-512.png" alt="" width="32" height="32" />
+          </span>
+          <span class="nav-brand-name">AtelierP</span>
         </a>
+
+        <button
+          id="nav-search-btn"
+          class="nav-search-btn"
+          type="button"
+          aria-label="搜索功能与文档"
+          aria-haspopup="dialog"
+          aria-controls="search-modal"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <span class="nav-search-label">搜索功能与文档</span>
+          <kbd id="search-shortcut-kbd" class="nav-search-kbd">Ctrl K</kbd>
+        </button>
+      </div>
+
+      <div class="nav-right">
+        <nav class="nav-links" aria-label="主导航">
+          <a href="#downloads" data-nav-section="downloads">快速下载</a>
+          <a href="#showcase" data-nav-section="showcase">核心展示</a>
+          <a href="#guide" data-nav-section="guide">架构指南</a>
+          <a href="#faq" data-nav-section="faq">常见问题</a>
+        </nav>
+
+        <span class="nav-divider" aria-hidden="true"></span>
+
+        <button
+          id="theme-switch"
+          class="theme-switch"
+          type="button"
+          role="switch"
+          aria-checked="false"
+          aria-label="切换深浅色主题"
+        >
+          <span class="theme-switch-thumb" aria-hidden="true">
+            <svg class="theme-switch-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+            </svg>
+            <svg class="theme-switch-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </span>
+        </button>
+
+        <span class="nav-divider" aria-hidden="true"></span>
+
+        <a
+          class="nav-icon-link"
+          href="https://github.com/Mokidor/AtelierP"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="访问 GitHub 仓库"
+          title="GitHub"
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+          </svg>
+        </a>
+      </div>
+
+      <div class="nav-mobile-actions">
+        <button
+          id="mobile-search-btn"
+          class="nav-icon-btn"
+          type="button"
+          aria-label="打开搜索"
+          aria-haspopup="dialog"
+          aria-controls="search-modal"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+        </button>
+
+        <button
+          id="mobile-menu-btn"
+          class="nav-icon-btn"
+          type="button"
+          aria-label="展开导航菜单"
+          aria-expanded="false"
+          aria-controls="mobile-drawer"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
+        </button>
       </div>
     </div>
   </header>
 
-  <main id="top">
-    <!-- Hero -->
-    <section class="hero">
+  <!-- Mobile Navigation Drawer -->
+  <div id="mobile-drawer" class="mobile-drawer" aria-hidden="true">
+    <nav class="mobile-drawer-links" aria-label="移动端导航">
+      <a href="#downloads" data-drawer-link>快速下载</a>
+      <a href="#showcase" data-drawer-link>核心展示</a>
+      <a href="#guide" data-drawer-link>架构指南</a>
+      <a href="#faq" data-drawer-link>常见问题</a>
+    </nav>
+
+    <div class="mobile-drawer-row">
+      <span>深浅色外观</span>
+      <button
+        id="mobile-theme-switch"
+        class="theme-switch"
+        type="button"
+        role="switch"
+        aria-checked="false"
+        aria-label="切换深浅色主题"
+      >
+        <span class="theme-switch-thumb" aria-hidden="true">
+          <svg class="theme-switch-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+          </svg>
+          <svg class="theme-switch-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </span>
+      </button>
+    </div>
+
+    <a
+      class="mobile-drawer-gh"
+      href="https://github.com/Mokidor/AtelierP"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      访问 GitHub 仓库 →
+    </a>
+  </div>
+
+  <main id="main-content">
+    <div id="top"></div>
+
+    <!-- 2. Hero Section -->
+    <section class="hero" aria-labelledby="hero-heading">
       <div class="container hero-grid">
-        <div>
-          <div class="eyebrow">
-            <span class="eyebrow-dot" aria-hidden="true"></span>
-            v1.1.0 · Native Android · Kotlin + Jetpack Compose + Material 3
-          </div>
-          <h1>把 AI 绘画提示词图库与 ComfyUI 工作台装进口袋</h1>
-          <p class="hero-subtitle-en">Offline-First Prompt Atelier, 5-Mode ComfyUI Studio, 8-Category Dependency Sync &amp; Smart Auto-Updater</p>
-          <p class="hero-desc">
-            AtelierP 是专为移动创作打造的原生安卓客户端：支持 8 大类 ComfyUI 工作流依赖自动提取与四级直链同步、全链路防重复校验与精细化删除管理、五种主流生图工作流后台续跑，以及自动识别代理/VPN 直连或切换国内 CDN 加速的应用内原生更新。源码零硬编码任何外部发现站/私有服务器域名与 API Key，所有凭据仅在本机加密保存。
+        <div class="hero-copy">
+          <p class="hero-eyebrow">ATELIERP · 词画集</p>
+          <h1 id="hero-heading" class="hero-title">原生提示词画室<br />与 ComfyUI 工作台</h1>
+          <p class="hero-tagline">
+            离线优先的 Kotlin + Jetpack Compose 安卓创作客户端：集成 8 类 ComfyUI 依赖自动补齐、5 模式生图工作台、动态发现榜与零硬编码安全架构。
           </p>
-          <div class="hero-cta">
-            <a id="hero-primary-download" class="btn btn-primary" href="#download">下载最新 Release APK</a>
-            <a class="btn btn-secondary" href="https://github.com/Mokidor/AtelierP" target="_blank" rel="noopener noreferrer">浏览 GitHub 源码</a>
+
+          <div class="hero-actions">
+            <a id="hero-download-cta" class="btn btn-primary" href="#downloads">
+              <span>立即下载 APK</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 5v14m0 0-5-5m5 5 5-5" />
+              </svg>
+            </a>
+            <a class="btn btn-secondary" href="#showcase">探索核心功能</a>
           </div>
-          <ul class="hero-highlights">
-            <li>Android 8.0 – 15 (API 26–35)</li>
-            <li>仅保留 ARM 架构，剔除 x86 / x86_64</li>
-            <li>零 WebView · 应用内智能自动更新</li>
-            <li>零硬编码站点与密钥 · Room v2 无损升级</li>
-          </ul>
+
+          <div class="hero-release-meta">
+            <a id="hero-release-link" class="hero-release-pill" href="#downloads">
+              <span id="hero-release-version">正在同步最新 Release…</span>
+            </a>
+            <span class="hero-release-sep" aria-hidden="true">·</span>
+            <span>Android 8.0–15</span>
+            <span class="hero-release-sep" aria-hidden="true">·</span>
+            <span>ARM-Only · Zero WebView</span>
+          </div>
         </div>
 
-        <!-- Interactive Studio Device Preview -->
-        <aside class="phone-frame" aria-label="AtelierP 界面交互预览">
-          <div class="phone-screen">
-            <div class="phone-topbar">
-              <span id="phone-screen-title" class="phone-title">提示词图库 · Library</span>
-              <span class="phone-pill">v1.1.0 · M3</span>
-            </div>
-
-            <div class="phone-body">
-              <div class="preview-panel active" data-preview-panel="library">
-                <div class="mini-card">
-                  <div class="mini-card-head">
-                    <span class="mini-card-title">水墨建筑速写 · 8 类依赖实时检测</span>
-                    <span class="mini-tag">多选批量删</span>
-                  </div>
-                  <p class="mini-prompt">architectural ink wash sketch, ivory paper texture, refined indigo linework, soft amber wash</p>
-                  <div class="mini-meta-row">
-                    <span class="mini-chip">底模 已安装</span>
-                    <span class="mini-chip">文本编码器 下载中</span>
-                    <span class="mini-chip">LoRA 缺失</span>
-                  </div>
-                </div>
-                <div class="mini-card">
-                  <div class="mini-card-head">
-                    <span class="mini-card-title">精细化管理 + 4 级防重拦截</span>
-                    <span class="mini-tag mini-tag-coral">Room v2</span>
-                  </div>
-                  <p class="mini-prompt">支持长按多选批量删、详情页仅删工作流/逐条移依赖/单图删，新建自动校验指纹并弹出 4 项冲突处理。</p>
-                  <div class="mini-meta-row">
-                    <span class="mini-chip">一键下载缺失模型</span>
-                    <span class="mini-chip">手动补链弹窗</span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="preview-panel" data-preview-panel="studio">
-                <div class="mini-card">
-                  <div class="mini-card-head">
-                    <span class="mini-card-title">顶部工作流依赖状态 · 四级解析</span>
-                    <span class="mini-tag">WebSocket 实时</span>
-                  </div>
-                  <p class="mini-prompt">自动比对 ComfyUI 全目录（底模 / 扩散模型 / 文本编码器 / VAE / LoRA / ControlNet / 放大 / CLIP Vision）。</p>
-                  <div class="mini-meta-row">
-                    <span class="mini-chip">一键同步全部缺失</span>
-                    <span class="mini-chip">WorkManager 续跑</span>
-                  </div>
-                  <div class="mini-progress-track" aria-hidden="true">
-                    <div class="mini-progress-bar"></div>
-                  </div>
-                </div>
-                <div class="mini-card">
-                  <div class="mini-card-head">
-                    <span class="mini-card-title">ComfyUI 控制台 · 工作流管理 Tab</span>
-                    <span class="mini-tag mini-tag-coral">模板指纹去重</span>
-                  </div>
-                  <p class="mini-prompt">三 Tab 管理面板：显存队列监控、远端 <code>workflows/*.json</code> 与本地模板检索删除、远程下载任务。</p>
-                </div>
-              </div>
-
-              <div class="preview-panel" data-preview-panel="discover">
-                <div class="mini-card">
-                  <div class="mini-card-head">
-                    <span class="mini-card-title">多站点发现榜 · 实时状态与快捷删</span>
-                    <span class="mini-tag">已收录 · 已导入 ComfyUI</span>
-                  </div>
-                  <p class="mini-prompt">实时显示「已收录 / 已导入 ComfyUI」徽标，支持一键快捷删、4 项重复冲突弹窗与 <code>overwrite=false</code> 云端防覆写。</p>
-                  <div class="mini-meta-row">
-                    <span class="mini-chip">8 类依赖预览</span>
-                    <span class="mini-chip">收录后自动同步</span>
-                    <span class="mini-chip">四维筛选回填</span>
-                  </div>
-                </div>
-                <div class="mini-blur-box">
-                  <span>全局 NSFW 隐藏开关 + 默认高斯模糊</span>
-                  <span class="mini-tag">隐私保护</span>
-                </div>
-              </div>
-
-              <div class="preview-panel" data-preview-panel="settings">
-                <div class="mini-card">
-                  <div class="mini-card-head">
-                    <span class="mini-card-title">应用内智能更新 · 代理/CDN 自适应</span>
-                    <span class="mini-tag">SHA-256 校验</span>
-                  </div>
-                  <p class="mini-prompt">检测到代理/VPN 直连 GitHub，无代理自动切换国内 CDN 加速与故障转移，匹配本机 ABI 并拉起原生安装器。</p>
-                  <div class="mini-meta-row">
-                    <span class="mini-chip">可自定义 CDN 前缀</span>
-                    <span class="mini-chip">开放权重目录可配置</span>
-                  </div>
-                </div>
-                <div class="mini-card">
-                  <div class="mini-card-head">
-                    <span class="mini-card-title">零硬编码安全与多鉴权</span>
-                    <span class="mini-tag mini-tag-coral">Keystore 加密</span>
-                  </div>
-                  <p class="mini-prompt">Android Keystore 加密存储全部密钥，<code>allowBackup=false</code>，备份自动脱敏并按 4 级防重去重导入。</p>
-                </div>
-              </div>
-            </div>
-
-            <div class="phone-navbar" role="tablist" aria-label="预览模块切换">
-              <button class="phone-tab active" type="button" role="tab" aria-selected="true" data-preview="library" data-title="提示词图库 · Library">图库</button>
-              <button class="phone-tab" type="button" role="tab" aria-selected="false" data-preview="studio" data-title="生图工作台 · Studio">生图</button>
-              <button class="phone-tab" type="button" role="tab" aria-selected="false" data-preview="discover" data-title="社区发现榜 · Discover">发现</button>
-              <button class="phone-tab" type="button" role="tab" aria-selected="false" data-preview="settings" data-title="更新与设置 · Settings">设置</button>
-            </div>
+        <div class="hero-visual">
+          <div class="hero-glow" aria-hidden="true"></div>
+          <div class="hero-icon-frame">
+            <img
+              class="theme-icon-light"
+              src="icon-512.png"
+              alt="AtelierP 词画集浅色开本画架应用图标"
+              width="340"
+              height="340"
+              decoding="async"
+            />
+            <img
+              class="theme-icon-dark"
+              src="icon-dark-512.png"
+              alt="AtelierP 词画集暗曜石画架应用图标"
+              width="340"
+              height="340"
+              decoding="async"
+            />
           </div>
-        </aside>
+        </div>
       </div>
     </section>
 
-    <!-- Download Section -->
-    <section id="download" class="section">
+    <!-- 3. 3-Column Hairline Portal Strip -->
+    <section class="portals" aria-label="快捷入口">
       <div class="container">
-        <div class="section-head">
-          <div class="section-kicker">Direct APK Download &amp; In-App Auto-Update</div>
-          <h2>下载签名 Release APK</h2>
-          <p>页面自动拉取 GitHub 最新正式版资产。所有安装包仅包含 ARM 架构库，附带 <code>SHA256SUMS.txt</code> 与 <code>release-manifest.json</code>，支持应用内智能代理/国内 CDN 加速检查更新与原生安装。</p>
+        <div class="portals-grid">
+          <a class="portal-item" href="#downloads">
+            <span class="portal-eyebrow">START</span>
+            <strong class="portal-title">
+              <span>快速安装与更新</span>
+              <svg class="portal-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14m-6-6 6 6-6 6" />
+              </svg>
+            </strong>
+            <em>三架构 ARM 精简包直装，支持代理直连与国内 CDN 自动更新</em>
+          </a>
+
+          <a class="portal-item" href="#showcase">
+            <span class="portal-eyebrow">FEATURES</span>
+            <strong class="portal-title">
+              <span>工作流与依赖闭环</span>
+              <svg class="portal-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14m-6-6 6 6-6 6" />
+              </svg>
+            </strong>
+            <em>8 类 ComfyUI 依赖自动补齐、5 引擎生图与全链路 4 级防重</em>
+          </a>
+
+          <a class="portal-item" href="#guide">
+            <span class="portal-eyebrow">QUESTIONS</span>
+            <strong class="portal-title">
+              <span>安全与使用指南</span>
+              <svg class="portal-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14m-6-6 6 6-6 6" />
+              </svg>
+            </strong>
+            <em>零硬编码域名、Keystore 加密、全局 NSFW 隐藏与 MITNC-1.0</em>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Asymmetric Showcase Gallery -->
+    <section id="showcase" class="section showcase" aria-labelledby="showcase-heading">
+      <div class="container">
+        <div class="section-head-split">
+          <div>
+            <p class="section-eyebrow">SHOWCASE</p>
+            <h2 id="showcase-heading">原生画室与工作流体验</h2>
+            <p class="section-lead">
+              以纯粹的 Material 3 原生交互串联离线图库、工作流依赖同步与可配置社区发现，全程零 WebView 负担。
+            </p>
+          </div>
+          <a
+            class="section-action-link"
+            href="https://github.com/Mokidor/AtelierP/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            查看全部功能与 Release →
+          </a>
         </div>
 
-        <div class="release-meta-bar">
-          <div class="release-status-group">
-            <span id="release-version-badge" class="release-badge">正在检查最新版本…</span>
-            <span id="release-date-text">正在从 GitHub Releases 获取构建信息</span>
+        <div class="showcase-grid">
+          <!-- Card 1 (4/3): Offline Prompt Studio & Fine-Grained Deletion -->
+          <article id="showcase-library" class="showcase-card">
+            <div class="showcase-media ratio-4-3" aria-hidden="true">
+              <svg class="showcase-illustration" viewBox="0 0 480 360" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect width="480" height="360" fill="var(--bg-alt)" />
+                <!-- Top App Bar -->
+                <rect x="28" y="24" width="424" height="38" rx="10" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <circle cx="48" cy="43" r="5" fill="var(--brand-1)" />
+                <text x="62" y="47" fill="var(--text-1)" font-size="11.5" font-weight="600" font-family="var(--font-sans)">提示词图库 · 多选管理</text>
+                <rect x="330" y="32" width="110" height="22" rx="11" fill="var(--brand-soft)" />
+                <text x="385" y="46.5" text-anchor="middle" fill="var(--brand-1)" font-size="10" font-weight="600" font-family="var(--font-mono)">已选 2 · 批删</text>
+
+                <!-- Left Selected Card -->
+                <rect x="28" y="76" width="204" height="170" rx="12" fill="var(--bg-elv)" stroke="var(--brand-1)" stroke-width="1.5" />
+                <rect x="40" y="88" width="180" height="84" rx="8" fill="var(--bg)" stroke="var(--divider)" />
+                <!-- Abstract architectural composition lines -->
+                <path d="M56 154 L94 114 L126 140 L160 106 L204 154" stroke="var(--brand-1)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.72" />
+                <circle cx="176" cy="110" r="10" fill="var(--brand-soft)" stroke="var(--brand-1)" stroke-width="1.2" />
+                <!-- Selection check badge -->
+                <circle cx="204" cy="104" r="10" fill="var(--brand-1)" />
+                <path d="M199.5 104 L202.8 107.3 L208.8 100.8" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                <text x="42" y="191" fill="var(--text-1)" font-size="11.5" font-weight="600" font-family="var(--font-sans)">水墨建筑速写 · 原工作流</text>
+                <rect x="42" y="201" width="144" height="5" rx="2.5" fill="var(--divider)" />
+                <rect x="42" y="212" width="106" height="5" rx="2.5" fill="var(--divider)" />
+                <rect x="42" y="224" width="58" height="14" rx="7" fill="var(--brand-soft)" />
+                <text x="71" y="234" text-anchor="middle" fill="var(--brand-1)" font-size="8.5" font-weight="600" font-family="var(--font-mono)">1词 3图</text>
+                <rect x="106" y="224" width="66" height="14" rx="7" fill="var(--bg-alt)" stroke="var(--divider)" />
+                <text x="139" y="234" text-anchor="middle" fill="var(--text-2)" font-size="8.5" font-family="var(--font-mono)">Room v2</text>
+
+                <!-- Right Card -->
+                <rect x="248" y="76" width="204" height="170" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <rect x="260" y="88" width="180" height="84" rx="8" fill="var(--bg)" stroke="var(--divider)" />
+                <rect x="276" y="102" width="62" height="56" rx="6" fill="var(--bg-alt)" stroke="var(--border)" />
+                <rect x="348" y="102" width="76" height="24" rx="5" fill="var(--brand-softer)" stroke="var(--brand-1)" stroke-opacity="0.35" />
+                <rect x="348" y="134" width="76" height="24" rx="5" fill="var(--bg-alt)" stroke="var(--divider)" />
+                <text x="262" y="191" fill="var(--text-1)" font-size="11.5" font-weight="600" font-family="var(--font-sans)">精细清理 · 仅删工作流</text>
+                <rect x="262" y="201" width="152" height="5" rx="2.5" fill="var(--divider)" />
+                <rect x="262" y="212" width="118" height="5" rx="2.5" fill="var(--divider)" />
+                <rect x="262" y="224" width="74" height="14" rx="7" fill="var(--bg-alt)" stroke="var(--divider)" />
+                <text x="299" y="234" text-anchor="middle" fill="var(--text-2)" font-size="8.5" font-family="var(--font-mono)">SQL 轻量投影</text>
+                <rect x="342" y="224" width="66" height="14" rx="7" fill="var(--bg-alt)" stroke="var(--divider)" />
+                <text x="375" y="234" text-anchor="middle" fill="var(--text-2)" font-size="8.5" font-family="var(--font-mono)">单图切换</text>
+
+                <!-- Bottom Binary PNG & 4-Level Dedup Strip -->
+                <rect x="28" y="262" width="424" height="72" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <text x="44" y="284" fill="var(--brand-1)" font-size="9.5" font-weight="600" letter-spacing="0.1em" font-family="var(--font-mono)">BINARY PNG PARSER · 4-LEVEL DEDUP</text>
+                <rect x="44" y="295" width="54" height="24" rx="6" fill="var(--bg-alt)" stroke="var(--border)" />
+                <text x="71" y="310.5" text-anchor="middle" fill="var(--text-1)" font-size="10" font-family="var(--font-mono)">tEXt</text>
+                <rect x="106" y="295" width="54" height="24" rx="6" fill="var(--bg-alt)" stroke="var(--border)" />
+                <text x="133" y="310.5" text-anchor="middle" fill="var(--text-1)" font-size="10" font-family="var(--font-mono)">iTXt</text>
+                <rect x="168" y="295" width="54" height="24" rx="6" fill="var(--bg-alt)" stroke="var(--border)" />
+                <text x="195" y="310.5" text-anchor="middle" fill="var(--text-1)" font-size="10" font-family="var(--font-mono)">zTXt</text>
+                <path d="M232 307 H262" stroke="var(--brand-1)" stroke-width="1.5" stroke-dasharray="3 3" />
+                <path d="M258 303 L264 307 L258 311" stroke="var(--brand-1)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                <rect x="272" y="295" width="164" height="24" rx="6" fill="var(--brand-soft)" />
+                <text x="354" y="310.5" text-anchor="middle" fill="var(--brand-1)" font-size="10" font-weight="600" font-family="var(--font-mono)">SHA-256 指纹 · 4 项冲突处理</text>
+              </svg>
+            </div>
+
+            <div class="showcase-body">
+              <div class="showcase-pills">
+                <span class="pill pill-brand">LIBRARY</span>
+                <span class="pill pill-neutral">Room v2</span>
+                <span class="pill pill-neutral">Coil 3</span>
+              </div>
+              <h3>离线提示词画室 &amp; 精细删除</h3>
+              <p>
+                基于 Room v1→v2 无损升级与 SQL 轻量投影，超大工作流 JSON 不进列表内存；内置纯 Kotlin 二进制 PNG 块解析、长按多选批量删除、详情页精细剥离工作流与全链路 4 级防重冲突弹窗。
+              </p>
+              <div class="showcase-tags">
+                <span>#二进制PNG解析</span>
+                <span>#轻量投影</span>
+                <span>#4级防重</span>
+                <span>#多选批删</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- Card 2 (5/4): 5-Mode ComfyUI Workbench & 8-Category Dependency Sync -->
+          <article id="showcase-workbench" class="showcase-card">
+            <div class="showcase-media ratio-5-4" aria-hidden="true">
+              <svg class="showcase-illustration" viewBox="0 0 480 384" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect width="480" height="384" fill="var(--bg-alt)" />
+
+                <!-- Bezier Wires between ComfyUI Nodes -->
+                <path d="M186 78 C230 78, 234 114, 276 114" stroke="var(--brand-1)" stroke-width="2" />
+                <path d="M186 156 C230 156, 234 138, 276 138" stroke="var(--brand-1)" stroke-width="1.6" opacity="0.7" />
+                <path d="M186 232 C236 232, 240 218, 276 218" stroke="var(--text-3)" stroke-width="1.5" stroke-dasharray="4 3" />
+                <path d="M432 136 C454 136, 454 218, 432 218" stroke="var(--brand-1)" stroke-width="1.6" opacity="0.75" />
+
+                <!-- Node 1: UNETLoader -->
+                <rect x="28" y="42" width="158" height="62" rx="10" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <rect x="28" y="42" width="158" height="22" rx="10" fill="var(--bg)" />
+                <line x1="28" y1="64" x2="186" y2="64" stroke="var(--divider)" />
+                <circle cx="40" cy="53" r="3.5" fill="var(--brand-1)" />
+                <text x="50" y="56.5" fill="var(--text-1)" font-size="10" font-weight="600" font-family="var(--font-mono)">UNETLoader</text>
+                <text x="40" y="84" fill="var(--text-2)" font-size="9.5" font-family="var(--font-mono)">diffusion_models/</text>
+                <circle cx="186" cy="78" r="4" fill="var(--brand-1)" />
+
+                <!-- Node 2: DualCLIPLoader -->
+                <rect x="28" y="120" width="158" height="62" rx="10" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <rect x="28" y="120" width="158" height="22" rx="10" fill="var(--bg)" />
+                <line x1="28" y1="142" x2="186" y2="142" stroke="var(--divider)" />
+                <circle cx="40" cy="131" r="3.5" fill="var(--brand-1)" />
+                <text x="50" y="134.5" fill="var(--text-1)" font-size="10" font-weight="600" font-family="var(--font-mono)">DualCLIPLoader</text>
+                <text x="40" y="162" fill="var(--text-2)" font-size="9.5" font-family="var(--font-mono)">text_encoders/</text>
+                <circle cx="186" cy="156" r="4" fill="var(--brand-1)" />
+
+                <!-- Node 3: VAELoader -->
+                <rect x="28" y="198" width="158" height="60" rx="10" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <rect x="28" y="198" width="158" height="22" rx="10" fill="var(--bg)" />
+                <line x1="28" y1="220" x2="186" y2="220" stroke="var(--divider)" />
+                <circle cx="40" cy="209" r="3.5" fill="var(--text-3)" />
+                <text x="50" y="212.5" fill="var(--text-1)" font-size="10" font-weight="600" font-family="var(--font-mono)">VAELoader</text>
+                <text x="40" y="239" fill="var(--text-2)" font-size="9.5" font-family="var(--font-mono)">vae/ · clip_vision/</text>
+                <circle cx="186" cy="232" r="4" fill="var(--text-3)" />
+
+                <!-- Node 4: KSampler (Primary Studio Pipeline) -->
+                <rect x="276" y="74" width="156" height="96" rx="10" fill="var(--bg-elv)" stroke="var(--brand-1)" stroke-width="1.5" />
+                <rect x="276" y="74" width="156" height="24" rx="10" fill="var(--brand-softer)" />
+                <line x1="276" y1="98" x2="432" y2="98" stroke="var(--divider)" />
+                <text x="290" y="89.5" fill="var(--brand-1)" font-size="10" font-weight="700" font-family="var(--font-mono)">KSampler · 5 Modes</text>
+                <circle cx="276" cy="114" r="4" fill="var(--brand-1)" />
+                <circle cx="276" cy="138" r="4" fill="var(--brand-1)" />
+                <circle cx="432" cy="136" r="4" fill="var(--brand-1)" />
+                <text x="290" y="117.5" fill="var(--text-1)" font-size="9.5" font-family="var(--font-mono)">Z-Image · CFG 1.0</text>
+                <text x="290" y="136.5" fill="var(--text-2)" font-size="9.5" font-family="var(--font-mono)">FLUX · SDXL · DiT</text>
+                <text x="290" y="155.5" fill="var(--text-3)" font-size="9" font-family="var(--font-mono)">原样复刻 / 参数修补</text>
+
+                <!-- Node 5: SaveImage & Remote Workflows -->
+                <rect x="276" y="188" width="156" height="70" rx="10" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <circle cx="276" cy="218" r="4" fill="var(--text-3)" />
+                <circle cx="432" cy="218" r="4" fill="var(--brand-1)" />
+                <text x="290" y="210" fill="var(--text-1)" font-size="10" font-weight="600" font-family="var(--font-mono)">SaveImage · WS</text>
+                <text x="290" y="229" fill="var(--text-2)" font-size="9.2" font-family="var(--font-mono)">overwrite=false 护栏</text>
+                <rect x="290" y="238" width="126" height="6" rx="3" fill="var(--bg-alt)" />
+                <rect x="290" y="238" width="92" height="6" rx="3" fill="var(--brand-1)" />
+
+                <!-- Bottom 8-Category Dependency Sync Bar -->
+                <rect x="28" y="280" width="424" height="78" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <text x="44" y="302" fill="var(--brand-1)" font-size="9.5" font-weight="600" letter-spacing="0.1em" font-family="var(--font-mono)">8-CATEGORY DEPENDENCY SYNC · 4-TIER RESOLVER</text>
+                <rect x="44" y="314" width="68" height="24" rx="12" fill="var(--brand-soft)" />
+                <text x="78" y="329.5" text-anchor="middle" fill="var(--brand-1)" font-size="10" font-weight="600" font-family="var(--font-sans)">6 已安装</text>
+                <rect x="120" y="314" width="74" height="24" rx="12" fill="var(--bg-alt)" stroke="var(--border)" />
+                <text x="157" y="329.5" text-anchor="middle" fill="var(--text-1)" font-size="10" font-family="var(--font-sans)">1 下载中</text>
+                <rect x="202" y="314" width="64" height="24" rx="12" fill="var(--bg-alt)" stroke="var(--divider)" />
+                <text x="234" y="329.5" text-anchor="middle" fill="var(--text-2)" font-size="10" font-family="var(--font-sans)">1 缺失</text>
+                <rect x="334" y="314" width="102" height="24" rx="12" fill="var(--btn-brand-bg)" />
+                <text x="385" y="329.5" text-anchor="middle" fill="var(--btn-brand-text)" font-size="10" font-weight="600" font-family="var(--font-sans)">一键补齐缺失</text>
+              </svg>
+            </div>
+
+            <div class="showcase-body">
+              <div class="showcase-pills">
+                <span class="pill pill-brand">WORKBENCH</span>
+                <span class="pill pill-neutral">WorkManager</span>
+                <span class="pill pill-neutral">4级解析</span>
+              </div>
+              <h3>5 模式 ComfyUI 工作台 &amp; 8 类依赖同步</h3>
+              <p>
+                内置 Z-Image-Turbo、FLUX Krea、SDXL、通用 DiT 与自定义 API 模板，支持 100% 原样复刻或修补参数生图；自动提取并比对 8 大类模型目录，经 4 级直链解析一键后台补齐缺失依赖。
+              </p>
+              <div class="showcase-tags">
+                <span>#Z-Image-Turbo</span>
+                <span>#FLUX</span>
+                <span>#原样复刻</span>
+                <span>#自动补齐</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- Card 3 (3/4 taller portrait): Dynamic Discovery, Smart Search & Cross-Tab Linking -->
+          <article id="showcase-discovery" class="showcase-card">
+            <div class="showcase-media ratio-3-4" aria-hidden="true">
+              <svg class="showcase-illustration" viewBox="0 0 360 480" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect width="360" height="480" fill="var(--bg-alt)" />
+
+                <!-- Search Bar with Smart Syntax -->
+                <rect x="24" y="24" width="312" height="40" rx="20" fill="var(--bg-elv)" stroke="var(--brand-1)" stroke-width="1.3" />
+                <circle cx="46" cy="44" r="6" stroke="var(--brand-1)" stroke-width="1.8" />
+                <path d="M50.5 48.5 L54.5 52.5" stroke="var(--brand-1)" stroke-width="1.8" stroke-linecap="round" />
+                <text x="64" y="48" fill="var(--text-1)" font-size="11.5" font-family="var(--font-mono)">@author  ·  #modelId</text>
+                <rect x="262" y="33" width="62" height="22" rx="11" fill="var(--brand-soft)" />
+                <text x="293" y="47.5" text-anchor="middle" fill="var(--brand-1)" font-size="9.5" font-weight="600" font-family="var(--font-sans)">智能语法</text>
+
+                <!-- Dynamic Base Models Rail -->
+                <rect x="24" y="76" width="66" height="24" rx="12" fill="var(--brand-soft)" stroke="var(--brand-1)" stroke-opacity="0.4" />
+                <text x="57" y="91.5" text-anchor="middle" fill="var(--brand-1)" font-size="10" font-weight="600" font-family="var(--font-mono)">MOSS</text>
+                <rect x="98" y="76" width="68" height="24" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <text x="132" y="91.5" text-anchor="middle" fill="var(--text-2)" font-size="10" font-family="var(--font-mono)">Flux.2</text>
+                <rect x="174" y="76" width="90" height="24" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <text x="219" y="91.5" text-anchor="middle" fill="var(--text-2)" font-size="10" font-family="var(--font-mono)">ZImageTurbo</text>
+                <rect x="272" y="76" width="64" height="24" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <text x="304" y="91.5" text-anchor="middle" fill="var(--text-2)" font-size="10" font-family="var(--font-mono)">Anima</text>
+
+                <!-- Dual Workflow & Uncollected Filter Bar -->
+                <rect x="24" y="112" width="212" height="26" rx="8" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <text x="130" y="128.5" text-anchor="middle" fill="var(--text-2)" font-size="9.5" font-family="var(--font-mono)">Workflows + ComfyWorkflows</text>
+                <rect x="244" y="112" width="92" height="26" rx="8" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <text x="290" y="128.5" text-anchor="middle" fill="var(--brand-1)" font-size="9.5" font-weight="600" font-family="var(--font-sans)">仅未收录 ✓</text>
+
+                <!-- Staggered 2-Column Portrait Feed -->
+                <!-- Left Tall Card -->
+                <rect x="24" y="152" width="150" height="196" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <rect x="34" y="162" width="130" height="130" rx="8" fill="var(--bg)" stroke="var(--divider)" />
+                <path d="M46 270 C68 214, 98 206, 152 246" stroke="var(--brand-1)" stroke-width="1.6" opacity="0.7" />
+                <circle cx="98" cy="202" r="20" fill="var(--brand-softer)" stroke="var(--brand-1)" stroke-opacity="0.45" />
+                <rect x="108" y="170" width="48" height="18" rx="9" fill="var(--brand-1)" />
+                <text x="132" y="182" text-anchor="middle" fill="#ffffff" font-size="8.5" font-weight="600" font-family="var(--font-sans)">已收录</text>
+                <text x="36" y="311" fill="var(--text-1)" font-size="10.5" font-weight="600" font-family="var(--font-sans)">ComfyWorkflows</text>
+                <text x="36" y="330" fill="var(--text-3)" font-size="9" font-family="var(--font-mono)">JSON 直导 · 8 类依赖</text>
+
+                <!-- Right Upper Card -->
+                <rect x="186" y="152" width="150" height="146" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <rect x="196" y="162" width="130" height="82" rx="8" fill="var(--bg)" stroke="var(--divider)" />
+                <rect x="208" y="174" width="48" height="58" rx="5" fill="var(--bg-alt)" stroke="var(--border)" />
+                <rect x="264" y="174" width="50" height="25" rx="5" fill="var(--brand-softer)" />
+                <rect x="264" y="207" width="50" height="25" rx="5" fill="var(--bg-alt)" />
+                <text x="198" y="263" fill="var(--brand-1)" font-size="9.5" font-weight="600" font-family="var(--font-sans)">已导入 ComfyUI</text>
+                <text x="198" y="281" fill="var(--text-3)" font-size="9" font-family="var(--font-mono)">跨榜联动 · 一键跳转</text>
+
+                <!-- Right Lower Privacy Card -->
+                <rect x="186" y="310" width="150" height="146" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <rect x="196" y="320" width="130" height="82" rx="8" fill="var(--bg-alt)" stroke="var(--divider)" />
+                <path d="M261 340 L279 347 V361 C279 372 271 381 261 385 C251 381 243 372 243 361 V347 L261 340 Z" fill="var(--brand-soft)" stroke="var(--brand-1)" stroke-width="1.5" />
+                <text x="198" y="421" fill="var(--text-1)" font-size="10.5" font-weight="600" font-family="var(--font-sans)">NSFW 全局隐藏</text>
+                <text x="198" y="439" fill="var(--text-3)" font-size="9" font-family="var(--font-mono)">零硬编码 · 自配源</text>
+
+                <!-- Left Lower Backfill Status Card -->
+                <rect x="24" y="360" width="150" height="96" rx="12" fill="var(--bg-elv)" stroke="var(--divider)" />
+                <text x="36" y="384" fill="var(--brand-1)" font-size="9" font-weight="600" letter-spacing="0.08em" font-family="var(--font-mono)">CURSOR BACKFILL</text>
+                <text x="36" y="406" fill="var(--text-1)" font-size="10.5" font-weight="600" font-family="var(--font-sans)">多页游标智能回填</text>
+                <rect x="36" y="420" width="124" height="5" rx="2.5" fill="var(--bg-alt)" />
+                <rect x="36" y="420" width="88" height="5" rx="2.5" fill="var(--brand-1)" />
+                <text x="36" y="442" fill="var(--text-3)" font-size="9" font-family="var(--font-mono)">无断层补齐筛选结果</text>
+              </svg>
+            </div>
+
+            <div class="showcase-body">
+              <div class="showcase-pills">
+                <span class="pill pill-brand">DISCOVERY</span>
+                <span class="pill pill-neutral">动态底模</span>
+                <span class="pill pill-neutral">双工作流</span>
+              </div>
+              <h3>动态发现榜、智能搜图与跨榜联动</h3>
+              <p>
+                完全由用户自配发现站点，动态同步最新底模与热门标签；支持 <code>@作者</code> / <code>#模型ID</code> 智能搜图、Workflows + ComfyWorkflows 双类型筛选、多页游标回填与全局 NSFW 隐私隐藏。
+              </p>
+              <div class="showcase-tags">
+                <span>#@作者/#模型ID</span>
+                <span>#多页回填</span>
+                <span>#ComfyWorkflows</span>
+                <span>#NSFW隐藏</span>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Live Release Downloads Section -->
+    <section id="downloads" class="section section-bordered section-alt" aria-labelledby="downloads-heading">
+      <div class="container">
+        <div class="section-head-split">
+          <div>
+            <p class="section-eyebrow">RELEASES &amp; APK</p>
+            <h2 id="downloads-heading">签名 Release APK 下载</h2>
+            <p class="section-lead">
+              构建与 CI 阶段双重剔除 x86 / x86_64 冗余库，仅保留 ARM 精简三包；安装后可通过应用内智能更新保持最新。
+            </p>
           </div>
-          <div class="release-links">
-            <a id="release-manifest-link" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer" hidden>release-manifest.json</a>
+          <a
+            class="section-action-link"
+            href="https://github.com/Mokidor/AtelierP/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            全部历史版本 →
+          </a>
+        </div>
+
+        <div class="release-bar">
+          <div class="release-bar-status">
+            <span id="release-version-badge" class="release-tag-pill">正在检查最新版本…</span>
+            <span id="release-date-text">正在从 GitHub Releases 同步构建信息</span>
+          </div>
+          <div class="release-bar-links">
             <a id="release-checksum-link" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer" hidden>SHA256SUMS.txt</a>
-            <a href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">全部历史版本 →</a>
+            <a id="release-manifest-link" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer" hidden>release-manifest.json</a>
+            <a href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>
           </div>
         </div>
 
         <div class="apk-grid">
-          <article class="apk-card apk-card-featured">
+          <article id="apk-card-arm64" class="apk-card apk-card-primary">
             <div>
               <div class="apk-card-top">
                 <span class="apk-abi">arm64-v8a</span>
-                <span class="apk-pill">推荐 · 64 位</span>
+                <span class="pill pill-brand">推荐 · 64 位</span>
               </div>
-              <p class="apk-desc">适用于绝大多数现代 64 位 ARM 安卓手机与平板，安装包体积最小、运行效率最优，应用内更新优先匹配此包。</p>
-              <div id="apk-info-arm64" class="apk-fileinfo">等待获取最新 arm64-v8a 资产…</div>
+              <p class="apk-desc">
+                适配绝大多数现代 64 位 ARM 安卓手机与平板，安装包体积最精简，应用内自动更新优先匹配此架构。
+              </p>
+              <div id="apk-info-arm64" class="apk-meta">等待获取最新 arm64-v8a 资产…</div>
             </div>
-            <a id="apk-link-arm64" class="btn btn-primary" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">前往 Releases 下载</a>
+            <a
+              id="apk-link-arm64"
+              class="btn btn-primary btn-sm"
+              href="https://github.com/Mokidor/AtelierP/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              前往 Releases 下载
+            </a>
           </article>
 
-          <article class="apk-card">
+          <article id="apk-card-armv7" class="apk-card">
             <div>
               <div class="apk-card-top">
                 <span class="apk-abi">armeabi-v7a</span>
-                <span class="apk-pill apk-pill-neutral">32 位兼容</span>
+                <span class="pill pill-neutral">32 位兼容</span>
               </div>
-              <p class="apk-desc">面向 32 位 ARM 架构的老款设备或精简 ROM，保持完整的原生 Compose 与 Room 离线能力。</p>
-              <div id="apk-info-armv7" class="apk-fileinfo">等待获取最新 armeabi-v7a 资产…</div>
+              <p class="apk-desc">
+                面向 32 位 ARM 旧款设备与精简 ROM，保留完整的原生 Compose 交互与 Room v2 离线能力。
+              </p>
+              <div id="apk-info-armv7" class="apk-meta">等待获取最新 armeabi-v7a 资产…</div>
             </div>
-            <a id="apk-link-armv7" class="btn btn-secondary" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">前往 Releases 下载</a>
+            <a
+              id="apk-link-armv7"
+              class="btn btn-secondary btn-sm"
+              href="https://github.com/Mokidor/AtelierP/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              前往 Releases 下载
+            </a>
           </article>
 
-          <article class="apk-card">
+          <article id="apk-card-universal" class="apk-card">
             <div>
               <div class="apk-card-top">
                 <span class="apk-abi">universal</span>
-                <span class="apk-pill apk-pill-neutral">全 ARM 通用</span>
+                <span class="pill pill-neutral">ARM 双架构通用</span>
               </div>
-              <p class="apk-desc">同时打包 <code>arm64-v8a</code> 与 <code>armeabi-v7a</code>（严格剔除 x86 / x86_64），不确定设备架构时直接安装。</p>
-              <div id="apk-info-universal" class="apk-fileinfo">等待获取最新 universal 资产…</div>
+              <p class="apk-desc">
+                同时包含 <code>arm64-v8a</code> 与 <code>armeabi-v7a</code>（无 x86 / x86_64），不确定设备架构时直接安装。
+              </p>
+              <div id="apk-info-universal" class="apk-meta">等待获取最新 universal 资产…</div>
             </div>
-            <a id="apk-link-universal" class="btn btn-secondary" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">前往 Releases 下载</a>
+            <a
+              id="apk-link-universal"
+              class="btn btn-secondary btn-sm"
+              href="https://github.com/Mokidor/AtelierP/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              前往 Releases 下载
+            </a>
           </article>
+        </div>
+
+        <div id="updater-note" class="updater-note">
+          <div>
+            <strong>应用内代理直连 / 国内 CDN 智能自动更新：</strong>
+            自动检测 VPN 与系统代理——有代理直连 GitHub Releases，无代理经可配置国内 CDN 前缀（8 秒多节点故障转移）拉取 <code>release-manifest.json</code> 与对应 ABI 安装包，强制校验 <strong>SHA-256</strong> 后拉起系统安装器。
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- 4 Core Modules -->
-    <section id="features" class="section section-alt">
+    <!-- 6. Concise Architecture, Routing & Build Guide + FAQ -->
+    <section id="guide" class="section section-bordered" aria-labelledby="guide-heading">
       <div class="container">
-        <div class="section-head">
-          <div class="section-kicker">Core Capabilities · v1.1.0</div>
-          <h2>四大核心模块，打通移动端 AI 创作与自动同步闭环</h2>
-          <p>从本地提示词沉淀、8 大类 ComfyUI 依赖自动解析下载、全链路防重与精细化删除，到代理/国内 CDN 自适应应用内更新，每一层均针对手机交互深度打磨。</p>
-        </div>
-
-        <div class="features-grid">
-          <article class="feature-card">
-            <div class="feature-num">MODULE 01</div>
-            <h3>全量 8 大类工作流依赖提取与自动同步</h3>
-            <p class="feature-en">8-Category Workflow Dependency Extractor, 4-Tier Resolver &amp; ComfyUI Sync</p>
-            <p>不再局限于 LoRA：完整解析 API、UI <code>properties.models</code> 与 PNG 二进制兜底，自动补全并同步整条 ComfyUI 工作流所需模型。</p>
-            <ul class="feature-bullets">
-              <li><strong>8 大类依赖全覆盖</strong>：自动识别底模（<code>checkpoints</code>）、扩散模型（<code>diffusion_models</code>）、文本编码器（<code>text_encoders</code> / <code>clip</code>）、<code>VAE</code>、<code>LoRA</code>、<code>ControlNet</code>、放大模型（<code>upscale_models</code>）与 <code>CLIP Vision</code>。</li>
-              <li><strong>四级直链解析引擎</strong>：Tier 1 节点内置 URL → Tier 2 内置开放权重目录与用户自定义覆盖（可配置 Hub 镜像）→ Tier 3 自配发现源 ID/Hash 并发反查 → Tier 4 发现源文件名反查与可配置公开权重索引源（<code>expand[]=siblings</code>）。</li>
-              <li><strong>全目录实时比对与一键同步</strong>：自动巡检 ComfyUI 全部模型目录与活跃下载任务，按 <strong>已安装 / 下载中 / 缺失 / 未知来源</strong> 四态展示，支持收录后后台 <code>WorkManager</code> 自动同步、图库详情/生图页顶部一键批量下载及未知来源<strong>手动粘贴链接直推弹窗</strong>。</li>
-            </ul>
-          </article>
-
-          <article class="feature-card">
-            <div class="feature-num">MODULE 02</div>
-            <h3>全链路防重复校验与精细化删除管理</h3>
-            <p class="feature-en">Full-Chain Deduplication, Remote Overwrite Guard &amp; Fine-Grained Deletion</p>
-            <p>跨镜像域名、跨备份、跨本地与云端工作流建立统一去重护栏，并提供从批量到单依赖粒度的精准清理能力。</p>
-            <ul class="feature-bullets">
-              <li><strong>4 级优先级防重 + 4 项冲突弹窗</strong>：严格按跨镜像/NSFW 域名的规范来源键 <code>canonicalSourceKey</code> → 规范化 <code>sourceUrl</code> → 忽略 <code>extra.ds</code> 视口坐标的 SHA-256 <code>workflowFingerprint</code> → 规范化 <code>title + positive</code> 判定重复，提供「打开已有 / 覆盖补全工作流与依赖 / 删除已有 / 仍作为新条目收录」四选一。</li>
-              <li><strong>云端工作流 <code>overwrite=false</code> 护栏与管理 Tab</strong>：推送至 ComfyUI 默认校验同名及 <code>source_&lt;id&gt;_</code> 冲突并拦截 HTTP 409；管理面板新增<strong>「工作流管理」Tab</strong>，支持搜索/删除远端 <code>workflows/*.json</code> 与本地模板（模板按 <code>contentFingerprint</code> 禁止重复保存）。</li>
-              <li><strong>全场景精细化删除</strong>：图库长按/顶栏多选批量删除（连带清理本地图）、发现榜实时标注<strong>「已收录 / 已导入 ComfyUI」</strong>徽标与快捷删、详情页支持「仅删附带工作流（可选清空依赖）」/ 逐条移除依赖 / 单图安全删除。</li>
-            </ul>
-          </article>
-
-          <article class="feature-card">
-            <div class="feature-num">MODULE 03</div>
-            <h3>5 模式 ComfyUI 工作台 + 可配置多站点发现榜</h3>
-            <p class="feature-en">5-Mode Native Studio, Workflow Patcher &amp; Configurable Discovery</p>
-            <p>兼容五大内置生图管线与原图工作流自动修补，并支持任意用户自配的开放社区 v1 规范发现源。</p>
-            <ul class="feature-bullets">
-              <li>内置 <code>Z-Image-Turbo</code>（CFG 1.0 + <code>lumina2</code> + <code>ModelSamplingAuraFlow</code>）、<code>FLUX Krea</code>、<code>Anime / SDXL</code>、<code>通用 DiT</code> 与 <code>自定义 API 模板</code>；全模式支持文生图/图生图、原工作流修补或 100% 原样复刻、WebSocket 实时追踪与后台续跑。</li>
-              <li><strong>四维筛选 + 多页游标智能回填</strong>：媒体类型与「有工作流 / 有提示词 / 有 LoRA」自由组合并持久化；内置非标准 <code>meta.comfy</code> 自动清洗、<code>postId</code> 双态兜底及纯 Kotlin 二进制 PNG <code>tEXt</code>/<code>iTXt</code>/<code>zTXt</code> 兜底解析。</li>
-              <li>发现榜卡片与详情直观展示全部 8 大类依赖中文徽章，一键「收录并用原工作流生图」，全程离线友好、Room 列表轻量投影零卡顿。</li>
-            </ul>
-          </article>
-
-          <article class="feature-card">
-            <div class="feature-num">MODULE 04</div>
-            <h3>智能代理/国内 CDN 自动更新与零硬编码安全</h3>
-            <p class="feature-en">Smart Proxy/CDN Auto-Updater, Native APK Installer &amp; Zero Hardcoding</p>
-            <p>内置开箱即用的应用内自动更新引擎，同时严守零硬编码发现站/私有服务器域名与密钥的安全红线。</p>
-            <ul class="feature-bullets">
-              <li><strong>自动识别代理/VPN 与国内 CDN 加速</strong>：检测 Android <code>TRANSPORT_VPN</code>、<code>ProxySelector</code> 与系统代理属性——有代理优先直连 GitHub，无代理自动切换内置/用户自定义国内 CDN 前缀，支持 8 秒多节点快速故障转移与双向回退。</li>
-              <li><strong>ABI 自动匹配、SHA-256 校验与原生安装</strong>：结合 CI 自动生成的 <code>release-manifest.json</code>，精准匹配 <code>arm64-v8a</code> / <code>armeabi-v7a</code> / <code>universal</code> 安装包，流式显示下载进度、强制校验 SHA-256 并通过 <code>FileProvider</code> 拉起系统安装器（Android 8+ 自动引导授权）。</li>
-              <li><strong>零硬编码 + 本地加密</strong>：除本应用公开仓库 <code>Mokidor/AtelierP</code> 外不内置任何外部域名或密钥；全部凭据经 Android Keystore (<code>EncryptedSharedPreferences</code>) 加密，支持全局 NSFW 隐藏开关、<code>allowBackup="false"</code> 与脱敏防重 JSON 备份。</li>
-            </ul>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <!-- Architecture & Tech Stack -->
-    <section id="architecture" class="section">
-      <div class="container">
-        <div class="section-head">
-          <div class="section-kicker">Architecture &amp; Stack · v1.1.0</div>
-          <h2>清晰分层、Room v1→v2 无损迁移与现代安卓技术栈</h2>
-          <p>领域核心层完全不依赖 Android Framework，可在 JVM 上毫秒级运行完整 JUnit 5 单元测试套件。</p>
-        </div>
-
-        <div class="arch-layers">
-          <div class="arch-card">
-            <span class="arch-layer-tag">UI LAYER</span>
-            <h3>Jetpack Compose + Material 3</h3>
-            <p>声明式 UI、Edge-to-Edge 沉浸式适配、Navigation Compose 单 Activity 架构、全局 <code>AppUpdateDialogHost</code> 更新弹窗、多选批量管理、三 Tab ComfyUI 控制台与自适应明暗主题。</p>
-          </div>
-          <div class="arch-card">
-            <span class="arch-layer-tag">DOMAIN LAYER</span>
-            <h3>Pure Kotlin Core Engine</h3>
-            <p>纯 Kotlin 模型、8 大类 <code>WorkflowDependencyExtractor</code>、<code>OpenWeightsStandardCatalog</code>、<code>ComfyDependencyComparator</code>、4 级 <code>DeduplicationEngine</code>、智能 <code>UpdateUrlRouter</code> 与 5 模式工作流构建/修补引擎。</p>
-          </div>
-          <div class="arch-card">
-            <span class="arch-layer-tag">DATA LAYER</span>
-            <h3>Room v2 + DataStore + OkHttp + WorkManager</h3>
-            <p>Room v2 无损迁移（<code>MIGRATION_1_2</code> + 导出 Schema <code>1.json</code>/<code>2.json</code>）、三组 DataStore 偏好库、4 级 <code>ModelDownloadUrlResolver</code>、<code>ComfyModelSyncEngine</code> / <code>ModelSyncWorker</code>、<code>AppUpdateRepositoryImpl</code> 与 Keystore 加密存储。</p>
+        <div class="section-head-split">
+          <div>
+            <p class="section-eyebrow">ARCHITECTURE &amp; GUIDE</p>
+            <h2 id="guide-heading">架构指南、新模型路由与本地构建</h2>
+            <p class="section-lead">
+              三层 Clean Architecture 清晰分层，领域逻辑纯 Kotlin 可在 JVM 上快速执行单元测试；零硬编码域名与密钥。
+            </p>
           </div>
         </div>
 
-        <div class="stack-pills" aria-label="技术栈列表">
-          <span class="stack-pill">v1.1.0 (versionCode 2)</span>
-          <span class="stack-pill">Kotlin 2.0.21</span>
-          <span class="stack-pill">Jetpack Compose BOM 2025.02</span>
-          <span class="stack-pill">Material 3</span>
-          <span class="stack-pill">AGP 8.7.3 / Gradle 8.10.2</span>
-          <span class="stack-pill">Room 2.6.1 (v1→v2 Migration)</span>
-          <span class="stack-pill">DataStore Preferences 1.1</span>
-          <span class="stack-pill">OkHttp 4.12 + WebSocket</span>
-          <span class="stack-pill">kotlinx.serialization</span>
-          <span class="stack-pill">Coil 3</span>
-          <span class="stack-pill">WorkManager 2.10</span>
-          <span class="stack-pill">Security Crypto</span>
-          <span class="stack-pill">JUnit 5 + MockWebServer</span>
-          <span class="stack-pill">Zero WebView</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- ABI Matrix -->
-    <section id="abi" class="section section-alt">
-      <div class="container">
-        <div class="section-head">
-          <div class="section-kicker">ABI Packaging Matrix</div>
-          <h2>仅保留 ARM 架构的三包分发策略</h2>
-          <p>通过 Gradle <code>splits.abi</code> 与 <code>packaging.jniLibs.excludes</code> 双重约束，并在 CI 阶段执行 <code>unzip -l</code> 自动审计，彻底杜绝 x86 / x86_64 冗余库混入。</p>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>产物 / ABI</th>
-                <th>支持状态</th>
-                <th>包含原生库</th>
-                <th>适用场景</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><code>*-arm64-v8a-release.apk</code></td>
-                <td class="status-ok">SUPPORTED (推荐)</td>
-                <td>仅 <code>arm64-v8a</code></td>
-                <td>绝大多数现代 64 位 ARM 安卓手机与平板（应用内更新优先匹配）</td>
-              </tr>
-              <tr>
-                <td><code>*-armeabi-v7a-release.apk</code></td>
-                <td class="status-ok">SUPPORTED</td>
-                <td>仅 <code>armeabi-v7a</code></td>
-                <td>32 位 ARM 旧款设备与兼容环境</td>
-              </tr>
-              <tr>
-                <td><code>*-universal-release.apk</code></td>
-                <td class="status-ok">SUPPORTED</td>
-                <td><code>arm64-v8a</code> + <code>armeabi-v7a</code></td>
-                <td>跨设备分发通用 ARM 安装包</td>
-              </tr>
-              <tr>
-                <td><code>x86</code> / <code>x86_64</code> / <code>mips*</code> / <code>riscv64</code></td>
-                <td class="status-no">EXCLUDED</td>
-                <td>构建与 CI 双重剔除</td>
-                <td>不打包，显著减小 APK 体积</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- Quick Start & Signing Guide -->
-    <section id="quickstart" class="section">
-      <div class="container">
-        <div class="section-head">
-          <div class="section-kicker">Quick Start &amp; Signing</div>
-          <h2>快速上手、本地构建与签名指南</h2>
-          <p>无论你是直接安装使用，还是自行二次开发与签名发布，几步即可完成。</p>
+        <div class="guide-tabs" role="tablist" aria-label="架构指南标签">
+          <button
+            id="guide-tab-quickstart"
+            class="guide-tab is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="guide-panel-quickstart"
+            data-guide-tab="quickstart"
+          >
+            快速上手（零硬编码）
+          </button>
+          <button
+            id="guide-tab-routing"
+            class="guide-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="guide-panel-routing"
+            data-guide-tab="routing"
+          >
+            新架构路由与搜索语法
+          </button>
+          <button
+            id="guide-tab-build"
+            class="guide-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="guide-panel-build"
+            data-guide-tab="build"
+          >
+            本地构建与发布签名
+          </button>
         </div>
 
-        <div class="tabs" role="tablist" aria-label="上手指南标签">
-          <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="user">1. 手机端上手</button>
-          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="local">2. 本地编译与签名</button>
-          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="ci">3. GitHub Actions 发布密钥</button>
+        <!-- Tab Panel 1: Quick Start -->
+        <div
+          id="guide-panel-quickstart"
+          class="guide-panel is-active"
+          role="tabpanel"
+          aria-labelledby="guide-tab-quickstart"
+          data-guide-panel="quickstart"
+        >
+          <div class="guide-card">
+            <h3 class="guide-card-title">零硬编码首次配置</h3>
+            <ol class="steps-list">
+              <li>
+                <span class="step-num">01</span>
+                <div class="step-body">
+                  <strong>直装 ARM 精简包</strong>
+                  <p>优先安装 <code>arm64-v8a</code> 签名包；后续可在「设置 → 应用更新与下载加速」中一键检查，支持代理直连或自定义国内 CDN 前缀。</p>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">02</span>
+                <div class="step-body">
+                  <strong>自配 ComfyUI 与可选发现源</strong>
+                  <p>应用不内置任何第三方站点或服务器地址。按需在设置页填入你的 ComfyUI 地址与发现站点，全部凭据仅通过 Android Keystore 本地加密保存。</p>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">03</span>
+                <div class="step-body">
+                  <strong>离线图库、自动补齐与原样复刻</strong>
+                  <p>直接分享或导入本地 PNG 即可离线解析工作流；发现榜收录后可自动比对 8 类依赖并在后台 WorkManager 补齐缺失模型。</p>
+                </div>
+              </li>
+            </ol>
+          </div>
+
+          <div class="guide-card">
+            <h3 class="guide-card-title">核心技术栈与安全边界</h3>
+            <table class="spec-table">
+              <tbody>
+                <tr>
+                  <th>运行环境</th>
+                  <td>Android 8.0 – 15（<code>minSdk 26</code> / <code>targetSdk 35</code>），纯 ARM 原生</td>
+                </tr>
+                <tr>
+                  <th>界面与架构</th>
+                  <td>Kotlin 2.0 + Jetpack Compose + Material 3，<strong>Zero WebView</strong></td>
+                </tr>
+                <tr>
+                  <th>离线存储</th>
+                  <td>Room v2（<code>MIGRATION_1_2</code> 无损迁移 + 轻量投影）+ DataStore</td>
+                </tr>
+                <tr>
+                  <th>网络与后台</th>
+                  <td>OkHttp 4.12 + WebSocket 实时追踪 + WorkManager 后台续跑</td>
+                </tr>
+                <tr>
+                  <th>隐私与加密</th>
+                  <td><code>EncryptedSharedPreferences</code>（Keystore）、<code>allowBackup="false"</code>、全局 NSFW 隐藏</td>
+                </tr>
+                <tr>
+                  <th>开源协议</th>
+                  <td>MIT + NO CLAUDE License（<code>LicenseRef-MITNC-1.0</code>）</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
-        <div class="tab-panel active" data-tab-panel="user">
-          <ol class="steps-list">
-            <li><strong>安装 APK 与应用内更新：</strong>在上方下载区域优先选择 <code>arm64-v8a</code>（或 <code>universal</code>）签名安装包安装；后续新版本可在「设置 → 应用更新与下载加速」中一键检查，支持自动识别代理/VPN 直连或切换可配置国内 CDN 加速并自动校验 SHA-256。</li>
-            <li><strong>配置自建服务与依赖同步（按需）：</strong>打开「设置」页添加你的 ComfyUI 服务器与可选发现站点，并可按需自定义开放权重 Hub 地址、公开权重索引源或覆盖目录条目；收录带工作流作品后可自动比对并后台下载缺失底模/文本编码器/VAE/LoRA。</li>
-            <li><strong>开始创作与精细化管理：</strong>在「图库」中导入本地 PNG 或多选管理作品，在「生图」页顶部实时查看全量工作流依赖并在控制台「工作流管理」Tab 管理远端与本地模板。</li>
-          </ol>
+        <!-- Tab Panel 2: New-Arch ComfyUI Routing & Search Syntax -->
+        <div
+          id="guide-panel-routing"
+          class="guide-panel"
+          role="tabpanel"
+          aria-labelledby="guide-tab-routing"
+          data-guide-panel="routing"
+        >
+          <div class="guide-card">
+            <h3 class="guide-card-title">新架构 ComfyUI 自动目录路由</h3>
+            <table class="spec-table">
+              <tbody>
+                <tr>
+                  <th><span class="dir-badge">diffusion_models</span></th>
+                  <td><code>MOSS</code> / <code>Krea 2</code> / <code>Flux.2</code> / <code>ZImageTurbo</code> / <code>Anima</code> / <code>Qwen</code> / <code>Wan</code> / <code>LTXV</code> / <code>Chroma</code> / <code>HiDream</code> / <code>Lumina</code></td>
+                </tr>
+                <tr>
+                  <th><span class="dir-badge">text_encoders</span></th>
+                  <td><code>umt5</code> / <code>t5xxl</code> / <code>qwen_2.5_vl</code> / <code>qwen_3</code> / <code>gemma</code> / <code>clip_l</code> / <code>clip_g</code></td>
+                </tr>
+                <tr>
+                  <th><span class="dir-badge">clip_vision</span></th>
+                  <td><code>clip_vision_h</code> / <code>siglip</code> / <code>sigclip</code></td>
+                </tr>
+                <tr>
+                  <th><span class="dir-badge">checkpoints</span></th>
+                  <td><code>SDXL 1.0</code> / <code>Illustrious</code> / <code>NoobAI</code> / <code>Pony</code> / <code>SD 1.5</code></td>
+                </tr>
+                <tr>
+                  <th>其他标准目录</th>
+                  <td>自动分流至 <code>vae</code> / <code>loras</code> / <code>controlnet</code> / <code>upscale_models</code> / <code>embeddings</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="guide-card">
+            <h3 class="guide-card-title">智能搜图语法与 5 模式管线</h3>
+            <ul class="syntax-list">
+              <li><code>@用户名</code> — 按创作者直查，自动省略时间周期限制以回溯完整作品流。</li>
+              <li><code>#12345</code> / <code>model:12345</code> — 按模型 ID 精准定位关联示例图与工作流。</li>
+              <li><strong>双工作流 &amp; 跨榜联动</strong> — 同时覆盖 <code>Workflows</code> 与 <code>ComfyWorkflows</code>（自动识别 JSON 直导或压缩包），支持动态底模分组与「仅未收录」过滤。</li>
+            </ul>
+            <div class="mode-pills" aria-label="5 种内置 ComfyUI 生图模式">
+              <span class="pill pill-brand">Z_IMAGE_TURBO</span>
+              <span class="pill pill-neutral">FLUX_KREA</span>
+              <span class="pill pill-neutral">ANIME_SDXL</span>
+              <span class="pill pill-neutral">GENERIC_DIT</span>
+              <span class="pill pill-neutral">CUSTOM_TEMPLATE (12 占位符)</span>
+            </div>
+          </div>
         </div>
 
-        <div class="tab-panel" data-tab-panel="local">
-          <p style="margin-top:0;color:var(--ink-muted);font-size:0.92rem;">环境要求：JDK 21 与 Android SDK（compileSdk 35）。克隆仓库后可直接运行单元测试并构建全套 3 个 Debug APK：</p>
-          <div class="code-block">
-            <button class="copy-btn" type="button">复制</button>
-            <pre><code>git clone https://github.com/Mokidor/AtelierP.git
+        <!-- Tab Panel 3: Local Build & Signing -->
+        <div
+          id="guide-panel-build"
+          class="guide-panel"
+          role="tabpanel"
+          aria-labelledby="guide-tab-build"
+          data-guide-panel="build"
+        >
+          <div class="guide-card">
+            <h3 class="guide-card-title">本地测试与三架构 APK 构建</h3>
+            <div class="code-block">
+              <button class="copy-btn" type="button" data-copy-btn>复制</button>
+              <pre><code>git clone https://github.com/Mokidor/AtelierP.git
 cd AtelierP
 ./gradlew test assembleDebug</code></pre>
-          </div>
-          <p style="color:var(--ink-muted);font-size:0.92rem;">本地构建签名 Release APK 时，复制 <code>keystore.properties.example</code> 为 <code>keystore.properties</code>（已被 <code>.gitignore</code> 忽略），或通过环境变量传入后执行：</p>
-          <div class="code-block">
-            <button class="copy-btn" type="button">复制</button>
-            <pre><code>cp keystore.properties.example keystore.properties
-# 编辑 keystore.properties 填入你的密钥库路径与密码
+            </div>
+            <div class="code-block">
+              <button class="copy-btn" type="button" data-copy-btn>复制</button>
+              <pre><code>cp keystore.properties.example keystore.properties
+# 填入本地密钥路径与密码（已纳入 .gitignore）
 ./gradlew assembleRelease</code></pre>
+            </div>
+            <p class="guide-subnote">环境要求：JDK 21 + Android SDK（compileSdk 35）；产物自动输出 ARM 专属三包。</p>
           </div>
-        </div>
 
-        <div class="tab-panel" data-tab-panel="ci">
-          <p style="margin-top:0;color:var(--ink-muted);font-size:0.92rem;">推送 <code>v*</code> 标签或在 GitHub Actions 手动触发 <strong>Android Build &amp; Release</strong> 工作流即可自动构建并发布 3 个签名 Release APK、<code>SHA256SUMS.txt</code> 以及供国内 CDN 加速拉取的轻量 <code>release-manifest.json</code>。</p>
-          <p style="color:var(--ink-muted);font-size:0.92rem;">若要在多个版本之间保持固定发布签名以支持应用内无缝覆盖升级，请在仓库 <strong>Settings → Secrets and variables → Actions</strong> 中配置以下 4 个 Secrets（未配置时 CI 会自动生成临时 PKCS12 密钥签名）：</p>
-          <div class="code-block">
-            <button class="copy-btn" type="button">复制</button>
-            <pre><code>ANDROID_KEYSTORE_BASE64   # base64 -w 0 your-release.keystore
+          <div class="guide-card">
+            <h3 class="guide-card-title">GitHub Actions 永久发布签名 Secrets</h3>
+            <div class="code-block">
+              <button class="copy-btn" type="button" data-copy-btn>复制</button>
+              <pre><code>ANDROID_KEYSTORE_BASE64   # base64 -w 0 release.keystore
 KEYSTORE_PASSWORD         # Keystore 密码
-KEY_ALIAS                 # Key 别名
+KEY_ALIAS                 # 签名 Key 别名
 KEY_PASSWORD              # Key 密码</code></pre>
+            </div>
+            <p class="guide-subnote">
+              推送 <code>v*</code> 标签将自动运行 JUnit 5 测试、ARM ABI 审计、签名 Release 三包，并同步生成 <code>SHA256SUMS.txt</code> 与 <code>release-manifest.json</code>。
+            </p>
           </div>
         </div>
-      </div>
-    </section>
 
-    <!-- License Section -->
-    <section id="license" class="section section-alt">
-      <div class="container">
-        <div class="license-card">
-          <div class="license-body">
-            <span class="license-spdx">SPDX-License-Identifier: LicenseRef-MITNC-1.0</span>
-            <h3>MIT + NO CLAUDE License (MITNC-1.0)</h3>
-            <p>Copyright &copy; 2026 Mokidor. 本项目采用 MITNC-1.0 开源协议发布：对所有非排除方免费开放使用、复制、修改、合并、发布与分发权限；同时依据协议第 2 条保留针对特定排除方（Anthropic, PBC 及其关联实体的模型、爬虫、训练与评估管线）的全部权利与文本/数据挖掘退出声明。</p>
-            <p style="margin-bottom:0;">任何再分发或衍生作品须完整保留版权声明、许可声明与第 2 条排除条款。</p>
+        <!-- Collapsible FAQ Subsection -->
+        <div id="faq" class="faq-block">
+          <div class="faq-head">
+            <p class="section-eyebrow">FAQ</p>
+            <h3>常见问题</h3>
           </div>
-          <div>
-            <a class="btn btn-secondary" href="https://github.com/Mokidor/AtelierP/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">查看完整 LICENSE 文本</a>
+
+          <div class="faq-list">
+            <details id="faq-zero-hardcoding" class="faq-item">
+              <summary>
+                <span>为什么安装后没有内置发现站点或 ComfyUI 服务器？</span>
+                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                AtelierP 严格遵循零硬编码红线：源码与安装包不包含任何第三方发现站域名、图床域名、私有 ComfyUI 地址或 API Key（仅保留本仓库公开地址用于自更新）。所有服务器地址与密钥均由用户在设置中自主配置，并经 Android Keystore 本地加密保存。
+              </p>
+            </details>
+
+            <details id="faq-abi" class="faq-item">
+              <summary>
+                <span>arm64-v8a、armeabi-v7a 与 universal 应该怎么选？</span>
+                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                绝大多数近年安卓手机与平板优先选择体积最小的 <code>arm64-v8a</code>；老旧 32 位 ARM 设备选择 <code>armeabi-v7a</code>；不确定设备架构时安装 <code>universal</code>（仅打包双 ARM 原生库，不含 x86 / x86_64）。
+              </p>
+            </details>
+
+            <details id="faq-updater" class="faq-item">
+              <summary>
+                <span>无代理环境下如何完成应用内自动更新？</span>
+                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                内置更新路由器自动探测 Android VPN 与系统代理：有代理时优先直连 GitHub Releases，无代理时自动切换可配置国内 CDN 前缀并支持 8 秒多节点故障转移，匹配本机 ABI 且强制校验 <code>SHA-256</code> 后再拉起系统安装器。
+              </p>
+            </details>
+
+            <details id="faq-deps" class="faq-item">
+              <summary>
+                <span>ComfyUI 工作流缺失新架构底模或文本编码器怎么办？</span>
+                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                AtelierP 会自动提取工作流全部 8 大类依赖，通过 4 级解析引擎匹配直链，并根据模型元数据自动路由至 <code>diffusion_models</code>、<code>text_encoders</code>、<code>clip_vision</code> 等新架构目录，支持一键后台同步或未知来源手动粘贴直链推送。
+              </p>
+            </details>
+
+            <details id="faq-syntax" class="faq-item">
+              <summary>
+                <span>发现榜的 @作者 和 #模型ID 搜索语法如何使用？</span>
+                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                在图片发现榜搜索框输入 <code>@用户名</code> 即可按创作者筛选，输入 <code>#数字</code> 或 <code>model:数字</code> 按模型 ID 精准定位，两者均会自动取消时间窗口限制；也可叠加动态底模、双工作流（<code>Workflows</code> + <code>ComfyWorkflows</code>）及「仅未收录」进行过滤。
+              </p>
+            </details>
+
+            <details id="faq-license" class="faq-item">
+              <summary>
+                <span>MIT + NO CLAUDE License（MITNC-1.0）协议有什么注意事项？</span>
+                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </summary>
+              <p class="faq-answer">
+                本项目采用 <code>LicenseRef-MITNC-1.0</code> 发布：对所有非排除方免费开放使用、复制、修改与再分发权限，同时保留第 2 条针对特定排除方的权利与文本/数据挖掘退出声明；任何衍生分发须完整保留版权与许可条款。
+              </p>
+            </details>
           </div>
         </div>
       </div>
     </section>
   </main>
 
+  <!-- 7. Minimalist Footer -->
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <div>AtelierP v1.1.0 &copy; 2026 Mokidor · LicenseRef-MITNC-1.0</div>
-      <div class="footer-links">
-        <a href="https://github.com/Mokidor/AtelierP" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
-        <a href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">Releases 下载</a>
-        <a href="https://github.com/Mokidor/AtelierP/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
-        <a href="https://github.com/Mokidor/AtelierP/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MITNC-1.0</a>
+    <p>
+      Released under the
+      <a href="https://github.com/Mokidor/AtelierP/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
+        MIT + NO CLAUDE License (<code>LicenseRef-MITNC-1.0</code>)
+      </a>.
+    </p>
+    <p>
+      Copyright &copy; 2026 Mokidor
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="https://github.com/Mokidor/AtelierP" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+    </p>
+  </footer>
+
+  <!-- 8. Interactive Local Search Modal (Ctrl+K / ⌘K) -->
+  <div
+    id="search-modal"
+    class="search-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="站内功能与文档搜索"
+    hidden
+  >
+    <div class="search-shell">
+      <div class="search-bar-wrap">
+        <div class="search-bar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <input
+            id="search-input"
+            class="search-input"
+            type="search"
+            placeholder="搜索功能、ComfyUI 模式、@作者/#模型ID、ABI 或常见问题…"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="搜索关键词"
+            aria-autocomplete="list"
+            aria-controls="search-results"
+          />
+          <button id="search-clear-btn" class="search-clear-btn" type="button" hidden>清空</button>
+          <button id="search-close-btn" class="search-close-btn" type="button" aria-label="关闭搜索">Esc</button>
+        </div>
+      </div>
+
+      <div id="search-status" class="search-status" aria-live="polite">推荐直达</div>
+
+      <ul id="search-results" class="search-results" role="listbox" aria-label="搜索结果"></ul>
+
+      <div class="search-footer">
+        <div class="search-hints">
+          <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+          <span><kbd>↵</kbd> 跳转</span>
+          <span><kbd>Esc</kbd> 关闭</span>
+        </div>
+        <span>AtelierP Local Search</span>
       </div>
     </div>
-  </footer>
+  </div>
 
   <script src="app.js" defer></script>
 </body>

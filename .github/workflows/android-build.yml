@@ -15,7 +15,7 @@ on:
       release_tag:
         description: 'Release tag name (used for workflow_dispatch)'
         type: string
-        default: 'v1.1.0'
+        default: 'v1.2.0'
 
 permissions:
   contents: read
@@ -192,7 +192,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="${INPUT_RELEASE_TAG:-v1.1.0}"
+            TAG="${INPUT_RELEASE_TAG:-v1.2.0}"
           fi
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
 

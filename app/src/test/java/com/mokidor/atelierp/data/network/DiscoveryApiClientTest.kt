@@ -2,13 +2,17 @@ package com.mokidor.atelierp.data.network
 
 import com.mokidor.atelierp.data.repository.DiscoveryRepositoryImpl
 import com.mokidor.atelierp.domain.model.AppError
+import com.mokidor.atelierp.domain.model.DiscoveryCatalogDefaults
 import com.mokidor.atelierp.domain.model.DiscoveryPeriod
 import com.mokidor.atelierp.domain.model.DiscoveryQuery
+import com.mokidor.atelierp.domain.model.DiscoverySiteCatalog
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
 import com.mokidor.atelierp.domain.model.DiscoverySort
 import com.mokidor.atelierp.domain.model.DiscoveryTab
 import com.mokidor.atelierp.domain.model.PromptResource
 import com.mokidor.atelierp.domain.model.ServerSecret
+import com.mokidor.atelierp.domain.model.WorkflowTypeFilter
+import com.mokidor.atelierp.domain.repository.DiscoveryCatalogCacheStore
 import com.mokidor.atelierp.domain.repository.SecretStore
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
@@ -705,5 +709,261 @@ class DiscoveryApiClientTest {
         assertEquals("FACE123456", matches[0].sha256OrAutoV2Hash)
         assertEquals("loras", matches[0].suggestedSubdir)
         assertEquals("neon-cyber-v2.ckpt", matches[1].fileName)
+    }
+
+    @Test
+    fun fetchEnumsAndTagsWithCatalogCacheTtlForceRefreshAndOfflineFallback() = runTest {
+        val fakeSecretStore = object : SecretStore {
+            override suspend fun saveServerSecret(secretKeyId: String, secret: ServerSecret) = Unit
+            override suspend fun getServerSecret(secretKeyId: String): ServerSecret? = null
+            override suspend fun deleteServerSecret(secretKeyId: String) = Unit
+            override suspend fun saveSiteApiKey(secretKeyId: String, apiKey: String) = Unit
+            override suspend fun getSiteApiKey(secretKeyId: String): String? = "catalog-api-key"
+            override suspend fun deleteSiteApiKey(secretKeyId: String) = Unit
+        }
+        val cacheMap = LinkedHashMap<String, DiscoverySiteCatalog>()
+        val fakeCacheStore = object : DiscoveryCatalogCacheStore {
+            override suspend fun getCachedCatalog(siteId: String): DiscoverySiteCatalog? = cacheMap[siteId]
+            override suspend fun saveCatalog(catalog: DiscoverySiteCatalog) {
+                cacheMap[catalog.siteId] = catalog
+            }
+            override suspend fun clearCatalog(siteId: String) {
+                cacheMap.remove(siteId)
+            }
+        }
+        val repo = DiscoveryRepositoryImpl(
+            apiClient = client,
+            secretStore = fakeSecretStore,
+            catalogCacheStore = fakeCacheStore,
+        )
+        val site = testSite()
+
+        var enumsHits = 0
+        var tagsHits = 0
+        // 1. Live fetch with mixed array + object-map enum schemas and /api/v1/tags?limit=40
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl?.encodedPath) {
+                "/api/v1/enums" -> {
+                    enumsHits++
+                    assertEquals("Bearer catalog-api-key", request.getHeader("Authorization"))
+                    MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "ActiveBaseModel": ["MOSS Image", "Flux.1 D", "Anima"],
+                          "BaseModel": {
+                            "MOSSImage": "MOSS Image",
+                            "Flux1D": "Flux.1 D",
+                            "Anima": "Anima",
+                            "SD15": "SD 1.5"
+                          },
+                          "ModelType": {
+                            "Checkpoint": "Checkpoint",
+                            "LORA": "LORA",
+                            "Workflows": "Workflows",
+                            "ComfyWorkflows": "ComfyWorkflows"
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                }
+                "/api/v1/tags" -> {
+                    tagsHits++
+                    assertEquals("40", request.requestUrl?.queryParameter("limit"))
+                    assertEquals("Bearer catalog-api-key", request.getHeader("Authorization"))
+                    MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "items": [
+                            {"name": " anime "},
+                            {"name": "cyberpunk"},
+                            {"name": "ANIME"},
+                            {"name": "portrait"}
+                          ]
+                        }
+                        """.trimIndent(),
+                    )
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val fresh = repo.fetchSiteCatalog(site, forceRefresh = false)
+        assertFalse(fresh.isFallback)
+        assertEquals(listOf("MOSS Image", "Flux.1 D", "Anima"), fresh.activeBaseModels)
+        assertEquals(listOf("MOSS Image", "Flux.1 D", "Anima", "SD 1.5"), fresh.allBaseModels)
+        assertEquals(listOf("Checkpoint", "LORA", "Workflows", "ComfyWorkflows"), fresh.modelTypes)
+        assertEquals(listOf("anime", "cyberpunk", "portrait"), fresh.popularTags)
+        assertEquals(1, enumsHits)
+        assertEquals(1, tagsHits)
+
+        // 2. Within 30-min TTL: returns cached catalog with ZERO additional network requests
+        val cachedHit = repo.fetchSiteCatalog(site, forceRefresh = false)
+        assertEquals(fresh, cachedHit)
+        assertEquals(1, enumsHits)
+        assertEquals(1, tagsHits)
+
+        // 3. forceRefresh=true bypasses valid TTL cache and re-fetches
+        val refreshed = repo.fetchSiteCatalog(site, forceRefresh = true)
+        assertFalse(refreshed.isFallback)
+        assertEquals(2, enumsHits)
+        assertEquals(2, tagsHits)
+
+        // 4. Offline / 500 with stale cache present -> returns stale cache safely
+        cacheMap[site.id] = fresh.copy(fetchedAtMs = System.currentTimeMillis() - DiscoverySiteCatalog.DEFAULT_TTL_MS - 60_000L)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setResponseCode(500)
+        }
+        val staleFallback = repo.fetchSiteCatalog(site, forceRefresh = false)
+        assertFalse(staleFallback.isFallback)
+        assertEquals(fresh.activeBaseModels, staleFallback.activeBaseModels)
+
+        // 5. Offline / 500 with NO cache -> returns built-in fallbackCatalog
+        cacheMap.clear()
+        val offlineFallback = repo.fetchSiteCatalog(site, forceRefresh = false)
+        assertTrue(offlineFallback.isFallback)
+        assertEquals(DiscoveryCatalogDefaults.defaultActiveBaseModels, offlineFallback.activeBaseModels)
+    }
+
+    @Test
+    fun fetchImagesPassesBaseModelsParsesBaseModelAndRoutesAuthorAndModelIdWithoutPeriodOrBrowsingLevel() = runTest {
+        val sampleBody = """
+            {
+              "items": [
+                {
+                  "id": 601,
+                  "url": "$baseUrl/media/moss_art.png",
+                  "width": 1024,
+                  "height": 1024,
+                  "baseModel": "MOSS Image",
+                  "username": "alice_creator",
+                  "meta": {"prompt": "celestial palace"}
+                },
+                {
+                  "id": 602,
+                  "url": "$baseUrl/media/meta_fallback.png",
+                  "width": 1024,
+                  "height": 1024,
+                  "username": "bob_creator",
+                  "meta": {"prompt": "forest", "baseModel": "Flux.2"}
+                }
+              ],
+              "metadata": {}
+            }
+        """.trimIndent()
+
+        // 1. baseModels passthrough + parsing both top-level and meta.baseModel
+        server.enqueue(MockResponse().setResponseCode(200).setBody(sampleBody))
+        val page = client.fetchImages(
+            site = testSite(),
+            apiKey = null,
+            query = DiscoveryQuery(
+                tab = DiscoveryTab.IMAGES,
+                baseModel = "MOSS Image",
+                period = DiscoveryPeriod.WEEK,
+            ),
+        ).getOrThrow()
+
+        val reqBaseModel = server.takeRequest()
+        assertEquals("/api/v1/images", reqBaseModel.requestUrl?.encodedPath)
+        assertEquals("MOSS Image", reqBaseModel.requestUrl?.queryParameter("baseModels"))
+        assertEquals("Week", reqBaseModel.requestUrl?.queryParameter("period"))
+        assertNull("browsingLevel must NEVER be sent", reqBaseModel.requestUrl?.queryParameter("browsingLevel"))
+        assertEquals("MOSS Image", page.items[0].baseModel)
+        assertEquals("Flux.2", page.items[1].baseModel)
+
+        // 2. @author smart search -> username=alice_creator, period OMITTED, ZERO browsingLevel
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"items":[],"metadata":{}}"""))
+        assertTrue(
+            client.fetchImages(
+                site = testSite(),
+                apiKey = null,
+                query = DiscoveryQuery(
+                    tab = DiscoveryTab.IMAGES,
+                    query = "@alice_creator",
+                    period = DiscoveryPeriod.MONTH,
+                ),
+            ).isSuccess,
+        )
+        val reqAuthor = server.takeRequest()
+        assertEquals("alice_creator", reqAuthor.requestUrl?.queryParameter("username"))
+        assertNull("period must be omitted when username is set", reqAuthor.requestUrl?.queryParameter("period"))
+        assertNull("browsingLevel must NEVER be sent", reqAuthor.requestUrl?.queryParameter("browsingLevel"))
+
+        // 3. #modelId smart search -> modelId=98765, period OMITTED, ZERO browsingLevel
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"items":[],"metadata":{}}"""))
+        assertTrue(
+            client.fetchImages(
+                site = testSite(),
+                apiKey = null,
+                query = DiscoveryQuery(
+                    tab = DiscoveryTab.IMAGES,
+                    query = "#98765",
+                    period = DiscoveryPeriod.WEEK,
+                ),
+            ).isSuccess,
+        )
+        val reqModelId = server.takeRequest()
+        assertEquals("98765", reqModelId.requestUrl?.queryParameter("modelId"))
+        assertNull("period must be omitted when modelId is set", reqModelId.requestUrl?.queryParameter("period"))
+        assertNull("browsingLevel must NEVER be sent", reqModelId.requestUrl?.queryParameter("browsingLevel"))
+    }
+
+    @Test
+    fun fetchModelsPassesTagAndWorkflowsDualTypesWithoutBrowsingLevel() = runTest {
+        // 1. Models tab with tag + username
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"items":[],"metadata":{}}"""))
+        assertTrue(
+            client.fetchModels(
+                site = testSite(),
+                apiKey = null,
+                query = DiscoveryQuery(
+                    tab = DiscoveryTab.MODELS,
+                    tag = "cyberpunk",
+                    username = "neon_maker",
+                    baseModel = "MOSS Image",
+                ),
+            ).isSuccess,
+        )
+        val reqTag = server.takeRequest()
+        assertEquals("/api/v1/models", reqTag.requestUrl?.encodedPath)
+        assertEquals("cyberpunk", reqTag.requestUrl?.queryParameter("tag"))
+        assertEquals("neon_maker", reqTag.requestUrl?.queryParameter("username"))
+        assertEquals("MOSS Image", reqTag.requestUrl?.queryParameter("baseModels"))
+        assertNull("browsingLevel must NEVER be sent", reqTag.requestUrl?.queryParameter("browsingLevel"))
+
+        // 2. Workflows tab ALL -> repeated types=Workflows&types=ComfyWorkflows
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"items":[],"metadata":{}}"""))
+        assertTrue(
+            client.fetchModels(
+                site = testSite(),
+                apiKey = null,
+                query = DiscoveryQuery(
+                    tab = DiscoveryTab.WORKFLOWS,
+                    workflowTypeFilter = WorkflowTypeFilter.ALL,
+                ),
+            ).isSuccess,
+        )
+        val reqDualWf = server.takeRequest()
+        assertEquals(
+            listOf("Workflows", "ComfyWorkflows"),
+            reqDualWf.requestUrl?.queryParameterValues("types"),
+        )
+        assertNull("browsingLevel must NEVER be sent", reqDualWf.requestUrl?.queryParameter("browsingLevel"))
+
+        // 3. Workflows tab COMFY_WORKFLOWS -> single types=ComfyWorkflows
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"items":[],"metadata":{}}"""))
+        assertTrue(
+            client.fetchModels(
+                site = testSite(),
+                apiKey = null,
+                query = DiscoveryQuery(
+                    tab = DiscoveryTab.WORKFLOWS,
+                    workflowTypeFilter = WorkflowTypeFilter.COMFY_WORKFLOWS,
+                ),
+            ).isSuccess,
+        )
+        val reqComfyWf = server.takeRequest()
+        assertEquals(listOf("ComfyWorkflows"), reqComfyWf.requestUrl?.queryParameterValues("types"))
+        assertNull("browsingLevel must NEVER be sent", reqComfyWf.requestUrl?.queryParameter("browsingLevel"))
     }
 }

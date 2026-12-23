@@ -15,12 +15,19 @@ data class DiscoveryContentFilters(
     val onlyWithWorkflow: Boolean = false,
     val onlyWithPrompt: Boolean = false,
     val onlyWithLora: Boolean = false,
+    val onlyUncollected: Boolean = false,
 ) {
     val isActive: Boolean
         get() = mediaFilter != MediaFilter.ALL ||
             onlyWithWorkflow ||
             onlyWithPrompt ||
             onlyWithLora
+
+    val hasUncollectedFilter: Boolean
+        get() = onlyUncollected
+
+    val hasAnyFilter: Boolean
+        get() = isActive || onlyUncollected
 
     val isSparseImageFilter: Boolean
         get() = onlyWithWorkflow ||
@@ -91,6 +98,7 @@ data class DiscoveryImageItem(
     val resources: List<PromptResource> = emptyList(),
     val loraCount: Int = 0,
     val mediaType: String = "",
+    val baseModel: String = "",
 ) {
     val hasPrompt: Boolean
         get() = !meta?.positivePrompt.isNullOrBlank()
@@ -172,4 +180,10 @@ data class DiscoveryQuery(
     val nsfw: Boolean = false,
     val filters: DiscoveryContentFilters = DiscoveryContentFilters(),
     val seenIds: Set<Long> = emptySet(),
+    val tag: String = "",
+    val username: String = "",
+    val modelId: String = "",
+    val workflowTypeFilter: WorkflowTypeFilter = WorkflowTypeFilter.ALL,
+    val genreCategoryId: String = "",
+    val onlyUncollected: Boolean = false,
 )

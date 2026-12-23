@@ -6,6 +6,7 @@ import com.mokidor.atelierp.BuildConfig
 import com.mokidor.atelierp.data.local.AppSettingsStore
 import com.mokidor.atelierp.data.local.AtelierDatabase
 import com.mokidor.atelierp.data.local.DependencySettingsPreferencesStore
+import com.mokidor.atelierp.data.local.DiscoveryCatalogPreferencesStore
 import com.mokidor.atelierp.data.local.DiscoveryFilterPreferencesStore
 import com.mokidor.atelierp.data.local.EncryptedSecretStore
 import com.mokidor.atelierp.data.local.LocalImageStoreImpl
@@ -35,6 +36,7 @@ import com.mokidor.atelierp.domain.repository.BackupRepository
 import com.mokidor.atelierp.domain.repository.ComfyUiRepository
 import com.mokidor.atelierp.domain.repository.DependencySettingsStore
 import com.mokidor.atelierp.domain.repository.DependencySyncGateway
+import com.mokidor.atelierp.domain.repository.DiscoveryCatalogCacheStore
 import com.mokidor.atelierp.domain.repository.DiscoveryFilterStore
 import com.mokidor.atelierp.domain.repository.DiscoveryRepository
 import com.mokidor.atelierp.domain.repository.DiscoverySiteRepository
@@ -66,6 +68,7 @@ class AppContainer(context: Context) : GenerationWorkerDependencies, ModelSyncWo
     override val localImageStore: LocalImageStore = LocalImageStoreImpl(appContext)
     val appSettingsStore: AppSettingsStore = AppSettingsStore(appContext)
     val discoveryFilterStore: DiscoveryFilterStore = DiscoveryFilterPreferencesStore(appContext)
+    val discoveryCatalogCacheStore: DiscoveryCatalogCacheStore = DiscoveryCatalogPreferencesStore(appContext)
     val dependencySettingsStore: DependencySettingsStore = DependencySettingsPreferencesStore(appContext)
 
     val comfyUiApiClient: ComfyUiApiClient = ComfyUiApiClient(
@@ -113,6 +116,7 @@ class AppContainer(context: Context) : GenerationWorkerDependencies, ModelSyncWo
     val discoveryRepository: DiscoveryRepository = DiscoveryRepositoryImpl(
         apiClient = discoveryApiClient,
         secretStore = secretStore,
+        catalogCacheStore = discoveryCatalogCacheStore,
     )
 
     val modelDownloadUrlResolver: ModelDownloadUrlResolver = ModelDownloadUrlResolver(

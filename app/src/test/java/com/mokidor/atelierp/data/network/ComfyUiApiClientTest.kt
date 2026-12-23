@@ -426,6 +426,15 @@ class ComfyUiApiClientTest {
         assertEquals("loras", submitted.targetDir)
         assertEquals(0.5f, submitted.progress, 0.001f)
 
+        val submitReq = server.takeRequest()
+        assertEquals("POST", submitReq.method)
+        assertEquals("/colab_downloader/download", submitReq.path)
+        val submitBody = submitReq.body.readUtf8()
+        assertTrue("Expected subdir field in payload: $submitBody", submitBody.contains("\"subdir\":\"loras\""))
+        assertTrue("Expected dir field in payload: $submitBody", submitBody.contains("\"dir\":\"loras\""))
+        assertTrue("Expected target_dir field in payload: $submitBody", submitBody.contains("\"target_dir\":\"loras\""))
+        assertTrue("Expected url field in payload: $submitBody", submitBody.contains("\"url\":\"$baseUrl/files/style.safetensors\""))
+
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
                 """{"tasks":[{"id":"dl-42","url":"$baseUrl/files/style.safetensors","target_dir":"loras","filename":"style.safetensors","status":"completed","progress":100}]}""",
@@ -435,6 +444,72 @@ class ComfyUiApiClientTest {
         assertEquals(1, tasks.size)
         assertEquals("completed", tasks[0].status)
         assertEquals(1.0f, tasks[0].progress, 0.001f)
+        server.takeRequest()
+    }
+
+    @Test
+    fun colabDownloaderRealPayloadAndChineseStatusProgressParsing() = runTest {
+        // Real colab_model_downloader POST returns {"ok": true}
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok": true}"""))
+        val postResult = client.submitRemoteDownload(
+            server = testServer(),
+            secret = null,
+            url = "https://weights.example/qwen_3_4b.safetensors",
+            targetDir = "text_encoders",
+            filename = "qwen_3_4b.safetensors",
+        ).getOrThrow()
+        assertEquals("text_encoders", postResult.targetDir)
+        assertEquals("qwen_3_4b.safetensors", postResult.filename)
+        assertEquals("https://weights.example/qwen_3_4b.safetensors", postResult.url)
+        val postReq = server.takeRequest()
+        assertEquals("/colab_downloader/download", postReq.path)
+        val postBody = postReq.body.readUtf8()
+        assertTrue(postBody.contains("\"subdir\":\"text_encoders\""))
+        assertTrue(postBody.contains("\"dir\":\"text_encoders\""))
+        assertTrue(postBody.contains("\"target_dir\":\"text_encoders\""))
+        assertTrue(postBody.contains("\"url\":\"https://weights.example/qwen_3_4b.safetensors\""))
+
+        // Real colab_model_downloader GET /colab_downloader/tasks returns subdir + Chinese status text without numeric progress
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "tasks": [
+                    {
+                      "subdir": "text_encoders",
+                      "url": "https://weights.example/qwen_3_4b.safetensors",
+                      "filename": "qwen_3_4b.safetensors",
+                      "status": "正在下载: 45% (120MiB/s, 剩余 10s)"
+                    },
+                    {
+                      "subdir": "vae",
+                      "url": "https://weights.example/ae.safetensors",
+                      "filename": "ae.safetensors",
+                      "status": "下载完成: ae.safetensors (320.0 MB)"
+                    },
+                    {
+                      "subdir": "loras",
+                      "url": "https://weights.example/style.safetensors",
+                      "filename": "style.safetensors",
+                      "status": "已存在，跳过 (style.safetensors)"
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        val tasks = client.listRemoteDownloadTasks(testServer(), null).getOrThrow()
+        assertEquals(3, tasks.size)
+
+        assertEquals("text_encoders", tasks[0].targetDir)
+        assertEquals("qwen_3_4b.safetensors", tasks[0].filename)
+        assertEquals(0.45f, tasks[0].progress, 0.001f)
+
+        assertEquals("vae", tasks[1].targetDir)
+        assertEquals(1.0f, tasks[1].progress, 0.001f)
+
+        assertEquals("loras", tasks[2].targetDir)
+        assertEquals(1.0f, tasks[2].progress, 0.001f)
     }
 
     @Test

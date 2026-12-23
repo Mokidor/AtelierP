@@ -578,4 +578,173 @@ class ComfyModelSyncEngineTest {
             advanceUntilIdle()
             assertNotNull(engine.latestSyncNotice.value)
         }
+
+    @Test
+    fun `routes new-architecture weights, text encoders, and siglip clip_vision to exact ComfyUI subdirs`() =
+        runTest {
+            val prompt = PromptEntry(
+                id = "prompt-new-arch",
+                title = "New Architecture Routing Prompt",
+                positivePrompt = "futuristic neon",
+                baseModel = "MOSS Image",
+                resources = listOf(
+                    // Labeled Checkpoint/checkpoints by upstream, identified via prompt.baseModel = "MOSS Image"
+                    PromptResource(
+                        name = "Custom Studio Weight",
+                        fileName = "custom_v1_bf16.safetensors",
+                        type = "Checkpoint",
+                        suggestedSubdir = "checkpoints",
+                        downloadUrl = "https://weights.example.test/moss_custom.safetensors",
+                    ),
+                    // New-arch diffusion weights (Anima / Chroma / HiDream / LTXV / MiniMax / Ernie)
+                    PromptResource(
+                        name = "Chroma Unlocked",
+                        fileName = "chroma_unlocked_v48.safetensors",
+                        type = "Checkpoint",
+                        suggestedSubdir = "checkpoints",
+                        downloadUrl = "https://weights.example.test/chroma.safetensors",
+                    ),
+                    PromptResource(
+                        name = "LTXV Video",
+                        fileName = "ltxv_13b_fp8.safetensors",
+                        type = "Checkpoint",
+                        suggestedSubdir = "checkpoints",
+                        downloadUrl = "https://weights.example.test/ltxv.safetensors",
+                    ),
+                    PromptResource(
+                        name = "Ernie Image",
+                        fileName = "ernie_image_bf16.safetensors",
+                        type = "Checkpoint",
+                        suggestedSubdir = "checkpoints",
+                        downloadUrl = "https://weights.example.test/ernie.safetensors",
+                    ),
+                    // Text encoders (umt5, gemma, llama)
+                    PromptResource(
+                        name = "Gemma Encoder",
+                        fileName = "gemma_3_4b_it.safetensors",
+                        type = "Checkpoint",
+                        suggestedSubdir = "checkpoints",
+                        downloadUrl = "https://weights.example.test/gemma.safetensors",
+                    ),
+                    PromptResource(
+                        name = "Llama Text Encoder",
+                        fileName = "llama_3_8b_fp8.safetensors",
+                        type = "Checkpoint",
+                        suggestedSubdir = "checkpoints",
+                        downloadUrl = "https://weights.example.test/llama.safetensors",
+                    ),
+                    // CLIP Vision / SigLIP
+                    PromptResource(
+                        name = "SigLIP Vision",
+                        fileName = "siglip_so400m_patch14.safetensors",
+                        type = "Checkpoint",
+                        suggestedSubdir = "checkpoints",
+                        downloadUrl = "https://weights.example.test/siglip.safetensors",
+                    ),
+                ),
+            )
+
+            val promptRepo = FakePromptRepository(listOf(prompt))
+            val serverRepo = FakeServerRepository(
+                testServer(
+                    supportsColabDownloader = true,
+                    colabDownloadDirs = listOf(
+                        "checkpoints",
+                        "diffusion_models",
+                        "text_encoders",
+                        "clip_vision",
+                        "loras",
+                        "vae",
+                    ),
+                ),
+            )
+            val settingsStore = FakeDependencySettingsStore()
+            val comfyRepo = FakeComfyUiRepository(
+                fetchResourcesHandler = { Result.success(ServerResources()) },
+            )
+            val engine = ComfyModelSyncEngine(
+                context = null,
+                serverRepository = serverRepo,
+                comfyUiRepository = comfyRepo,
+                promptRepository = promptRepo,
+                discoverySiteRepository = FakeDiscoverySiteRepository(),
+                dependencySettingsStore = settingsStore,
+                urlResolver = ModelDownloadUrlResolver(StubDiscoveryRepository(), settingsStore),
+                scope = this,
+            )
+
+            val summary = engine.syncPromptDependencies("prompt-new-arch", forceTriggerDownloads = true)
+            assertEquals(7, summary.triggered.size)
+
+            val dirByFile = comfyRepo.submittedDownloads.associate { it.filename to it.targetDir }
+            assertEquals("diffusion_models", dirByFile["custom_v1_bf16.safetensors"])
+            assertEquals("diffusion_models", dirByFile["chroma_unlocked_v48.safetensors"])
+            assertEquals("diffusion_models", dirByFile["ltxv_13b_fp8.safetensors"])
+            assertEquals("diffusion_models", dirByFile["ernie_image_bf16.safetensors"])
+            assertEquals("text_encoders", dirByFile["gemma_3_4b_it.safetensors"])
+            assertEquals("text_encoders", dirByFile["llama_3_8b_fp8.safetensors"])
+            assertEquals("clip_vision", dirByFile["siglip_so400m_patch14.safetensors"])
+        }
+
+    @Test
+    fun `submitRemoteDownload HTTP 400 puts items into failedToTrigger not unresolved and surfaces real error reason`() =
+        runTest {
+            val prompt = PromptEntry(
+                id = "prompt-submit-400",
+                title = "Submit 400 Error Prompt",
+                positivePrompt = "neon skyline",
+                resources = listOf(
+                    PromptResource(
+                        name = "qwen_3_4b",
+                        fileName = "qwen_3_4b.safetensors",
+                        type = "TextEncoder",
+                        suggestedSubdir = "text_encoders",
+                        downloadUrl = "https://weights.example.test/qwen_3_4b.safetensors",
+                    ),
+                    PromptResource(
+                        name = "ae",
+                        fileName = "ae.safetensors",
+                        type = "VAE",
+                        suggestedSubdir = "vae",
+                        downloadUrl = "https://weights.example.test/ae.safetensors",
+                    ),
+                ),
+            )
+            val promptRepo = FakePromptRepository(listOf(prompt))
+            val serverRepo = FakeServerRepository(testServer(supportsColabDownloader = true))
+            val settingsStore = FakeDependencySettingsStore()
+            val error400 = com.mokidor.atelierp.domain.model.UserErrorMapper.fromHttpStatus(
+                statusCode = 400,
+                responseBody = """{"error": "目录与 URL 不能为空"}""",
+            )
+            val comfyRepo = FakeComfyUiRepository(
+                fetchResourcesHandler = { Result.success(ServerResources()) },
+                submitHandler = { _, _, _ -> Result.failure(error400) },
+            )
+            val engine = ComfyModelSyncEngine(
+                context = null,
+                serverRepository = serverRepo,
+                comfyUiRepository = comfyRepo,
+                promptRepository = promptRepo,
+                discoverySiteRepository = FakeDiscoverySiteRepository(),
+                dependencySettingsStore = settingsStore,
+                urlResolver = ModelDownloadUrlResolver(StubDiscoveryRepository(), settingsStore),
+                scope = this,
+            )
+
+            val summary = engine.syncPromptDependencies("prompt-submit-400", forceTriggerDownloads = true)
+            assertTrue(summary.triggered.isEmpty())
+            assertTrue(summary.unresolved.isEmpty(), "Failed download submissions must NOT be placed into unresolved")
+            assertEquals(2, summary.failedToTrigger.size)
+            assertTrue(summary.failedToTrigger.all { it.status == DependencyInstallStatus.MISSING_WITH_URL })
+            assertEquals(
+                setOf("qwen_3_4b.safetensors", "ae.safetensors"),
+                summary.failedToTrigger.map { it.resource.fileName }.toSet(),
+            )
+
+            val msg = summary.toUserSummaryMessage(collectedWithWorkflow = false)
+            assertTrue(!msg.contains("未解析"), "Summary message must NOT falsely say 未解析: $msg")
+            assertTrue(msg.contains("2 个缺失依赖提交下载失败"), "Expected failed count in message: $msg")
+            assertTrue(msg.contains("目录与 URL 不能为空"), "Expected real HTTP 400 error reason in message: $msg")
+        }
 }

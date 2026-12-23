@@ -3,14 +3,20 @@ package com.mokidor.atelierp.data.repository
 import com.mokidor.atelierp.data.network.DiscoveryApiClient
 import com.mokidor.atelierp.domain.comfyui.DiscoveryContentFilterMatcher
 import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
+import com.mokidor.atelierp.domain.model.DiscoveryCatalogDefaults
 import com.mokidor.atelierp.domain.model.DiscoveryImageItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelItem
 import com.mokidor.atelierp.domain.model.DiscoveryPage
 import com.mokidor.atelierp.domain.model.DiscoveryQuery
+import com.mokidor.atelierp.domain.model.DiscoverySiteCatalog
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
+import com.mokidor.atelierp.domain.model.ImageGenreCategories
+import com.mokidor.atelierp.domain.model.ImageSearchSyntax
+import com.mokidor.atelierp.domain.model.ImageSearchSyntaxParser
 import com.mokidor.atelierp.domain.model.PromptResource
 import com.mokidor.atelierp.domain.model.ResolvedModelVersion
 import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
+import com.mokidor.atelierp.domain.repository.DiscoveryCatalogCacheStore
 import com.mokidor.atelierp.domain.repository.DiscoveryRepository
 import com.mokidor.atelierp.domain.repository.SecretStore
 import kotlinx.coroutines.CancellationException
@@ -22,12 +28,14 @@ import kotlinx.coroutines.sync.withPermit
 
 /**
  * [DiscoveryRepository] implementation resolving optional per-site API keys from [SecretStore],
- * delegating HTTP calls to [DiscoveryApiClient], executing Smart Multi-Page Cursor Auto-Backfill
- * for active content filters, and running bounded concurrent resource enrichment.
+ * delegating HTTP calls to [DiscoveryApiClient], caching per-site dynamic catalogs via
+ * [DiscoveryCatalogCacheStore], executing Smart Multi-Page Cursor Auto-Backfill for active content
+ * filters / keyword & genre scans, and running bounded concurrent resource enrichment.
  */
 class DiscoveryRepositoryImpl(
     private val apiClient: DiscoveryApiClient,
     private val secretStore: SecretStore,
+    private val catalogCacheStore: DiscoveryCatalogCacheStore? = null,
 ) : DiscoveryRepository {
 
     override suspend fun fetchImages(
@@ -119,6 +127,91 @@ class DiscoveryRepositoryImpl(
             apiKey = resolveApiKey(site),
             fileName = fileName,
         )
+
+    override suspend fun fetchSiteCatalog(
+        site: DiscoverySiteConfig,
+        forceRefresh: Boolean,
+    ): DiscoverySiteCatalog {
+        val cached = try {
+            catalogCacheStore?.getCachedCatalog(site.id)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (cached != null && !forceRefresh && !cached.isExpired()) {
+            return cached
+        }
+
+        val apiKey = resolveApiKey(site)
+        val (enumsResult, tagsResult) = coroutineScope {
+            val enumsDeferred = async {
+                try {
+                    apiClient.fetchEnums(site = site, apiKey = apiKey)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+            }
+            val tagsDeferred = async {
+                try {
+                    apiClient.fetchPopularTags(
+                        site = site,
+                        apiKey = apiKey,
+                        limit = DEFAULT_POPULAR_TAGS_LIMIT,
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+            }
+            enumsDeferred.await() to tagsDeferred.await()
+        }
+
+        val fetchedEnums = enumsResult.getOrNull()
+        val hasValidEnums = fetchedEnums != null &&
+            (fetchedEnums.activeBaseModels.isNotEmpty() || fetchedEnums.allBaseModels.isNotEmpty())
+
+        if (hasValidEnums) {
+            val enums = fetchedEnums!!
+            val activeBaseModels = enums.activeBaseModels.ifEmpty { enums.allBaseModels }
+            val allBaseModels = enums.allBaseModels.ifEmpty { enums.activeBaseModels }
+            val modelTypes = enums.modelTypes.ifEmpty {
+                cached?.modelTypes?.takeIf { it.isNotEmpty() }
+                    ?: DiscoveryCatalogDefaults.defaultModelTypes
+            }
+            val popularTags = tagsResult.getOrNull()?.takeIf { it.isNotEmpty() }
+                ?: cached?.popularTags?.takeIf { it.isNotEmpty() }
+                ?: DiscoveryCatalogDefaults.defaultPopularTags
+
+            val freshCatalog = DiscoverySiteCatalog(
+                siteId = site.id,
+                activeBaseModels = activeBaseModels,
+                allBaseModels = allBaseModels,
+                modelTypes = modelTypes,
+                popularTags = popularTags,
+                fetchedAtMs = System.currentTimeMillis(),
+                isFallback = false,
+            )
+            try {
+                catalogCacheStore?.saveCatalog(freshCatalog)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Non-fatal cache write error
+            }
+            return freshCatalog
+        }
+
+        if (cached != null && (cached.activeBaseModels.isNotEmpty() || cached.allBaseModels.isNotEmpty())) {
+            return cached
+        }
+
+        return DiscoveryCatalogDefaults.fallbackCatalog(site.id)
+    }
 
     override suspend fun enrichResources(
         site: DiscoverySiteConfig,
@@ -224,11 +317,14 @@ class DiscoveryRepositoryImpl(
 
     companion object {
         const val MAX_IMAGE_SCAN_PAGES = 4
+        const val MAX_IMAGE_SEARCH_SCAN_PAGES = 5
         const val MAX_MODEL_SCAN_PAGES = 3
+        const val IMAGE_SEARCH_UPSTREAM_LIMIT = 100
         const val IMAGE_SPARSE_UPSTREAM_LIMIT = 100
         const val IMAGE_STANDARD_UPSTREAM_LIMIT = 60
         const val MODEL_UPSTREAM_LIMIT = 50
         const val MAX_MODEL_PREVIEWS = DiscoveryContentFilterMatcher.DEFAULT_MAX_MODEL_PREVIEWS
+        const val DEFAULT_POPULAR_TAGS_LIMIT = 40
 
         private const val MAX_CONCURRENT_LOOKUPS = 4
         private val PLACEHOLDER_NAME_REGEX = Regex("""^[A-Za-z]+\s+#[A-Za-z0-9]+$""")
@@ -236,6 +332,15 @@ class DiscoveryRepositoryImpl(
         /**
          * Smart Multi-Page Cursor Auto-Backfill for Images tab.
          *
+         * - Keyword search ([ImageSearchSyntax.Keyword]) or active genre category
+         *   (`genreCategoryId` non-blank and != `all`): scales upstream limit to
+         *   [IMAGE_SEARCH_UPSTREAM_LIMIT] (100) and scans up to [MAX_IMAGE_SEARCH_SCAN_PAGES] (5)
+         *   pages, filtering every item through BOTH
+         *   [DiscoveryContentFilterMatcher.matchesImageSearchAndGenre] AND
+         *   [DiscoveryContentFilterMatcher.matchesImage].
+         * - Native `@author` ([ImageSearchSyntax.Username]) or `#modelId`/`model:id`
+         *   ([ImageSearchSyntax.ModelId]): passed directly to upstream (omitting `period`) and
+         *   keeps regular filter/single-page behavior unless a genre filter is also active.
          * - Unfiltered (`!query.filters.isActive`): single request at `query.limit` (default 24).
          * - Filtered (`query.filters.isActive`): scales upstream limit to 100 (sparse) or 60 (standard),
          *   scans up to [MAX_IMAGE_SCAN_PAGES] (4) pages, deduplicates via `HashSet<Long>(query.seenIds)`
@@ -247,6 +352,35 @@ class DiscoveryRepositoryImpl(
             fetchPage: suspend (DiscoveryQuery) -> Result<DiscoveryPage<DiscoveryImageItem>>,
         ): Result<DiscoveryPage<DiscoveryImageItem>> {
             val filters = query.filters
+            val parsedSyntax = ImageSearchSyntaxParser.parse(query.query)
+            val keyword = (parsedSyntax as? ImageSearchSyntax.Keyword)?.keyword.orEmpty()
+            val cleanGenreId = query.genreCategoryId.trim()
+            val hasActiveGenre = cleanGenreId.isNotEmpty() &&
+                !cleanGenreId.equals(ImageGenreCategories.ALL_ID, ignoreCase = true)
+            val isKeywordOrGenreScan = parsedSyntax is ImageSearchSyntax.Keyword || hasActiveGenre
+
+            if (isKeywordOrGenreScan) {
+                return executeMultiPageBackfill(
+                    query = query,
+                    upstreamLimit = IMAGE_SEARCH_UPSTREAM_LIMIT,
+                    maxScanPages = MAX_IMAGE_SEARCH_SCAN_PAGES,
+                    idOf = { it.id },
+                    transformMatch = { item ->
+                        val matchesSearchAndGenre = DiscoveryContentFilterMatcher.matchesImageSearchAndGenre(
+                            image = item,
+                            keyword = keyword,
+                            genreCategoryId = cleanGenreId,
+                        )
+                        if (matchesSearchAndGenre && DiscoveryContentFilterMatcher.matchesImage(item, filters)) {
+                            item
+                        } else {
+                            null
+                        }
+                    },
+                    fetchPage = fetchPage,
+                )
+            }
+
             if (!filters.isActive) {
                 val singleResult = fetchPage(query)
                 if (singleResult.isFailure) return singleResult

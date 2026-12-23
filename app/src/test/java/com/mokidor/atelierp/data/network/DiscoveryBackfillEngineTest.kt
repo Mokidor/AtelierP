@@ -619,4 +619,138 @@ class DiscoveryBackfillEngineTest {
         assertEquals(1, unfilteredModels.items[0].loraCount)
         assertEquals("6001", unfilteredModels.items[0].selectedPreview?.id)
     }
+
+    @Test
+    fun imagesKeywordAndGenreScanRunsFivePagesByHundredAndHandlesPartialFailureAndNativeSyntax() = runTest {
+        // 1. Keyword search scans up to 5 pages x limit=100, matching prompt/baseModel/username/resources + filters
+        val observedLimits = mutableListOf<Int>()
+        var pageCall = 0
+        val keywordRes = DiscoveryRepositoryImpl.fetchImagesWithBackfill(
+            query = DiscoveryQuery(
+                tab = DiscoveryTab.IMAGES,
+                query = "moss portrait",
+                limit = 24,
+                filters = DiscoveryContentFilters(onlyWithPrompt = true),
+            ),
+        ) { pageQuery ->
+            observedLimits.add(pageQuery.limit)
+            pageCall++
+            val baseId = (pageCall - 1) * 100L
+            val items = (1L..100L).map { offset ->
+                val id = baseId + offset
+                val matches = offset <= 2L
+                sampleImage(id = id, hasPrompt = true).copy(
+                    baseModel = if (matches) "MOSS Image" else "SD 1.5",
+                    meta = ParsedMetadata(
+                        positivePrompt = if (matches) "studio portrait lighting $id" else "empty landscape $id",
+                    ),
+                )
+            }
+            Result.success(
+                DiscoveryPage(
+                    items = items,
+                    nextCursor = "kw_cursor_${pageCall + 1}",
+                ),
+            )
+        }.getOrThrow()
+
+        assertEquals(5, pageCall)
+        assertEquals(5, keywordRes.scannedPages)
+        assertEquals(500, keywordRes.scannedCount)
+        assertEquals(10, keywordRes.items.size)
+        assertEquals(listOf(100, 100, 100, 100, 100), observedLimits)
+        assertEquals("kw_cursor_6", keywordRes.nextCursor)
+
+        // 2. Genre category scan ("anime") runs up to 5 pages x 100, excludes negativePrompt-only hits,
+        //    and preserves pages 1..2 matches when page 3 fails (partial-failure resilience)
+        val genreLimits = mutableListOf<Int>()
+        var genreCall = 0
+        val genreRes = DiscoveryRepositoryImpl.fetchImagesWithBackfill(
+            query = DiscoveryQuery(
+                tab = DiscoveryTab.IMAGES,
+                genreCategoryId = "anime",
+                limit = 24,
+            ),
+        ) { pageQuery ->
+            genreLimits.add(pageQuery.limit)
+            genreCall++
+            when (genreCall) {
+                1 -> Result.success(
+                    DiscoveryPage(
+                        items = listOf(
+                            sampleImage(id = 1001L, hasPrompt = true).copy(
+                                meta = ParsedMetadata(positivePrompt = "1girl, anime cel shading, vibrant"),
+                            ),
+                            sampleImage(id = 1002L, hasPrompt = true).copy(
+                                meta = ParsedMetadata(
+                                    positivePrompt = "raw photo realistic studio headshot",
+                                    negativePrompt = "anime, 2d, manga",
+                                ),
+                            ),
+                        ),
+                        nextCursor = "genre_p2",
+                    ),
+                )
+                2 -> Result.success(
+                    DiscoveryPage(
+                        items = listOf(
+                            sampleImage(id = 2001L, hasPrompt = true).copy(
+                                baseModel = "Illustrious",
+                                meta = ParsedMetadata(positivePrompt = "fantasy knight"),
+                            ),
+                        ),
+                        nextCursor = "genre_p3",
+                    ),
+                )
+                else -> Result.failure(SocketTimeoutException("page 3 timeout"))
+            }
+        }.getOrThrow()
+
+        assertEquals(listOf(100, 100, 100), genreLimits)
+        assertEquals(2, genreRes.scannedPages)
+        assertEquals(listOf("1001", "2001"), genreRes.items.map { it.id })
+        assertEquals("genre_p3", genreRes.nextCursor)
+
+        // 3. Native @author and #modelId without genre/filters stay on single-page native upstream fetch
+        var authorCalls = 0
+        var authorLimit = 0
+        val authorRes = DiscoveryRepositoryImpl.fetchImagesWithBackfill(
+            query = DiscoveryQuery(
+                tab = DiscoveryTab.IMAGES,
+                query = "@atelier_artist",
+                limit = 24,
+            ),
+        ) { pageQuery ->
+            authorCalls++
+            authorLimit = pageQuery.limit
+            Result.success(
+                DiscoveryPage(
+                    items = listOf(sampleImage(id = 3001L)),
+                    nextCursor = "author_next",
+                ),
+            )
+        }.getOrThrow()
+        assertEquals(1, authorCalls)
+        assertEquals(24, authorLimit)
+        assertEquals("author_next", authorRes.nextCursor)
+
+        var modelIdCalls = 0
+        val modelIdRes = DiscoveryRepositoryImpl.fetchImagesWithBackfill(
+            query = DiscoveryQuery(
+                tab = DiscoveryTab.IMAGES,
+                query = "#998877",
+                limit = 24,
+            ),
+        ) {
+            modelIdCalls++
+            Result.success(
+                DiscoveryPage(
+                    items = listOf(sampleImage(id = 4001L)),
+                    nextCursor = "model_next",
+                ),
+            )
+        }.getOrThrow()
+        assertEquals(1, modelIdCalls)
+        assertEquals("model_next", modelIdRes.nextCursor)
+    }
 }

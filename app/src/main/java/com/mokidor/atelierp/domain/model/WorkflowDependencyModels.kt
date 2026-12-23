@@ -24,20 +24,26 @@ data class ModelSyncSummary(
     val triggered: List<DependencyCheckItem> = emptyList(),
     val unresolved: List<DependencyCheckItem> = emptyList(),
     val skippedReason: String? = null,
+    val failedToTrigger: List<DependencyCheckItem> = emptyList(),
 ) {
     val allItems: List<DependencyCheckItem>
-        get() = alreadyInstalled + alreadyQueued + triggered + unresolved
+        get() = alreadyInstalled + alreadyQueued + triggered + failedToTrigger + unresolved
 
     val totalCount: Int
-        get() = alreadyInstalled.size + alreadyQueued.size + triggered.size + unresolved.size
+        get() = alreadyInstalled.size +
+            alreadyQueued.size +
+            triggered.size +
+            failedToTrigger.size +
+            unresolved.size
 
     val missingCount: Int
-        get() = triggered.size + unresolved.size
+        get() = triggered.size + failedToTrigger.size + unresolved.size
 
     val isAllInstalled: Boolean
         get() = alreadyInstalled.isNotEmpty() &&
             alreadyQueued.isEmpty() &&
             triggered.isEmpty() &&
+            failedToTrigger.isEmpty() &&
             unresolved.isEmpty()
 
     fun toUserSummaryMessage(collectedWithWorkflow: Boolean = true): String {
@@ -57,6 +63,15 @@ data class ModelSyncSummary(
             }
         }
 
+        val reason = skippedReason?.trim().orEmpty()
+        if (failedToTrigger.isNotEmpty()) {
+            if (reason.isNotEmpty()) {
+                parts.add(reason)
+            } else {
+                parts.add("${failedToTrigger.size} 个缺失依赖提交下载失败")
+            }
+        }
+
         if (alreadyQueued.isNotEmpty()) {
             parts.add("${alreadyQueued.size} 个下载中")
         }
@@ -69,8 +84,7 @@ data class ModelSyncSummary(
             parts.add("${unresolved.size} 个未解析")
         }
 
-        val reason = skippedReason?.trim().orEmpty()
-        if (reason.isNotEmpty()) {
+        if (failedToTrigger.isEmpty() && reason.isNotEmpty()) {
             parts.add(reason)
         }
 

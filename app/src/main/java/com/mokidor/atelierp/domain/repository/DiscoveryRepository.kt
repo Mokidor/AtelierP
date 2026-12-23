@@ -1,9 +1,11 @@
 package com.mokidor.atelierp.domain.repository
 
+import com.mokidor.atelierp.domain.model.DiscoveryCatalogDefaults
 import com.mokidor.atelierp.domain.model.DiscoveryImageItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelItem
 import com.mokidor.atelierp.domain.model.DiscoveryPage
 import com.mokidor.atelierp.domain.model.DiscoveryQuery
+import com.mokidor.atelierp.domain.model.DiscoverySiteCatalog
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
 import com.mokidor.atelierp.domain.model.PromptResource
 import com.mokidor.atelierp.domain.model.ResolvedModelVersion
@@ -54,4 +56,9 @@ interface DiscoveryRepository {
         site: DiscoverySiteConfig,
         fileName: String,
     ): Result<List<ResolvedModelVersion>> = Result.success(emptyList())
+
+    suspend fun fetchSiteCatalog(
+        site: DiscoverySiteConfig,
+        forceRefresh: Boolean = false,
+    ): DiscoverySiteCatalog = DiscoveryCatalogDefaults.fallbackCatalog(site.id)
 }

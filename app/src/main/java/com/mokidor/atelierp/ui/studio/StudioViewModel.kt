@@ -714,7 +714,9 @@ class StudioViewModel(
                         if (_uiState.value.activeServer?.capabilities?.supportsColabDownloader == true) {
                             refreshRemoteDownloads(silent = true)
                         }
-                        inspectBoundPromptDependencies()
+                        if (summary.failedToTrigger.isEmpty()) {
+                            inspectBoundPromptDependencies()
+                        }
                     },
                     onFailure = { err ->
                         _uiState.update {
@@ -783,10 +785,12 @@ class StudioViewModel(
             }
             val pushedItems = mutableListOf<DependencyCheckItem>()
             val failedItems = mutableListOf<DependencyCheckItem>()
+            val stillUnresolved = classified.unresolved.toMutableList()
+            var firstSubmitError: String? = null
             for (item in classified.triggered) {
                 val url = item.resource.downloadUrl?.trim().orEmpty()
                 if (url.isEmpty()) {
-                    failedItems.add(item.copy(status = DependencyInstallStatus.UNRESOLVED))
+                    stillUnresolved.add(item.copy(status = DependencyInstallStatus.UNRESOLVED))
                     continue
                 }
                 val targetDir = ModelDirMapper.resolveTargetDir(item.subdir, availableDirs)
@@ -806,17 +810,28 @@ class StudioViewModel(
                             ),
                         )
                     },
-                    onFailure = {
-                        failedItems.add(item)
+                    onFailure = { err ->
+                        if (firstSubmitError == null) {
+                            firstSubmitError = UserErrorMapper.toUserMessage(err)
+                        }
+                        failedItems.add(item.copy(status = DependencyInstallStatus.MISSING_WITH_URL))
                     },
                 )
             }
 
+            val failureReason = if (failedItems.isNotEmpty()) {
+                val firstErrorMsg = firstSubmitError?.takeIf { it.isNotBlank() } ?: "请检查服务器日志"
+                "${failedItems.size} 个缺失依赖提交下载失败（$firstErrorMsg）"
+            } else {
+                null
+            }
             val finalSummary = ModelSyncSummary(
                 alreadyInstalled = classified.alreadyInstalled,
                 alreadyQueued = classified.alreadyQueued,
                 triggered = pushedItems,
-                unresolved = classified.unresolved + failedItems,
+                unresolved = stillUnresolved,
+                skippedReason = failureReason,
+                failedToTrigger = failedItems,
             )
             _uiState.update {
                 it.copy(
@@ -828,7 +843,9 @@ class StudioViewModel(
             if (pushedItems.isNotEmpty()) {
                 refreshRemoteDownloads(silent = true)
             }
-            inspectBoundPromptDependencies()
+            if (failedItems.isEmpty()) {
+                inspectBoundPromptDependencies()
+            }
         }
     }
 
@@ -1884,7 +1901,13 @@ class StudioViewModel(
                 onSuccess = { task ->
                     _uiState.update { state ->
                         val updatedTasks = listOf(task) +
-                            state.console.remoteDownloadTasks.filterNot { it.id == task.id }
+                            state.console.remoteDownloadTasks.filterNot { existing ->
+                                if (task.id.isNotBlank()) {
+                                    existing.id == task.id
+                                } else {
+                                    existing.url == task.url && existing.targetDir == task.targetDir
+                                }
+                            }
                         state.copy(
                             console = state.console.copy(
                                 isSubmittingRemoteDownload = false,

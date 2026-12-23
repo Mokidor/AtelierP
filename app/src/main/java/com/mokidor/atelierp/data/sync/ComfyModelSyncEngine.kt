@@ -216,6 +216,7 @@ class ComfyModelSyncEngine(
 
         val succeededTriggered = mutableListOf<DependencyCheckItem>()
         val failedToTrigger = mutableListOf<DependencyCheckItem>()
+        var firstSubmitError: String? = null
 
         for (item in classified.triggered) {
             val url = item.resource.downloadUrl?.trim().orEmpty()
@@ -227,6 +228,7 @@ class ComfyModelSyncEngine(
             val targetSubdir = resolveDownloadSubdir(
                 item = item,
                 availableDirs = activeServer.capabilities.colabDownloadDirs,
+                promptBaseModel = prompt.baseModel,
             )
             val downloadFileName = extractLeafFileName(item.resource.fileName)
 
@@ -252,7 +254,12 @@ class ComfyModelSyncEngine(
                     ),
                 )
             } else {
-                failedToTrigger.add(item)
+                submitResult.exceptionOrNull()?.let { err ->
+                    if (firstSubmitError == null) {
+                        firstSubmitError = UserErrorMapper.toUserMessage(err)
+                    }
+                }
+                failedToTrigger.add(item.copy(subdir = targetSubdir))
             }
         }
 
@@ -260,12 +267,13 @@ class ComfyModelSyncEngine(
             alreadyInstalled = classified.alreadyInstalled,
             alreadyQueued = classified.alreadyQueued,
             triggered = succeededTriggered,
-            unresolved = classified.unresolved + failedToTrigger,
+            unresolved = classified.unresolved,
             skippedReason = if (failedToTrigger.isNotEmpty()) {
-                "${failedToTrigger.size} 个缺失依赖提交下载失败"
+                "${failedToTrigger.size} 个缺失依赖提交下载失败（${firstSubmitError ?: "请检查服务器日志"}）"
             } else {
                 null
             },
+            failedToTrigger = failedToTrigger,
         )
         publishNotice(promptId, finalSummary, hasWorkflow)
         return finalSummary
@@ -312,10 +320,16 @@ class ComfyModelSyncEngine(
         val activeServer = safeOrNull { serverRepository.observeActiveServer().firstOrNull() }
             ?: return Result.failure(AppError.Unknown("未配置活跃的 ComfyUI 服务器，无法推送下载任务。"))
 
-        val cleanSubdir = targetSubdir.trim().ifBlank { ComfyDependencyComparator.resolveSubdir(resource) }
-        val effectiveDir = ModelDirMapper.matchAvailableDir(cleanSubdir, activeServer.capabilities.colabDownloadDirs)
-            ?: ModelDirMapper.normalizeSubdir(cleanSubdir)
-            ?: cleanSubdir
+        val prompt = safeOrNull { promptRepository.getPromptWithImages(promptId)?.prompt }
+        val promptBaseModel = prompt?.baseModel.orEmpty()
+        val cleanSubdir = targetSubdir.trim().takeIf { it.isNotEmpty() }
+            ?: resource.suggestedSubdir?.trim()?.takeIf { it.isNotEmpty() }
+        val effectiveDir = resolveResourceTargetDir(
+            resource = resource,
+            availableDirs = activeServer.capabilities.colabDownloadDirs,
+            promptBaseModel = promptBaseModel,
+            suggestedSubdirOverride = cleanSubdir,
+        )
 
         val downloadFileName = extractLeafFileName(resource.fileName)
         val submitResult = try {
@@ -335,37 +349,38 @@ class ComfyModelSyncEngine(
             return submitResult
         }
 
-        val savedSubdir = ModelDirMapper.normalizeSubdir(cleanSubdir) ?: cleanSubdir
+        val savedSubdir = ModelDirMapper.normalizeSubdir(effectiveDir) ?: effectiveDir
         val updatedResource = resource.copy(
             downloadUrl = cleanUrl,
             suggestedSubdir = savedSubdir,
             resolutionTier = 1,
         )
 
-        safeOrNull {
-            val prompt = promptRepository.getPromptWithImages(promptId)?.prompt ?: return@safeOrNull
-            val existingResources = extractMergedDependencies(prompt)
-            var replaced = false
-            val updatedList = existingResources.map { existing ->
-                if (!replaced && matchesSameResource(existing, resource)) {
-                    replaced = true
-                    existing.copy(
-                        downloadUrl = cleanUrl,
-                        suggestedSubdir = savedSubdir,
-                        resolutionTier = 1,
-                    )
-                } else {
-                    existing
+        if (prompt != null) {
+            safeOrNull {
+                val existingResources = extractMergedDependencies(prompt)
+                var replaced = false
+                val updatedList = existingResources.map { existing ->
+                    if (!replaced && matchesSameResource(existing, resource)) {
+                        replaced = true
+                        existing.copy(
+                            downloadUrl = cleanUrl,
+                            suggestedSubdir = savedSubdir,
+                            resolutionTier = 1,
+                        )
+                    } else {
+                        existing
+                    }
+                }.let { list ->
+                    if (replaced) list else list + updatedResource
                 }
-            }.let { list ->
-                if (replaced) list else list + updatedResource
+                promptRepository.updateWorkflowAndResources(
+                    promptId = prompt.id,
+                    workflowApiJson = prompt.workflowApiJson,
+                    workflowUiJson = prompt.workflowUiJson,
+                    resources = updatedList,
+                )
             }
-            promptRepository.updateWorkflowAndResources(
-                promptId = prompt.id,
-                workflowApiJson = prompt.workflowApiJson,
-                workflowUiJson = prompt.workflowUiJson,
-                resources = updatedList,
-            )
         }
 
         return submitResult
@@ -396,18 +411,39 @@ class ComfyModelSyncEngine(
     private fun resolveDownloadSubdir(
         item: DependencyCheckItem,
         availableDirs: List<String>,
-    ): String {
-        val subdirHint = item.subdir.trim()
-        val matched = subdirHint.takeIf { it.isNotEmpty() }
-            ?.let { ModelDirMapper.matchAvailableDir(it, availableDirs) }
-            ?: item.resource.type.trim().takeIf { it.isNotEmpty() }
-                ?.let { ModelDirMapper.matchAvailableDir(it, availableDirs) }
-        if (matched != null) return matched
+        promptBaseModel: String = "",
+    ): String = resolveResourceTargetDir(
+        resource = item.resource,
+        availableDirs = availableDirs,
+        promptBaseModel = promptBaseModel,
+        suggestedSubdirOverride = item.resource.suggestedSubdir
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: item.subdir.trim().takeIf { it.isNotEmpty() },
+    )
 
-        if (subdirHint.isNotEmpty()) {
-            return ModelDirMapper.normalizeSubdir(subdirHint) ?: subdirHint
+    private fun resolveResourceTargetDir(
+        resource: PromptResource,
+        availableDirs: List<String>,
+        promptBaseModel: String,
+        suggestedSubdirOverride: String?,
+    ): String {
+        val suggested = suggestedSubdirOverride?.trim()?.takeIf { it.isNotEmpty() }
+        // Preserve custom non-standard subdirs (outside ModelDirMapper canonical rules) verbatim.
+        if (suggested != null &&
+            ModelDirMapper.normalizeSubdir(suggested) == null &&
+            availableDirs.none { it.equals(suggested, ignoreCase = true) }
+        ) {
+            return suggested
         }
-        return ModelDirMapper.resolveTargetDir(item.resource.type, availableDirs)
+        return ModelDirMapper.resolveTargetDir(
+            modelType = resource.type,
+            availableDirs = availableDirs,
+            fileName = resource.fileName,
+            modelName = resource.name,
+            baseModel = promptBaseModel,
+            suggestedSubdir = suggested,
+        )
     }
 
     private fun extractLeafFileName(rawFileName: String): String? =

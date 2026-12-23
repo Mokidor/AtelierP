@@ -31,6 +31,20 @@ object ComfyDependencyComparator {
         "abort",
         "reject",
         "timeout",
+        "失败",
+        "错误",
+        "取消",
+        "超时",
+        "中止",
+        "拒绝",
+    )
+
+    private val terminalCompletedStatusKeywords = listOf(
+        "下载完成",
+        "已存在",
+        "completed",
+        "done",
+        "skipped",
     )
 
     fun classify(
@@ -43,7 +57,9 @@ object ComfyDependencyComparator {
         val missingWithUrl = mutableListOf<DependencyCheckItem>()
         val unresolved = mutableListOf<DependencyCheckItem>()
 
-        val nonFailedTasks = activeTasks.filter { !isFailedStatus(it.status) }
+        val inFlightTasks = activeTasks.filter {
+            !isFailedStatus(it.status) && !isTerminalCompletedStatus(it.status)
+        }
 
         for (resource in resources) {
             val subdir = resolveSubdir(resource)
@@ -67,7 +83,7 @@ object ComfyDependencyComparator {
                 continue
             }
 
-            val matchedTask = findActiveTaskMatch(resource, nonFailedTasks)
+            val matchedTask = findActiveTaskMatch(resource, inFlightTasks)
             if (matchedTask != null) {
                 alreadyQueued.add(
                     DependencyCheckItem(
@@ -111,6 +127,14 @@ object ComfyDependencyComparator {
     }
 
     fun resolveSubdir(resource: PromptResource): String {
+        val inferred = ModelDirMapper.inferSubdirFromMetadata(
+            type = resource.type,
+            fileName = resource.fileName,
+            modelName = resource.name,
+            suggestedSubdir = resource.suggestedSubdir,
+        )
+        if (inferred != "checkpoints") return inferred
+
         val fromSuggested = resource.suggestedSubdir
             ?.takeIf { it.isNotBlank() }
             ?.let(ModelDirMapper::normalizeSubdir)
@@ -122,13 +146,19 @@ object ComfyDependencyComparator {
         if (fromType != null) return fromType
 
         return resource.suggestedSubdir?.trim()?.takeIf { it.isNotEmpty() }
-            ?: ModelDirMapper.defaultDirForModelType(resource.type)
+            ?: inferred
     }
 
     fun isFailedStatus(status: String): Boolean {
         val norm = status.trim().lowercase()
         if (norm.isEmpty()) return false
         return failedStatusKeywords.any { keyword -> norm.contains(keyword) }
+    }
+
+    fun isTerminalCompletedStatus(status: String): Boolean {
+        val norm = status.trim().lowercase()
+        if (norm.isEmpty()) return false
+        return terminalCompletedStatusKeywords.any { keyword -> norm.contains(keyword) }
     }
 
     fun normalizeBasename(raw: String): String =

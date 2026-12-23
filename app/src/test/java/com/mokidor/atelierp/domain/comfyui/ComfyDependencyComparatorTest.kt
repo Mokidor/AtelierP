@@ -312,4 +312,165 @@ class ComfyDependencyComparatorTest {
             skipped.toUserSummaryMessage(collectedWithWorkflow = false),
         )
     }
+
+    @Test
+    fun `treats Chinese failed tasks as retryable MISSING_WITH_URL and excludes terminal completed tasks from QUEUED`() {
+        assertTrue(ComfyDependencyComparator.isFailedStatus("失败: aria2c 退出码 1"))
+        assertTrue(ComfyDependencyComparator.isFailedStatus("失败: 无法解析文件名"))
+        assertTrue(ComfyDependencyComparator.isFailedStatus("错误: 网络断开"))
+        assertTrue(ComfyDependencyComparator.isFailedStatus("已取消"))
+        assertTrue(ComfyDependencyComparator.isFailedStatus("连接超时"))
+        assertTrue(ComfyDependencyComparator.isFailedStatus("任务中止"))
+        assertTrue(ComfyDependencyComparator.isFailedStatus("请求被拒绝"))
+        assertFalse(ComfyDependencyComparator.isFailedStatus("completed"))
+        assertFalse(ComfyDependencyComparator.isFailedStatus("下载完成: qwen_3_4b.safetensors (1024.0 MB)"))
+
+        assertTrue(ComfyDependencyComparator.isTerminalCompletedStatus("下载完成: qwen_3_4b.safetensors (1024.0 MB)"))
+        assertTrue(ComfyDependencyComparator.isTerminalCompletedStatus("已存在，跳过 (qwen_3_4b.safetensors)"))
+        assertTrue(ComfyDependencyComparator.isTerminalCompletedStatus("completed"))
+        assertTrue(ComfyDependencyComparator.isTerminalCompletedStatus("DONE"))
+        assertTrue(ComfyDependencyComparator.isTerminalCompletedStatus("skipped"))
+        assertFalse(ComfyDependencyComparator.isTerminalCompletedStatus("正在下载: 45% (120MiB/s, 剩余 10s)"))
+        assertFalse(ComfyDependencyComparator.isTerminalCompletedStatus("queued"))
+
+        val tasks = listOf(
+            RemoteDownloadTask(
+                id = "t-fail-1",
+                url = "https://weights.example.org/moss_image.safetensors",
+                targetDir = "diffusion_models",
+                filename = "moss_image.safetensors",
+                status = "失败: aria2c 退出码 1",
+            ),
+            RemoteDownloadTask(
+                id = "t-fail-2",
+                url = "https://weights.example.org/ae.safetensors",
+                targetDir = "vae",
+                filename = "ae.safetensors",
+                status = "失败: 无法解析文件名",
+            ),
+            RemoteDownloadTask(
+                id = "t-done-deleted",
+                url = "https://weights.example.org/qwen_3_4b.safetensors",
+                targetDir = "text_encoders",
+                filename = "qwen_3_4b.safetensors",
+                status = "下载完成: qwen_3_4b.safetensors (1024.0 MB)",
+            ),
+            RemoteDownloadTask(
+                id = "t-exists-deleted",
+                url = "https://weights.example.org/clip_l.safetensors",
+                targetDir = "text_encoders",
+                filename = "clip_l.safetensors",
+                status = "已存在，跳过 (clip_l.safetensors)",
+            ),
+            RemoteDownloadTask(
+                id = "t-running",
+                url = "https://weights.example.org/umt5_xxl.safetensors",
+                targetDir = "text_encoders",
+                filename = "umt5_xxl.safetensors",
+                status = "正在下载: 45% (120MiB/s, 剩余 10s)",
+            ),
+        )
+
+        val resources = listOf(
+            PromptResource(
+                name = "moss_image",
+                fileName = "moss_image.safetensors",
+                type = "DiffusionModel",
+                downloadUrl = "https://weights.example.org/moss_image.safetensors",
+                suggestedSubdir = "diffusion_models",
+            ),
+            PromptResource(
+                name = "ae",
+                fileName = "ae.safetensors",
+                type = "VAE",
+                downloadUrl = "https://weights.example.org/ae.safetensors",
+                suggestedSubdir = "vae",
+            ),
+            PromptResource(
+                name = "qwen_3_4b",
+                fileName = "qwen_3_4b.safetensors",
+                type = "TextEncoder",
+                downloadUrl = "https://weights.example.org/qwen_3_4b.safetensors",
+                suggestedSubdir = "text_encoders",
+            ),
+            PromptResource(
+                name = "clip_l",
+                fileName = "clip_l.safetensors",
+                type = "TextEncoder",
+                downloadUrl = "https://weights.example.org/clip_l.safetensors",
+                suggestedSubdir = "text_encoders",
+            ),
+            PromptResource(
+                name = "umt5_xxl",
+                fileName = "umt5_xxl.safetensors",
+                type = "TextEncoder",
+                downloadUrl = "https://weights.example.org/umt5_xxl.safetensors",
+                suggestedSubdir = "text_encoders",
+            ),
+        )
+
+        val summary = ComfyDependencyComparator.classify(
+            resources = resources,
+            serverResources = ServerResources(),
+            activeTasks = tasks,
+        )
+
+        assertTrue(summary.alreadyInstalled.isEmpty())
+        assertEquals(1, summary.alreadyQueued.size)
+        assertEquals("umt5_xxl.safetensors", summary.alreadyQueued.single().resource.fileName)
+        assertEquals(4, summary.triggered.size)
+        assertEquals(
+            listOf(
+                "moss_image.safetensors",
+                "ae.safetensors",
+                "qwen_3_4b.safetensors",
+                "clip_l.safetensors",
+            ),
+            summary.triggered.map { it.resource.fileName },
+        )
+        assertTrue(summary.triggered.all { it.status == DependencyInstallStatus.MISSING_WITH_URL })
+    }
+
+    @Test
+    fun `ModelSyncSummary surfaces failedToTrigger and real error reason without lumping into unresolved`() {
+        val failedItem = DependencyCheckItem(
+            resource = PromptResource(
+                name = "qwen_3_4b",
+                fileName = "qwen_3_4b.safetensors",
+                type = "TextEncoder",
+                downloadUrl = "https://weights.example.org/qwen_3_4b.safetensors",
+            ),
+            subdir = "text_encoders",
+            displayTypeZh = "文本编码器",
+            status = DependencyInstallStatus.MISSING_WITH_URL,
+        )
+        val installedItem = DependencyCheckItem(
+            resource = PromptResource(name = "ae", fileName = "ae.safetensors", type = "VAE"),
+            subdir = "vae",
+            displayTypeZh = "VAE",
+            status = DependencyInstallStatus.INSTALLED,
+            matchedInstalledName = "ae.safetensors",
+        )
+
+        val withReason = ModelSyncSummary(
+            alreadyInstalled = listOf(installedItem),
+            failedToTrigger = listOf(failedItem),
+            skippedReason = "1 个缺失依赖提交下载失败（目录与 URL 不能为空）",
+        )
+        assertEquals(2, withReason.totalCount)
+        assertEquals(2, withReason.allItems.size)
+        assertEquals(1, withReason.missingCount)
+        assertFalse(withReason.isAllInstalled)
+        val msgWithReason = withReason.toUserSummaryMessage(collectedWithWorkflow = false)
+        assertFalse(msgWithReason.contains("未解析"))
+        assertTrue(msgWithReason.contains("目录与 URL 不能为空"))
+        assertTrue(msgWithReason.contains("1 个已安装"))
+
+        val withoutReason = ModelSyncSummary(
+            failedToTrigger = listOf(failedItem),
+        )
+        val msgWithoutReason = withoutReason.toUserSummaryMessage(collectedWithWorkflow = false)
+        assertFalse(msgWithoutReason.contains("未解析"))
+        assertEquals("1 个缺失依赖提交下载失败", msgWithoutReason)
+    }
 }

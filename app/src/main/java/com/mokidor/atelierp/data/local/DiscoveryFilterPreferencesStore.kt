@@ -25,8 +25,8 @@ private val Context.discoveryFilterDataStore: DataStore<Preferences> by preferen
  * Jetpack DataStore Preferences implementation of [DiscoveryFilterStore].
  *
  * Stores ONLY non-sensitive UI filter preferences (`mediaFilter`, `onlyWithWorkflow`,
- * `onlyWithPrompt`, `onlyWithLora`) and the Global NSFW Safe Mode switch (`hideNsfw`,
- * defaulting to `false` so nothing is hidden until the user enables Safe Mode).
+ * `onlyWithPrompt`, `onlyWithLora`, `onlyUncollected`) and the Global NSFW Safe Mode switch
+ * (`hideNsfw`, defaulting to `false` so nothing is hidden until the user enables Safe Mode).
  * Never stores secrets, API keys, credentials, or server/site domains.
  */
 class DiscoveryFilterPreferencesStore(
@@ -55,6 +55,7 @@ class DiscoveryFilterPreferencesStore(
                 onlyWithWorkflow = prefs[KEY_ONLY_WITH_WORKFLOW] ?: false,
                 onlyWithPrompt = prefs[KEY_ONLY_WITH_PROMPT] ?: false,
                 onlyWithLora = prefs[KEY_ONLY_WITH_LORA] ?: false,
+                onlyUncollected = prefs[KEY_ONLY_UNCOLLECTED] ?: false,
             )
         }
         .distinctUntilChanged()
@@ -69,6 +70,7 @@ class DiscoveryFilterPreferencesStore(
             prefs[KEY_ONLY_WITH_WORKFLOW] = filters.onlyWithWorkflow
             prefs[KEY_ONLY_WITH_PROMPT] = filters.onlyWithPrompt
             prefs[KEY_ONLY_WITH_LORA] = filters.onlyWithLora
+            prefs[KEY_ONLY_UNCOLLECTED] = filters.onlyUncollected
         }
     }
 
@@ -78,6 +80,7 @@ class DiscoveryFilterPreferencesStore(
             prefs[KEY_ONLY_WITH_WORKFLOW] = false
             prefs[KEY_ONLY_WITH_PROMPT] = false
             prefs[KEY_ONLY_WITH_LORA] = false
+            prefs[KEY_ONLY_UNCOLLECTED] = false
         }
     }
 
@@ -94,6 +97,7 @@ class DiscoveryFilterPreferencesStore(
         private val KEY_ONLY_WITH_WORKFLOW = booleanPreferencesKey("only_with_workflow")
         private val KEY_ONLY_WITH_PROMPT = booleanPreferencesKey("only_with_prompt")
         private val KEY_ONLY_WITH_LORA = booleanPreferencesKey("only_with_lora")
+        private val KEY_ONLY_UNCOLLECTED = booleanPreferencesKey("only_uncollected")
         private val KEY_HIDE_NSFW = booleanPreferencesKey("hide_nsfw")
     }
 }

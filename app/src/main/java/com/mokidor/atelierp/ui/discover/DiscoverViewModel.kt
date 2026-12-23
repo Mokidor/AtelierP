@@ -7,12 +7,14 @@ import java.nio.charset.StandardCharsets
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.mokidor.atelierp.domain.comfyui.ComfyWorkflowBuilder
+import com.mokidor.atelierp.domain.comfyui.DiscoveryContentFilterMatcher
 import com.mokidor.atelierp.domain.comfyui.DiscoveryUrlBuilder
 import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
 import com.mokidor.atelierp.domain.comfyui.NsfwContentDetector
 import com.mokidor.atelierp.domain.model.AppError
 import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
+import com.mokidor.atelierp.domain.model.DiscoveryCatalogDefaults
 import com.mokidor.atelierp.domain.model.DiscoveryContentFilters
 import com.mokidor.atelierp.domain.model.DiscoveryImageItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelFile
@@ -20,11 +22,15 @@ import com.mokidor.atelierp.domain.model.DiscoveryModelItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelVersion
 import com.mokidor.atelierp.domain.model.DiscoveryPeriod
 import com.mokidor.atelierp.domain.model.DiscoveryQuery
+import com.mokidor.atelierp.domain.model.DiscoverySiteCatalog
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
 import com.mokidor.atelierp.domain.model.DiscoverySort
 import com.mokidor.atelierp.domain.model.DiscoveryTab
 import com.mokidor.atelierp.domain.model.DuplicateMatch
 import com.mokidor.atelierp.domain.model.DuplicateResolutionAction
+import com.mokidor.atelierp.domain.model.ImageGenreCategories
+import com.mokidor.atelierp.domain.model.ImageSearchSyntax
+import com.mokidor.atelierp.domain.model.ImageSearchSyntaxParser
 import com.mokidor.atelierp.domain.model.LoraSpec
 import com.mokidor.atelierp.domain.model.MediaFilter
 import com.mokidor.atelierp.domain.model.ParsedMetadata
@@ -35,6 +41,9 @@ import com.mokidor.atelierp.domain.model.PromptResource
 import com.mokidor.atelierp.domain.model.RemoteWorkflowConflict
 import com.mokidor.atelierp.domain.model.UserErrorMapper
 import com.mokidor.atelierp.domain.model.WorkflowTemplate
+import com.mokidor.atelierp.domain.model.WorkflowTypeFilter
+import com.mokidor.atelierp.domain.parser.ComfyMetaExtractor
+import com.mokidor.atelierp.domain.parser.ComfyPromptGraphParser
 import com.mokidor.atelierp.domain.parser.DeduplicationEngine
 import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
 import com.mokidor.atelierp.domain.parser.PngMetadataParser
@@ -116,11 +125,16 @@ data class DiscoverUiState(
     val hiddenNsfwSiteCount: Int = 0,
     val activeSite: DiscoverySiteConfig? = null,
     val activeComfyServer: ComfyServerConfig? = null,
+    val catalog: DiscoverySiteCatalog = DiscoveryCatalogDefaults.fallbackCatalog(""),
+    val isLoadingCatalog: Boolean = false,
     val tab: DiscoveryTab = DiscoveryTab.IMAGES,
     val period: DiscoveryPeriod = DiscoveryPeriod.WEEK,
     val sort: DiscoverySort = DiscoverySort.MOST_REACTIONS,
     val baseModel: String = "",
     val modelType: String = "",
+    val selectedTag: String = "",
+    val selectedGenreId: String = ImageGenreCategories.ALL_ID,
+    val workflowTypeFilter: WorkflowTypeFilter = WorkflowTypeFilter.ALL,
     val query: String = "",
     val contentFilters: DiscoveryContentFilters = DiscoveryContentFilters(),
     val hideNsfw: Boolean = false,
@@ -146,36 +160,75 @@ data class DiscoverUiState(
     val selectedImage: DiscoveryImageItem? = null,
     val selectedModel: DiscoveryModelItem? = null,
 ) {
+    val onlyUncollected: Boolean
+        get() = contentFilters.onlyUncollected
+
+    val imageSearchSyntax: ImageSearchSyntax
+        get() = if (tab == DiscoveryTab.IMAGES) {
+            ImageSearchSyntaxParser.parse(query)
+        } else {
+            ImageSearchSyntax.Empty
+        }
+
     val isPeriodIgnoredBySearch: Boolean
-        get() = tab != DiscoveryTab.IMAGES && query.isNotBlank()
+        get() = when (tab) {
+            DiscoveryTab.IMAGES -> imageSearchSyntax is ImageSearchSyntax.Username ||
+                imageSearchSyntax is ImageSearchSyntax.ModelId
+            DiscoveryTab.MODELS, DiscoveryTab.WORKFLOWS -> {
+                val trimmed = query.trim()
+                trimmed.isNotEmpty() && !trimmed.startsWith("@")
+            }
+        }
 
     val hasMore: Boolean
         get() = !nextCursor.isNullOrBlank() || !nextPageUrl.isNullOrBlank()
 
+    val isScanningSearchOrGenre: Boolean
+        get() = tab == DiscoveryTab.IMAGES && (
+            imageSearchSyntax is ImageSearchSyntax.Keyword ||
+                (selectedGenreId.isNotBlank() && selectedGenreId != ImageGenreCategories.ALL_ID)
+            )
+
     val isFilterActive: Boolean
-        get() = contentFilters.isActive
+        get() = contentFilters.hasAnyFilter || isScanningSearchOrGenre
 
     val allSitesHiddenBySafeMode: Boolean
         get() = hideNsfw && sites.isEmpty() && hiddenNsfwSiteCount > 0
 
-    val displayedImages: List<DiscoveryImageItem>
+    val visibleImages: List<DiscoveryImageItem>
         get() {
-            val q = query.trim()
-            if (tab != DiscoveryTab.IMAGES || q.isEmpty()) return images
+            val syntax = imageSearchSyntax
+            val keyword = (syntax as? ImageSearchSyntax.Keyword)?.keyword.orEmpty()
+            val genreId = selectedGenreId.takeIf { it != ImageGenreCategories.ALL_ID }.orEmpty()
             return images.filter { item ->
-                item.username.contains(q, ignoreCase = true) ||
-                    item.meta?.positivePrompt?.contains(q, ignoreCase = true) == true ||
-                    item.meta?.baseModel?.contains(q, ignoreCase = true) == true ||
-                    item.resources.any { res ->
-                        res.name.contains(q, ignoreCase = true) ||
-                            res.fileName.contains(q, ignoreCase = true)
-                    } ||
-                    item.id.contains(q, ignoreCase = true)
+                val matchesSearchAndGenre = if (keyword.isNotEmpty() || genreId.isNotEmpty()) {
+                    DiscoveryContentFilterMatcher.matchesImageSearchAndGenre(item, keyword, genreId)
+                } else {
+                    true
+                }
+                val matchesUncollected = !onlyUncollected || collectedPromptIdForImage(item) == null
+                matchesSearchAndGenre && matchesUncollected
+            }
+        }
+
+    val displayedImages: List<DiscoveryImageItem>
+        get() = visibleImages
+
+    val visibleModels: List<DiscoveryModelItem>
+        get() {
+            if (!onlyUncollected) return models
+            return models.filter { model ->
+                val isWorkflowItem = tab == DiscoveryTab.WORKFLOWS ||
+                    model.type.equals("Workflows", ignoreCase = true) ||
+                    model.type.equals("ComfyWorkflows", ignoreCase = true)
+                val isCollected = collectedPromptIdForModel(model) != null
+                val isImported = isWorkflowItem && importedRemoteWorkflowFor(model.id) != null
+                !isCollected && !isImported
             }
         }
 
     val matchedCount: Int
-        get() = if (tab == DiscoveryTab.IMAGES) displayedImages.size else models.size
+        get() = if (tab == DiscoveryTab.IMAGES) visibleImages.size else visibleModels.size
 
     fun collectedPromptIdForImage(item: DiscoveryImageItem): String? {
         if (collectedPromptIndex.isEmpty()) return null
@@ -331,6 +384,7 @@ class DiscoverViewModel(
     private var fetchJob: Job? = null
     private var searchDebounceJob: Job? = null
     private var remoteWorkflowsJob: Job? = null
+    private var catalogJob: Job? = null
     private var lastConsumedSyncNoticeTimestamp: Long = 0L
 
     init {
@@ -375,9 +429,14 @@ class DiscoverViewModel(
         val store = discoveryFilterStore ?: return
         viewModelScope.launch {
             store.filters.collect { persisted ->
-                if (persisted == _uiState.value.contentFilters) return@collect
+                val prev = _uiState.value.contentFilters
+                if (persisted == prev) return@collect
+                val upstreamFiltersChanged = persisted.mediaFilter != prev.mediaFilter ||
+                    persisted.onlyWithWorkflow != prev.onlyWithWorkflow ||
+                    persisted.onlyWithPrompt != prev.onlyWithPrompt ||
+                    persisted.onlyWithLora != prev.onlyWithLora
                 _uiState.update { it.copy(contentFilters = persisted) }
-                if (_uiState.value.activeSite != null) {
+                if (upstreamFiltersChanged && _uiState.value.activeSite != null) {
                     resetAndLoadFirstPage()
                 }
             }
@@ -422,12 +481,18 @@ class DiscoverViewModel(
                     prevSite.id == resolvedActive.id && prevSite.blurNsfw != resolvedActive.blurNsfw
 
                 val shouldReload = resolvedActive != null && (siteSwitched || configChanged || hideNsfwChanged)
+                val shouldReloadCatalog = resolvedActive != null && (siteSwitched || configChanged)
 
                 _uiState.update { current ->
                     current.copy(
                         sites = visibleSites,
                         hiddenNsfwSiteCount = hiddenCount,
                         activeSite = resolvedActive,
+                        catalog = when {
+                            resolvedActive == null -> DiscoveryCatalogDefaults.fallbackCatalog("")
+                            siteSwitched -> DiscoveryCatalogDefaults.fallbackCatalog(resolvedActive.id)
+                            else -> current.catalog
+                        },
                         hideNsfw = hideNsfw,
                         blurNsfw = when {
                             resolvedActive == null -> true
@@ -449,10 +514,65 @@ class DiscoverViewModel(
 
                 if (resolvedActive == null) {
                     fetchJob?.cancel()
+                    catalogJob?.cancel()
                     seenIds.clear()
-                } else if (shouldReload) {
-                    resetAndLoadFirstPage()
+                } else {
+                    if (shouldReloadCatalog) {
+                        loadSiteCatalogInternal(
+                            site = resolvedActive,
+                            forceRefresh = false,
+                            showFeedback = false,
+                        )
+                    }
+                    if (shouldReload) {
+                        resetAndLoadFirstPage()
+                    }
                 }
+            }
+        }
+    }
+
+    fun refreshSiteCatalog() {
+        val site = _uiState.value.activeSite ?: return
+        loadSiteCatalogInternal(
+            site = site,
+            forceRefresh = true,
+            showFeedback = true,
+        )
+    }
+
+    private fun loadSiteCatalogInternal(
+        site: DiscoverySiteConfig,
+        forceRefresh: Boolean,
+        showFeedback: Boolean,
+    ) {
+        catalogJob?.cancel()
+        catalogJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingCatalog = true) }
+            val loaded = runCatching {
+                discoveryRepository.fetchSiteCatalog(site = site, forceRefresh = forceRefresh)
+            }.getOrElse {
+                DiscoveryCatalogDefaults.fallbackCatalog(site.id)
+            }
+            if (_uiState.value.activeSite?.id == site.id) {
+                val feedback = if (showFeedback) {
+                    if (loaded.isFallback) {
+                        "站点目录暂不可用，已加载内置最新底模目录（${loaded.activeBaseModels.size} 项）"
+                    } else {
+                        "已刷新最新底模目录（${loaded.activeBaseModels.size} 个活跃底模，${loaded.popularTags.size} 个热门标签）"
+                    }
+                } else {
+                    null
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        catalog = loaded,
+                        isLoadingCatalog = false,
+                        actionMessage = feedback ?: state.actionMessage,
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(isLoadingCatalog = false) }
             }
         }
     }
@@ -549,9 +669,7 @@ class DiscoverViewModel(
         val trimmed = baseModel.trim()
         if (_uiState.value.baseModel == trimmed) return
         _uiState.update { it.copy(baseModel = trimmed) }
-        if (_uiState.value.tab != DiscoveryTab.IMAGES) {
-            resetAndLoadFirstPage()
-        }
+        resetAndLoadFirstPage()
     }
 
     fun selectModelType(modelType: String) {
@@ -559,6 +677,32 @@ class DiscoverViewModel(
         if (_uiState.value.modelType == trimmed) return
         _uiState.update { it.copy(modelType = trimmed) }
         if (_uiState.value.tab == DiscoveryTab.MODELS) {
+            resetAndLoadFirstPage()
+        }
+    }
+
+    fun selectTag(tag: String) {
+        val trimmed = tag.trim()
+        if (_uiState.value.selectedTag == trimmed) return
+        _uiState.update { it.copy(selectedTag = trimmed) }
+        if (_uiState.value.tab != DiscoveryTab.IMAGES) {
+            resetAndLoadFirstPage()
+        }
+    }
+
+    fun selectGenreCategory(genreId: String) {
+        val normalized = genreId.trim().ifBlank { ImageGenreCategories.ALL_ID }
+        if (_uiState.value.selectedGenreId == normalized) return
+        _uiState.update { it.copy(selectedGenreId = normalized) }
+        if (_uiState.value.tab == DiscoveryTab.IMAGES) {
+            resetAndLoadFirstPage()
+        }
+    }
+
+    fun selectWorkflowTypeFilter(filter: WorkflowTypeFilter) {
+        if (_uiState.value.workflowTypeFilter == filter) return
+        _uiState.update { it.copy(workflowTypeFilter = filter) }
+        if (_uiState.value.tab == DiscoveryTab.WORKFLOWS) {
             resetAndLoadFirstPage()
         }
     }
@@ -584,12 +728,115 @@ class DiscoverViewModel(
         applyContentFilters(current.copy(onlyWithLora = !current.onlyWithLora))
     }
 
+    fun toggleOnlyUncollected() {
+        val current = _uiState.value.contentFilters
+        val next = current.copy(onlyUncollected = !current.onlyUncollected)
+        _uiState.update { it.copy(contentFilters = next) }
+        viewModelScope.launch {
+            runCatching { discoveryFilterStore?.updateFilters(next) }
+        }
+        val stateAfter = _uiState.value
+        if (next.onlyUncollected && stateAfter.matchedCount == 0 && stateAfter.hasMore) {
+            loadMore()
+        }
+    }
+
     fun clearContentFilters() {
-        if (!_uiState.value.contentFilters.isActive) return
+        val state = _uiState.value
+        val hadGenre = state.tab == DiscoveryTab.IMAGES && state.selectedGenreId != ImageGenreCategories.ALL_ID
+        val hadUpstreamContent = state.contentFilters.isActive
+        if (!state.contentFilters.hasAnyFilter && !hadGenre) return
         val cleared = DiscoveryContentFilters()
-        _uiState.update { it.copy(contentFilters = cleared) }
+        _uiState.update {
+            it.copy(
+                contentFilters = cleared,
+                selectedGenreId = if (it.tab == DiscoveryTab.IMAGES) ImageGenreCategories.ALL_ID else it.selectedGenreId,
+            )
+        }
         viewModelScope.launch {
             runCatching { discoveryFilterStore?.resetFilters() }
+        }
+        if (hadUpstreamContent || hadGenre) {
+            resetAndLoadFirstPage()
+        }
+    }
+
+    fun openModelExampleImages(modelId: String) {
+        val cleanId = modelId.trim().removePrefix("#").trim()
+        if (cleanId.isEmpty()) return
+        searchDebounceJob?.cancel()
+        fetchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                tab = DiscoveryTab.IMAGES,
+                sort = normalizeSortForTab(DiscoveryTab.IMAGES, it.sort),
+                query = "#$cleanId",
+                baseModel = "",
+                selectedGenreId = ImageGenreCategories.ALL_ID,
+                errorMessage = null,
+                selectedImage = null,
+                selectedModel = null,
+            )
+        }
+        resetAndLoadFirstPage()
+    }
+
+    fun filterByBaseModelInPlace(baseModel: String) {
+        val trimmed = baseModel.trim()
+        if (trimmed.isEmpty()) return
+        searchDebounceJob?.cancel()
+        _uiState.update {
+            it.copy(
+                baseModel = trimmed,
+                errorMessage = null,
+                selectedImage = null,
+                selectedModel = null,
+            )
+        }
+        resetAndLoadFirstPage()
+    }
+
+    fun filterByAuthorInPlace(username: String) {
+        val handle = username.trim().removePrefix("@").trim()
+        if (handle.isEmpty()) return
+        searchDebounceJob?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                query = "@$handle",
+                selectedGenreId = if (state.tab == DiscoveryTab.IMAGES) {
+                    ImageGenreCategories.ALL_ID
+                } else {
+                    state.selectedGenreId
+                },
+                selectedTag = if (state.tab != DiscoveryTab.IMAGES) "" else state.selectedTag,
+                errorMessage = null,
+                selectedImage = null,
+                selectedModel = null,
+            )
+        }
+        resetAndLoadFirstPage()
+    }
+
+    fun filterByTagInPlace(tag: String) {
+        val cleanTag = tag.trim().removePrefix("#").trim()
+        if (cleanTag.isEmpty()) return
+        searchDebounceJob?.cancel()
+        _uiState.update { state ->
+            if (state.tab == DiscoveryTab.IMAGES) {
+                state.copy(
+                    query = cleanTag,
+                    errorMessage = null,
+                    selectedImage = null,
+                    selectedModel = null,
+                )
+            } else {
+                state.copy(
+                    selectedTag = cleanTag,
+                    errorMessage = null,
+                    selectedImage = null,
+                    selectedModel = null,
+                )
+            }
         }
         resetAndLoadFirstPage()
     }
@@ -616,26 +863,22 @@ class DiscoverViewModel(
     fun updateQuery(query: String) {
         _uiState.update { it.copy(query = query) }
         searchDebounceJob?.cancel()
-        if (_uiState.value.tab != DiscoveryTab.IMAGES) {
-            searchDebounceJob = viewModelScope.launch {
-                delay(450L)
-                resetAndLoadFirstPage()
-            }
+        searchDebounceJob = viewModelScope.launch {
+            delay(450L)
+            resetAndLoadFirstPage()
         }
     }
 
     fun submitSearch() {
         searchDebounceJob?.cancel()
-        if (_uiState.value.tab != DiscoveryTab.IMAGES) {
-            resetAndLoadFirstPage()
-        }
+        resetAndLoadFirstPage()
     }
 
     fun clearSearch() {
         searchDebounceJob?.cancel()
         val wasBlank = _uiState.value.query.isBlank()
         _uiState.update { it.copy(query = "") }
-        if (!wasBlank && _uiState.value.tab != DiscoveryTab.IMAGES) {
+        if (!wasBlank) {
             resetAndLoadFirstPage()
         }
     }
@@ -1701,7 +1944,13 @@ class DiscoverViewModel(
         if (_uiState.value.isPerformingAction) return
 
         val resolvedDir = targetDirOverride?.trim()?.takeIf { it.isNotEmpty() }
-            ?: ModelDirMapper.resolveTargetDir(model.type, server.capabilities.colabDownloadDirs)
+            ?: ModelDirMapper.resolveTargetDir(
+                modelType = model.type,
+                availableDirs = server.capabilities.colabDownloadDirs,
+                fileName = file.name,
+                modelName = model.name,
+                baseModel = version.baseModel,
+            )
 
         viewModelScope.launch {
             _uiState.update { it.copy(isPerformingAction = true) }
@@ -2110,23 +2359,333 @@ class DiscoverViewModel(
             }
     }
 
+    fun collectWorkflowIntoLibrary(
+        model: DiscoveryModelItem,
+        version: DiscoveryModelVersion,
+        file: DiscoveryModelFile,
+        onCollected: (promptId: String) -> Unit = {},
+    ) {
+        val site = _uiState.value.activeSite
+        if (site == null) {
+            _uiState.update { it.copy(actionMessage = "未选择发现榜站点") }
+            return
+        }
+        val downloadUrl = file.downloadUrl.ifBlank { version.downloadUrl }.trim()
+        if (downloadUrl.isEmpty()) {
+            _uiState.update { it.copy(actionMessage = "该工作流文件缺少下载地址") }
+            return
+        }
+        if (_uiState.value.isPerformingAction) return
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isPerformingAction = true,
+                    actionProgressMessage = "正在下载工作流 JSON 并解析节点与依赖...",
+                )
+            }
+            try {
+                val jsonResult = discoveryRepository.downloadWorkflowJson(site, downloadUrl)
+                if (jsonResult.isFailure) {
+                    val err = jsonResult.exceptionOrNull()
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionProgressMessage = null,
+                            actionMessage = "下载工作流 JSON 失败：${
+                                err?.let { t -> UserErrorMapper.toUserMessage(t) } ?: "未知错误"
+                            }",
+                        )
+                    }
+                    return@launch
+                }
+
+                val rawJson = jsonResult.getOrThrow()
+                val extracted = ComfyMetaExtractor.extractFromRawComfy(rawJson)
+                val graphMeta = runCatching { ComfyPromptGraphParser.parseJson(rawJson) }.getOrNull()
+
+                val workflowApiJson = extracted.workflowApiJson?.takeIf { it.isNotBlank() }
+                    ?: graphMeta?.workflowApiJson?.takeIf { it.isNotBlank() }
+                val workflowUiJson = extracted.workflowUiJson?.takeIf { it.isNotBlank() }
+                    ?: graphMeta?.workflowUiJson?.takeIf { it.isNotBlank() }
+
+                if (workflowApiJson == null && workflowUiJson == null) {
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionProgressMessage = null,
+                            actionMessage = "该文件不是可解析的 ComfyUI 工作流 JSON（可能为压缩包或非工作流文件）",
+                        )
+                    }
+                    return@launch
+                }
+
+                // Optional cover preview download & PNG fallback metadata
+                val coverPreview = model.selectedPreview
+                    ?.takeUnless(DiscoveryContentFilterMatcher::isVideo)
+                    ?: version.previewImages.firstOrNull { !DiscoveryContentFilterMatcher.isVideo(it) }
+                    ?: model.versions.firstOrNull()?.previewImages?.firstOrNull { !DiscoveryContentFilterMatcher.isVideo(it) }
+
+                var coverBytes: ByteArray? = null
+                var pngMeta: ParsedMetadata? = null
+                if (coverPreview != null && coverPreview.url.isNotBlank()) {
+                    _uiState.update {
+                        it.copy(actionProgressMessage = "正在获取工作流封面并解析全量模型依赖...")
+                    }
+                    coverBytes = runCatching {
+                        discoveryRepository.downloadMediaBytes(site, coverPreview.url).getOrNull()
+                    }.getOrNull()
+                    if (coverBytes != null && PngMetadataParser.isPng(coverBytes)) {
+                        pngMeta = runCatching { PngMetadataParser.parse(coverBytes) }.getOrNull()
+                    }
+                }
+
+                val previewFallback = mergeMetadata(primary = coverPreview?.meta, fallback = pngMeta)
+                val mergedMeta = mergeMetadata(primary = graphMeta, fallback = previewFallback)
+
+                val workflowDependencies = WorkflowDependencyExtractor.extract(
+                    workflowApiJson = workflowApiJson,
+                    workflowUiJson = workflowUiJson,
+                )
+                val externalResources = MetaResourceExtractor.mergeResources(
+                    buildList {
+                        addAll(mergedMeta.resources)
+                        coverPreview?.resources?.let(::addAll)
+                        mergedMeta.loras.forEach { lora ->
+                            if (lora.name.isNotBlank()) {
+                                add(
+                                    PromptResource(
+                                        name = lora.name,
+                                        type = "LORA",
+                                        weight = lora.strengthModel,
+                                        suggestedSubdir = ModelDirMapper.defaultDirForModelType("LORA"),
+                                    ),
+                                )
+                            }
+                        }
+                    },
+                )
+                val combinedResources = WorkflowDependencyExtractor.mergeWithExternalResources(
+                    externalResources = externalResources,
+                    workflowResources = workflowDependencies,
+                )
+
+                val enrichedResources = if (combinedResources.isNotEmpty()) {
+                    _uiState.update {
+                        it.copy(actionProgressMessage = "正在反查工作流缺失依赖下载地址...")
+                    }
+                    resolveResourcesWithFallback(combinedResources, site)
+                } else {
+                    emptyList()
+                }
+
+                val resolvedBaseModel = resolveBackfilledBaseModel(
+                    currentBaseModel = mergedMeta.baseModel.ifBlank { version.baseModel },
+                    resources = enrichedResources,
+                )
+                val resolvedLoras = resolveBackfilledLoras(
+                    existingLoras = mergedMeta.loras,
+                    resources = enrichedResources,
+                )
+
+                val now = System.currentTimeMillis()
+                val promptId = UUID.randomUUID().toString()
+                val sourceUrl = model.sourcePageUrl.ifBlank {
+                    runCatching { DiscoveryUrlBuilder.buildModelPageUrl(site.baseUrl, model.id) }
+                        .getOrDefault(downloadUrl)
+                }
+
+                val nodeCount = maxOf(extracted.workflowNodeCount, mergedMeta.workflowNodeCount)
+                val notes = buildList {
+                    add("来源：发现榜工作流 · ${model.name}")
+                    if (version.name.isNotBlank()) add("版本：${version.name}")
+                    if (file.name.isNotBlank()) add("文件：${file.name}")
+                    if (model.creatorName.isNotBlank()) add("创作者：${model.creatorName}")
+                    if (nodeCount > 0) add("已解析原 ComfyUI 工作流（$nodeCount 节点）")
+                    if (enrichedResources.isNotEmpty()) add("自动提取 ${enrichedResources.size} 项模型依赖")
+                }.joinToString("\n")
+
+                val tags = buildList {
+                    add("发现榜")
+                    add("含工作流")
+                    if (model.type.isNotBlank()) add(model.type)
+                    if (resolvedBaseModel.isNotBlank()) add(resolvedBaseModel)
+                    addAll(model.tags.take(4))
+                }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+                val entryIsNsfw = model.nsfw ||
+                    (coverPreview?.isNsfw == true) ||
+                    site.isNsfwSite ||
+                    NsfwContentDetector.isPromptLikelyNsfw(
+                        positivePrompt = mergedMeta.positivePrompt,
+                        tags = tags,
+                        explicitFlag = model.nsfw || (coverPreview?.isNsfw == true),
+                    )
+
+                val candidate = PromptEntry(
+                    id = promptId,
+                    title = listOf(model.name, version.name)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · ")
+                        .take(64)
+                        .ifBlank { file.name.removeSuffix(".json").ifBlank { "工作流 #${model.id}" } },
+                    positivePrompt = mergedMeta.positivePrompt,
+                    negativePrompt = mergedMeta.negativePrompt,
+                    tags = tags,
+                    baseModel = resolvedBaseModel,
+                    loras = resolvedLoras,
+                    seed = mergedMeta.seed,
+                    steps = mergedMeta.steps,
+                    cfg = mergedMeta.cfg,
+                    sampler = mergedMeta.sampler,
+                    scheduler = mergedMeta.scheduler,
+                    width = mergedMeta.width ?: coverPreview?.width?.takeIf { it > 0 },
+                    height = mergedMeta.height ?: coverPreview?.height?.takeIf { it > 0 },
+                    sourceUrl = sourceUrl,
+                    notes = notes,
+                    createdAt = now,
+                    updatedAt = now,
+                    workflowApiJson = workflowApiJson,
+                    workflowUiJson = workflowUiJson,
+                    resources = enrichedResources,
+                    isNsfw = entryIsNsfw,
+                    canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(sourceUrl),
+                    workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
+                        workflowApiJson = workflowApiJson,
+                        workflowUiJson = workflowUiJson,
+                    ),
+                )
+
+                val imageExtension = if (coverBytes != null && coverPreview != null) {
+                    detectImageExtension(coverPreview.url, coverBytes)
+                } else {
+                    null
+                }
+                val imageSourceRef = coverPreview?.let {
+                    "discover:${site.id}:workflow:${model.id}:v:${version.id}:img:${it.id}"
+                }
+
+                // 4-priority Duplicate Guard BEFORE inserting
+                val duplicateMatch = runCatching { promptRepository.findDuplicate(candidate) }.getOrNull()
+                if (duplicateMatch != null) {
+                    _uiState.update {
+                        it.copy(
+                            isPerformingAction = false,
+                            actionProgressMessage = null,
+                            pendingDuplicateConflict = PendingCollectDuplicate(
+                                match = duplicateMatch,
+                                candidate = candidate,
+                                downloadedImageBytes = coverBytes,
+                                imageExtension = imageExtension,
+                                imageSourceRef = imageSourceRef,
+                                imageWidth = coverPreview?.width ?: 0,
+                                imageHeight = coverPreview?.height ?: 0,
+                                isVideo = false,
+                                activeSite = site,
+                                thenGenerate = false,
+                                onCollected = { id, _ -> onCollected(id) },
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                val savedEntry = persistNewPromptWithImage(
+                    entry = candidate,
+                    downloadedBytes = if (coverPreview != null) coverBytes else null,
+                    imageExtension = imageExtension,
+                    imageSourceRef = imageSourceRef,
+                    fallbackWidth = coverPreview?.width ?: 0,
+                    fallbackHeight = coverPreview?.height ?: 0,
+                )
+                triggerAutoSyncQuietly(savedEntry.id, site)
+
+                val depSuffix = if (enrichedResources.isNotEmpty()) {
+                    "（含 ${enrichedResources.size} 项依赖，已按设置触发自动补齐）"
+                } else {
+                    ""
+                }
+                _uiState.update {
+                    it.copy(
+                        isPerformingAction = false,
+                        actionProgressMessage = null,
+                        actionMessage = "已收入工作流「${savedEntry.title}」到提示词库$depSuffix",
+                        lastCollectedPromptId = savedEntry.id,
+                    )
+                }
+                onCollected(savedEntry.id)
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isPerformingAction = false,
+                        actionProgressMessage = null,
+                        actionMessage = "收入工作流失败：${UserErrorMapper.toUserMessage(e)}",
+                    )
+                }
+            }
+        }
+    }
+
     private fun buildQuery(
         state: DiscoverUiState,
         site: DiscoverySiteConfig,
         cursor: String?,
-    ): DiscoveryQuery = DiscoveryQuery(
-        tab = state.tab,
-        period = state.period,
-        sort = normalizeSortForTab(state.tab, state.sort),
-        baseModel = if (state.tab == DiscoveryTab.IMAGES) "" else state.baseModel,
-        modelType = if (state.tab == DiscoveryTab.MODELS) state.modelType else "",
-        query = if (state.tab == DiscoveryTab.IMAGES) "" else state.query.trim(),
-        cursor = cursor,
-        limit = PAGE_SIZE,
-        nsfw = if (state.hideNsfw) false else site.nsfwEnabled,
-        filters = state.contentFilters,
-        seenIds = if (cursor == null) emptySet() else seenIds.toSet(),
-    )
+    ): DiscoveryQuery {
+        val rawQuery = state.query.trim()
+        val parsedImageSyntax = if (state.tab == DiscoveryTab.IMAGES) {
+            ImageSearchSyntaxParser.parse(rawQuery)
+        } else {
+            ImageSearchSyntax.Empty
+        }
+        val resolvedUsername = when (state.tab) {
+            DiscoveryTab.IMAGES -> (parsedImageSyntax as? ImageSearchSyntax.Username)?.username.orEmpty()
+            DiscoveryTab.MODELS, DiscoveryTab.WORKFLOWS -> {
+                if (rawQuery.startsWith("@")) rawQuery.removePrefix("@").trim() else ""
+            }
+        }
+        val resolvedModelId = when (state.tab) {
+            DiscoveryTab.IMAGES -> (parsedImageSyntax as? ImageSearchSyntax.ModelId)?.modelId.orEmpty()
+            DiscoveryTab.MODELS, DiscoveryTab.WORKFLOWS -> ""
+        }
+        val effectiveQuery = when (state.tab) {
+            DiscoveryTab.IMAGES -> rawQuery
+            DiscoveryTab.MODELS, DiscoveryTab.WORKFLOWS -> {
+                if (rawQuery.startsWith("@")) "" else rawQuery
+            }
+        }
+        val effectiveGenreId = if (
+            state.tab == DiscoveryTab.IMAGES &&
+            state.selectedGenreId != ImageGenreCategories.ALL_ID
+        ) {
+            state.selectedGenreId
+        } else {
+            ""
+        }
+
+        return DiscoveryQuery(
+            tab = state.tab,
+            period = state.period,
+            sort = normalizeSortForTab(state.tab, state.sort),
+            baseModel = state.baseModel.trim(),
+            modelType = if (state.tab == DiscoveryTab.MODELS) state.modelType.trim() else "",
+            query = effectiveQuery,
+            cursor = cursor,
+            limit = PAGE_SIZE,
+            nsfw = if (state.hideNsfw) false else site.nsfwEnabled,
+            filters = state.contentFilters,
+            seenIds = if (cursor == null) emptySet() else seenIds.toSet(),
+            tag = if (state.tab != DiscoveryTab.IMAGES) state.selectedTag.trim() else "",
+            username = resolvedUsername,
+            modelId = resolvedModelId,
+            workflowTypeFilter = if (state.tab == DiscoveryTab.WORKFLOWS) {
+                state.workflowTypeFilter
+            } else {
+                WorkflowTypeFilter.ALL
+            },
+            genreCategoryId = effectiveGenreId,
+            onlyUncollected = state.onlyUncollected,
+        )
+    }
 
     private fun normalizeSortForTab(tab: DiscoveryTab, sort: DiscoverySort): DiscoverySort {
         val allowed = availableSortsFor(tab)

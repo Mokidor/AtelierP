@@ -931,6 +931,7 @@ class LibraryViewModel(
                                 alreadyInstalled = s.alreadyInstalled.filterNot { matchesPromptResource(it, resource) },
                                 alreadyQueued = s.alreadyQueued.filterNot { matchesPromptResource(it, resource) },
                                 triggered = s.triggered.filterNot { matchesPromptResource(it, resource) },
+                                failedToTrigger = s.failedToTrigger.filterNot { matchesPromptResource(it, resource) },
                                 unresolved = s.unresolved.filterNot { matchesPromptResource(it, resource) },
                             ),
                         )
@@ -1078,12 +1079,40 @@ class LibraryViewModel(
                 } else {
                     null
                 }
+                val finalSummary = if (inspectedSummary != null) {
+                    val failedResources = summary.failedToTrigger.map { it.resource }
+                    if (failedResources.isNotEmpty()) {
+                        val remainingTriggered = inspectedSummary.triggered.filterNot { item ->
+                            failedResources.any { failed -> matchesPromptResource(item, failed) }
+                        }
+                        val preservedFailed = inspectedSummary.triggered.filter { item ->
+                            failedResources.any { failed -> matchesPromptResource(item, failed) }
+                        }.ifEmpty {
+                            summary.failedToTrigger.filterNot { failedItem ->
+                                inspectedSummary.alreadyInstalled.any { matchesPromptResource(it, failedItem.resource) } ||
+                                    inspectedSummary.alreadyQueued.any { matchesPromptResource(it, failedItem.resource) } ||
+                                    inspectedSummary.unresolved.any { matchesPromptResource(it, failedItem.resource) }
+                            }
+                        }
+                        inspectedSummary.copy(
+                            triggered = remainingTriggered,
+                            failedToTrigger = preservedFailed,
+                            skippedReason = inspectedSummary.skippedReason ?: summary.skippedReason,
+                        )
+                    } else {
+                        inspectedSummary.copy(
+                            skippedReason = inspectedSummary.skippedReason ?: summary.skippedReason,
+                        )
+                    }
+                } else {
+                    summary
+                }
                 _dependencySyncState.update { current ->
                     if (current.promptId == promptId) {
                         current.copy(
                             isSyncing = false,
                             isInspecting = false,
-                            summary = inspectedSummary ?: summary,
+                            summary = finalSummary,
                             errorMessage = null,
                         )
                     } else {

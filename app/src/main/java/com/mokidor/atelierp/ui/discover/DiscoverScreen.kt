@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.ArrowDropDown
+import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Category
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
@@ -43,9 +44,9 @@ import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.MoreVert
@@ -54,6 +55,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.ViewInAr
@@ -112,12 +114,18 @@ import com.mokidor.atelierp.domain.comfyui.DiscoveryContentFilterMatcher
 import com.mokidor.atelierp.domain.model.ComfyRemoteWorkflowInfo
 import com.mokidor.atelierp.domain.model.DiscoveryContentFilters
 import com.mokidor.atelierp.domain.model.DiscoveryImageItem
+import com.mokidor.atelierp.domain.model.DiscoveryModelFile
 import com.mokidor.atelierp.domain.model.DiscoveryModelItem
+import com.mokidor.atelierp.domain.model.DiscoveryModelVersion
 import com.mokidor.atelierp.domain.model.DiscoveryPeriod
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
 import com.mokidor.atelierp.domain.model.DiscoverySort
 import com.mokidor.atelierp.domain.model.DiscoveryTab
+import com.mokidor.atelierp.domain.model.ImageGenreCategories
+import com.mokidor.atelierp.domain.model.ImageSearchSyntax
 import com.mokidor.atelierp.domain.model.MediaFilter
+import com.mokidor.atelierp.domain.model.WorkflowFileClassifier
+import com.mokidor.atelierp.domain.model.WorkflowTypeFilter
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -146,7 +154,8 @@ fun DiscoverScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val sheetSnackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
-    var showCustomBaseModelDialog by remember { mutableStateOf(false) }
+    var showBaseModelPickerSheet by remember { mutableStateOf(false) }
+    var showPopularTagsSheet by remember { mutableStateOf(false) }
     var pendingQuickDelete by remember { mutableStateOf<PendingDiscoverQuickDelete?>(null) }
 
     LaunchedEffect(uiState.actionMessage, uiState.lastCollectedPromptId) {
@@ -219,6 +228,7 @@ fun DiscoverScreen(
                     DiscoverSearchBar(
                         query = uiState.query,
                         tab = uiState.tab,
+                        imageSearchSyntax = uiState.imageSearchSyntax,
                         onQueryChange = viewModel::updateQuery,
                         onSubmit = viewModel::submitSearch,
                         onClear = viewModel::clearSearch,
@@ -238,11 +248,17 @@ fun DiscoverScreen(
                         onSelectSort = viewModel::selectSort,
                         onSelectBaseModel = viewModel::selectBaseModel,
                         onSelectModelType = viewModel::selectModelType,
-                        onOpenCustomBaseModel = { showCustomBaseModelDialog = true },
+                        onSelectTag = viewModel::selectTag,
+                        onSelectGenre = viewModel::selectGenreCategory,
+                        onSelectWorkflowTypeFilter = viewModel::selectWorkflowTypeFilter,
+                        onOpenAllBaseModels = { showBaseModelPickerSheet = true },
+                        onOpenMoreTags = { showPopularTagsSheet = true },
+                        onRefreshCatalog = viewModel::refreshSiteCatalog,
                     )
 
                     DiscoverContentFilterBar(
                         filters = uiState.contentFilters,
+                        isScanningSearchOrGenre = uiState.isScanningSearchOrGenre,
                         totalScannedCount = uiState.totalScannedCount,
                         totalScannedPages = uiState.totalScannedPages,
                         matchedCount = uiState.matchedCount,
@@ -250,6 +266,7 @@ fun DiscoverScreen(
                         onToggleWorkflow = viewModel::toggleOnlyWithWorkflow,
                         onTogglePrompt = viewModel::toggleOnlyWithPrompt,
                         onToggleLora = viewModel::toggleOnlyWithLora,
+                        onToggleOnlyUncollected = viewModel::toggleOnlyUncollected,
                         onClearContentFilters = viewModel::clearContentFilters,
                     )
 
@@ -268,6 +285,9 @@ fun DiscoverScreen(
                             viewModel.clearSearch()
                             viewModel.selectBaseModel("")
                             viewModel.selectModelType("")
+                            viewModel.selectTag("")
+                            viewModel.selectGenreCategory(ImageGenreCategories.ALL_ID)
+                            viewModel.selectWorkflowTypeFilter(WorkflowTypeFilter.ALL)
                         },
                         onClickImage = viewModel::openImageDetail,
                         onClickModel = viewModel::openModelDetail,
@@ -284,6 +304,13 @@ fun DiscoverScreen(
                                 serverAlias = uiState.activeComfyServer?.alias.orEmpty(),
                             )
                         },
+                        onOpenModelExampleImages = viewModel::openModelExampleImages,
+                        onFilterByBaseModel = viewModel::filterByBaseModelInPlace,
+                        onFilterByAuthor = viewModel::filterByAuthorInPlace,
+                        onFilterByTag = viewModel::filterByTagInPlace,
+                        onCollectWorkflowJson = { model, version, file ->
+                            viewModel.collectWorkflowIntoLibrary(model, version, file)
+                        },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -291,14 +318,25 @@ fun DiscoverScreen(
         }
     }
 
-    if (showCustomBaseModelDialog) {
-        CustomBaseModelDialog(
-            currentBaseModel = uiState.baseModel,
-            onDismiss = { showCustomBaseModelDialog = false },
-            onConfirm = { custom ->
-                showCustomBaseModelDialog = false
-                viewModel.selectBaseModel(custom)
-            },
+    if (showBaseModelPickerSheet) {
+        BaseModelPickerBottomSheet(
+            catalog = uiState.catalog,
+            selectedBaseModel = uiState.baseModel,
+            isLoadingCatalog = uiState.isLoadingCatalog,
+            onSelectBaseModel = viewModel::selectBaseModel,
+            onRefreshCatalog = viewModel::refreshSiteCatalog,
+            onDismiss = { showBaseModelPickerSheet = false },
+        )
+    }
+
+    if (showPopularTagsSheet) {
+        PopularTagsBottomSheet(
+            tags = uiState.catalog.popularTags,
+            selectedTag = uiState.selectedTag,
+            isLoadingCatalog = uiState.isLoadingCatalog,
+            onSelectTag = viewModel::selectTag,
+            onRefreshCatalog = viewModel::refreshSiteCatalog,
+            onDismiss = { showPopularTagsSheet = false },
         )
     }
 
@@ -346,6 +384,8 @@ fun DiscoverScreen(
                     label = selectedImage.username.ifBlank { "作品 #${selectedImage.id}" },
                 )
             },
+            onFilterByBaseModel = viewModel::filterByBaseModelInPlace,
+            onFilterByAuthor = viewModel::filterByAuthorInPlace,
             onCopiedFeedback = { feedback ->
                 coroutineScope.launch {
                     sheetSnackbarHostState.showSnackbar(feedback, duration = SnackbarDuration.Short)
@@ -356,7 +396,16 @@ fun DiscoverScreen(
 
     uiState.selectedModel?.let { selectedModel ->
         val isWorkflow = uiState.tab == DiscoveryTab.WORKFLOWS ||
-            selectedModel.type.equals("Workflows", ignoreCase = true)
+            selectedModel.type.equals("Workflows", ignoreCase = true) ||
+            selectedModel.type.equals("ComfyWorkflows", ignoreCase = true)
+        val collectedId = remember(
+            selectedModel.id,
+            selectedModel.sourcePageUrl,
+            uiState.collectedPromptIndex,
+            uiState.activeSite?.baseUrl,
+        ) {
+            uiState.collectedPromptIdForModel(selectedModel)
+        }
         if (isWorkflow) {
             val importedFiles = remember(selectedModel.id, uiState.remoteWorkflows) {
                 uiState.importedRemoteWorkflowsFor(selectedModel.id)
@@ -366,14 +415,29 @@ fun DiscoverScreen(
                 globalBlurNsfw = uiState.blurNsfw,
                 activeComfyServer = uiState.activeComfyServer,
                 isPerformingAction = uiState.isPerformingAction,
+                actionProgressMessage = uiState.actionProgressMessage,
+                collectedPromptId = collectedId,
                 importedRemoteWorkflows = importedFiles,
                 snackbarHostState = sheetSnackbarHostState,
                 onDismiss = viewModel::dismissModelDetail,
                 onImportToComfyUi = { version, file ->
                     viewModel.importWorkflowToComfyUi(selectedModel, version, file)
                 },
+                onCollectWorkflowToLibrary = { version, file ->
+                    viewModel.collectWorkflowIntoLibrary(selectedModel, version, file)
+                },
                 onSaveAsLocalTemplate = { version, file ->
                     viewModel.downloadAndSaveWorkflowAsLocalTemplate(selectedModel, version, file)
+                },
+                onOpenCollectedPrompt = { promptId ->
+                    viewModel.dismissModelDetail()
+                    onOpenPromptDetail(promptId)
+                },
+                onRequestDeleteCollectedPrompt = { promptId ->
+                    pendingQuickDelete = PendingDiscoverQuickDelete.CollectedPrompt(
+                        promptId = promptId,
+                        label = selectedModel.name.ifBlank { "工作流 #${selectedModel.id}" },
+                    )
                 },
                 onRequestDeleteRemoteWorkflow = { fileName ->
                     pendingQuickDelete = PendingDiscoverQuickDelete.RemoteWorkflow(
@@ -381,20 +445,16 @@ fun DiscoverScreen(
                         serverAlias = uiState.activeComfyServer?.alias.orEmpty(),
                     )
                 },
+                onOpenExampleImages = viewModel::openModelExampleImages,
+                onFilterByBaseModel = viewModel::filterByBaseModelInPlace,
+                onFilterByAuthor = viewModel::filterByAuthorInPlace,
+                onFilterByTag = viewModel::filterByTagInPlace,
                 onOpenSettings = {
                     viewModel.dismissModelDetail()
                     onOpenSettings()
                 },
             )
         } else {
-            val collectedId = remember(
-                selectedModel.id,
-                selectedModel.sourcePageUrl,
-                uiState.collectedPromptIndex,
-                uiState.activeSite?.baseUrl,
-            ) {
-                uiState.collectedPromptIdForModel(selectedModel)
-            }
             ModelDetailBottomSheet(
                 model = selectedModel,
                 globalBlurNsfw = uiState.blurNsfw,
@@ -428,6 +488,10 @@ fun DiscoverScreen(
                         label = selectedModel.name.ifBlank { "模型 #${selectedModel.id}" },
                     )
                 },
+                onOpenExampleImages = viewModel::openModelExampleImages,
+                onFilterByBaseModel = viewModel::filterByBaseModelInPlace,
+                onFilterByAuthor = viewModel::filterByAuthorInPlace,
+                onFilterByTag = viewModel::filterByTagInPlace,
                 onOpenSettings = {
                     viewModel.dismissModelDetail()
                     onOpenSettings()
@@ -746,6 +810,7 @@ private fun DiscoverTopBar(
 private fun DiscoverSearchBar(
     query: String,
     tab: DiscoveryTab,
+    imageSearchSyntax: ImageSearchSyntax,
     onQueryChange: (String) -> Unit,
     onSubmit: () -> Unit,
     onClear: () -> Unit,
@@ -753,12 +818,12 @@ private fun DiscoverSearchBar(
 ) {
     val focusManager = LocalFocusManager.current
     val placeholder = when (tab) {
-        DiscoveryTab.IMAGES -> "筛选当前已加载图片（提示词 / 作者 / 底模）…"
-        DiscoveryTab.MODELS -> "搜索模型名称、风格或标签…"
-        DiscoveryTab.WORKFLOWS -> "搜索工作流关键词…"
+        DiscoveryTab.IMAGES -> "搜索提示词 / @作者 / #模型ID / model:ID"
+        DiscoveryTab.MODELS -> "搜索模型名称、@作者或关键词…"
+        DiscoveryTab.WORKFLOWS -> "搜索工作流名称、@作者或关键词…"
     }
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
         OutlinedTextField(
             value = query,
             onValueChange = onQueryChange,
@@ -803,13 +868,52 @@ private fun DiscoverSearchBar(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        if (tab == DiscoveryTab.IMAGES && query.isNotBlank()) {
-            Text(
-                text = "图片榜仅支持在当前已加载结果内筛选；切换至「模型榜」或「工作流榜」可进行服务端检索。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
+        // Live syntax feedback pill
+        val syntaxBadge: Pair<String, Color>? = when {
+            tab == DiscoveryTab.IMAGES && imageSearchSyntax is ImageSearchSyntax.Username ->
+                "直查作者 @${imageSearchSyntax.username}" to MaterialTheme.colorScheme.primaryContainer
+            tab == DiscoveryTab.IMAGES && imageSearchSyntax is ImageSearchSyntax.ModelId ->
+                "直查模型 #${imageSearchSyntax.modelId}" to MaterialTheme.colorScheme.tertiaryContainer
+            tab == DiscoveryTab.IMAGES && imageSearchSyntax is ImageSearchSyntax.Keyword ->
+                "多页关键词扫描" to MaterialTheme.colorScheme.secondaryContainer
+            tab != DiscoveryTab.IMAGES && query.trim().startsWith("@") && query.trim().length > 1 ->
+                "直查作者 @${query.trim().removePrefix("@").trim()}" to MaterialTheme.colorScheme.primaryContainer
+            else -> null
+        }
+
+        if (syntaxBadge != null) {
+            val (badgeText, containerColor) = syntaxBadge
+            val contentColor = when (containerColor) {
+                MaterialTheme.colorScheme.primaryContainer -> MaterialTheme.colorScheme.onPrimaryContainer
+                MaterialTheme.colorScheme.tertiaryContainer -> MaterialTheme.colorScheme.onTertiaryContainer
+                else -> MaterialTheme.colorScheme.onSecondaryContainer
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 2.dp),
+            ) {
+                Surface(
+                    color = containerColor,
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = contentColor,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                    )
+                }
+                if (tab == DiscoveryTab.IMAGES && imageSearchSyntax is ImageSearchSyntax.Keyword) {
+                    Text(
+                        text = "支持多词检索提示词、底模、LoRA 与作者",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }
@@ -864,11 +968,19 @@ private fun DiscoverFilterStrip(
     onSelectSort: (DiscoverySort) -> Unit,
     onSelectBaseModel: (String) -> Unit,
     onSelectModelType: (String) -> Unit,
-    onOpenCustomBaseModel: () -> Unit,
+    onSelectTag: (String) -> Unit,
+    onSelectGenre: (String) -> Unit,
+    onSelectWorkflowTypeFilter: (WorkflowTypeFilter) -> Unit,
+    onOpenAllBaseModels: () -> Unit,
+    onOpenMoreTags: () -> Unit,
+    onRefreshCatalog: () -> Unit,
 ) {
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var typeMenuExpanded by remember { mutableStateOf(false) }
     val allowedSorts = remember(uiState.tab) { DiscoverViewModel.availableSortsFor(uiState.tab) }
+    val quickBaseModels = remember(uiState.catalog) { uiState.catalog.quickBaseModels(12) }
+    val nonWorkflowModelTypes = remember(uiState.catalog) { uiState.catalog.nonWorkflowModelTypes() }
+    val quickTags = remember(uiState.catalog) { uiState.catalog.popularTags.take(12) }
 
     Column(
         modifier = Modifier
@@ -937,7 +1049,7 @@ private fun DiscoverFilterStrip(
                     shape = RoundedCornerShape(8.dp),
                 ) {
                     Text(
-                        text = "搜索时自动忽略周期",
+                        text = "直查时自动忽略周期",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -955,8 +1067,157 @@ private fun DiscoverFilterStrip(
             }
         }
 
-        // Row 2: ModelType (on Models) + BaseModel filter chips (on Models & Workflows)
-        if (uiState.tab != DiscoveryTab.IMAGES) {
+        // Row 2: Dynamic BaseModel Bar on ALL 3 TABS + ModelType (Models) / WorkflowTypeFilter (Workflows)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (uiState.tab == DiscoveryTab.MODELS) {
+                Box {
+                    FilterChip(
+                        selected = uiState.modelType.isNotBlank(),
+                        onClick = { typeMenuExpanded = true },
+                        label = {
+                            Text(uiState.modelType.ifBlank { "全部类型" })
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Category,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        trailingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.ArrowDropDown,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                    )
+                    DropdownMenu(
+                        expanded = typeMenuExpanded,
+                        onDismissRequest = { typeMenuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("全部类型") },
+                            trailingIcon = {
+                                if (uiState.modelType.isBlank()) {
+                                    Icon(Icons.Outlined.Check, contentDescription = null)
+                                }
+                            },
+                            onClick = {
+                                typeMenuExpanded = false
+                                onSelectModelType("")
+                            },
+                        )
+                        nonWorkflowModelTypes.forEach { type ->
+                            DropdownMenuItem(
+                                text = { Text(type) },
+                                trailingIcon = {
+                                    if (uiState.modelType.equals(type, ignoreCase = true)) {
+                                        Icon(Icons.Outlined.Check, contentDescription = null)
+                                    }
+                                },
+                                onClick = {
+                                    typeMenuExpanded = false
+                                    onSelectModelType(type)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (uiState.tab == DiscoveryTab.WORKFLOWS) {
+                WorkflowTypeFilter.entries.forEach { wfType ->
+                    FilterChip(
+                        selected = uiState.workflowTypeFilter == wfType,
+                        onClick = { onSelectWorkflowTypeFilter(wfType) },
+                        label = { Text(wfType.displayLabelZh) },
+                    )
+                }
+            }
+
+            // "全部底模" opens the 3-section grouped BaseModel Bottom Sheet
+            FilterChip(
+                selected = uiState.baseModel.isBlank(),
+                onClick = onOpenAllBaseModels,
+                label = { Text("全部底模") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                },
+                trailingIcon = {
+                    Icon(
+                        imageVector = Icons.Outlined.ArrowDropDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+            )
+
+            // Active custom/non-quick baseModel pill with quick clear
+            val isSelectedOutsideQuick = uiState.baseModel.isNotBlank() &&
+                quickBaseModels.none { it.equals(uiState.baseModel, ignoreCase = true) }
+            if (isSelectedOutsideQuick) {
+                FilterChip(
+                    selected = true,
+                    onClick = { onSelectBaseModel("") },
+                    label = { Text(uiState.baseModel) },
+                    trailingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "清除底模筛选",
+                            modifier = Modifier.size(14.dp),
+                        )
+                    },
+                )
+            }
+
+            quickBaseModels.forEach { bm ->
+                val isSelected = uiState.baseModel.equals(bm, ignoreCase = true)
+                FilterChip(
+                    selected = isSelected,
+                    onClick = {
+                        onSelectBaseModel(if (isSelected) "" else bm)
+                    },
+                    label = { Text(bm) },
+                )
+            }
+
+            // Refresh latest base models catalog chip
+            FilterChip(
+                selected = false,
+                enabled = !uiState.isLoadingCatalog,
+                onClick = onRefreshCatalog,
+                label = { Text("刷新最新底模") },
+                leadingIcon = {
+                    if (uiState.isLoadingCatalog) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                },
+            )
+        }
+
+        // Row 3: Images -> Genre Category capsules; Models & Workflows -> Native Popular Tag capsules
+        if (uiState.tab == DiscoveryTab.IMAGES) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -965,105 +1226,79 @@ private fun DiscoverFilterStrip(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (uiState.tab == DiscoveryTab.MODELS) {
-                    Box {
-                        FilterChip(
-                            selected = uiState.modelType.isNotBlank(),
-                            onClick = { typeMenuExpanded = true },
-                            label = {
-                                Text(uiState.modelType.ifBlank { "全部类型" })
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.Category,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            trailingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.ArrowDropDown,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                        )
-                        DropdownMenu(
-                            expanded = typeMenuExpanded,
-                            onDismissRequest = { typeMenuExpanded = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("全部类型") },
-                                trailingIcon = {
-                                    if (uiState.modelType.isBlank()) {
-                                        Icon(Icons.Outlined.Check, contentDescription = null)
-                                    }
-                                },
-                                onClick = {
-                                    typeMenuExpanded = false
-                                    onSelectModelType("")
-                                },
-                            )
-                            DiscoverViewModel.PRESET_MODEL_TYPES.forEach { type ->
-                                DropdownMenuItem(
-                                    text = { Text(type) },
-                                    trailingIcon = {
-                                        if (uiState.modelType == type) {
-                                            Icon(Icons.Outlined.Check, contentDescription = null)
-                                        }
-                                    },
-                                    onClick = {
-                                        typeMenuExpanded = false
-                                        onSelectModelType(type)
-                                    },
-                                )
+                ImageGenreCategories.all.forEach { genre ->
+                    val isSelected = uiState.selectedGenreId.equals(genre.id, ignoreCase = true)
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = {
+                            val nextId = if (isSelected && genre.id != ImageGenreCategories.ALL_ID) {
+                                ImageGenreCategories.ALL_ID
+                            } else {
+                                genre.id
                             }
-                        }
-                    }
+                            onSelectGenre(nextId)
+                        },
+                        label = { Text(genre.labelZh) },
+                    )
                 }
-
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 FilterChip(
-                    selected = uiState.baseModel.isBlank(),
-                    onClick = { onSelectBaseModel("") },
-                    label = { Text("全部底模") },
+                    selected = uiState.selectedTag.isBlank(),
+                    onClick = { onSelectTag("") },
+                    label = { Text("全部标签") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Tag,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    },
                 )
 
-                val isCustomActive = uiState.baseModel.isNotBlank() &&
-                    uiState.baseModel !in DiscoverViewModel.PRESET_BASE_MODELS
-                if (isCustomActive) {
+                val isSelectedTagOutsideQuick = uiState.selectedTag.isNotBlank() &&
+                    quickTags.none { it.equals(uiState.selectedTag, ignoreCase = true) }
+                if (isSelectedTagOutsideQuick) {
                     FilterChip(
                         selected = true,
-                        onClick = onOpenCustomBaseModel,
-                        label = { Text(uiState.baseModel) },
+                        onClick = { onSelectTag("") },
+                        label = { Text("#${uiState.selectedTag}") },
                         trailingIcon = {
                             Icon(
-                                imageVector = Icons.Outlined.Edit,
-                                contentDescription = "修改自定义底模",
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "清除标签筛选",
                                 modifier = Modifier.size(14.dp),
                             )
                         },
                     )
                 }
 
-                DiscoverViewModel.PRESET_BASE_MODELS.forEach { bm ->
+                quickTags.forEach { tag ->
+                    val isSelected = uiState.selectedTag.equals(tag, ignoreCase = true)
                     FilterChip(
-                        selected = uiState.baseModel == bm,
-                        onClick = {
-                            if (uiState.baseModel == bm) onSelectBaseModel("") else onSelectBaseModel(bm)
-                        },
-                        label = { Text(bm) },
+                        selected = isSelected,
+                        onClick = { onSelectTag(if (isSelected) "" else tag) },
+                        label = { Text("#$tag") },
                     )
                 }
 
                 FilterChip(
                     selected = false,
-                    onClick = onOpenCustomBaseModel,
-                    label = { Text("自定义底模…") },
-                    leadingIcon = {
+                    onClick = onOpenMoreTags,
+                    label = { Text("展开更多标签") },
+                    trailingIcon = {
                         Icon(
-                            imageVector = Icons.Outlined.Tune,
+                            imageVector = Icons.Outlined.ArrowDropDown,
                             contentDescription = null,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(16.dp),
                         )
                     },
                 )
@@ -1075,6 +1310,7 @@ private fun DiscoverFilterStrip(
 @Composable
 private fun DiscoverContentFilterBar(
     filters: DiscoveryContentFilters,
+    isScanningSearchOrGenre: Boolean,
     totalScannedCount: Int,
     totalScannedPages: Int,
     matchedCount: Int,
@@ -1082,6 +1318,7 @@ private fun DiscoverContentFilterBar(
     onToggleWorkflow: () -> Unit,
     onTogglePrompt: () -> Unit,
     onToggleLora: () -> Unit,
+    onToggleOnlyUncollected: () -> Unit,
     onClearContentFilters: () -> Unit,
 ) {
     Column(
@@ -1143,6 +1380,15 @@ private fun DiscoverContentFilterBar(
             }
 
             // Content feature multi-select chips
+            item(key = "feature_uncollected") {
+                FeatureFilterChip(
+                    label = "仅看未收录",
+                    icon = Icons.Outlined.FilterAlt,
+                    selected = filters.onlyUncollected,
+                    accentColor = BadgeCollectedTeal,
+                    onClick = onToggleOnlyUncollected,
+                )
+            }
             item(key = "feature_workflow") {
                 FeatureFilterChip(
                     label = "有工作流",
@@ -1172,7 +1418,7 @@ private fun DiscoverContentFilterBar(
             }
         }
 
-        if (filters.isActive) {
+        if (filters.hasAnyFilter || isScanningSearchOrGenre) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1186,14 +1432,16 @@ private fun DiscoverContentFilterBar(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                TextButton(
-                    onClick = onClearContentFilters,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                ) {
-                    Text(
-                        text = "清除筛选",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
+                if (filters.hasAnyFilter || isScanningSearchOrGenre) {
+                    TextButton(
+                        onClick = onClearContentFilters,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            text = "清除筛选",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
                 }
             }
         }
@@ -1246,11 +1494,18 @@ private fun DiscoverFeedContent(
     onOpenCollectedPrompt: (String) -> Unit,
     onRequestDeleteCollectedPrompt: (promptId: String, label: String) -> Unit,
     onRequestDeleteRemoteWorkflow: (fileName: String) -> Unit,
+    onOpenModelExampleImages: (modelId: String) -> Unit,
+    onFilterByBaseModel: (String) -> Unit,
+    onFilterByAuthor: (String) -> Unit,
+    onFilterByTag: (String) -> Unit,
+    onCollectWorkflowJson: (DiscoveryModelItem, DiscoveryModelVersion, DiscoveryModelFile) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val visibleImages = uiState.visibleImages
+    val visibleModels = uiState.visibleModels
     val isCurrentEmpty = when (uiState.tab) {
-        DiscoveryTab.IMAGES -> uiState.displayedImages.isEmpty()
-        DiscoveryTab.MODELS, DiscoveryTab.WORKFLOWS -> uiState.models.isEmpty()
+        DiscoveryTab.IMAGES -> visibleImages.isEmpty()
+        DiscoveryTab.MODELS, DiscoveryTab.WORKFLOWS -> visibleModels.isEmpty()
     }
 
     Box(modifier = modifier.fillMaxWidth()) {
@@ -1295,7 +1550,11 @@ private fun DiscoverFeedContent(
                 DiscoverEmptyResultsState(
                     hasActiveFilters = uiState.query.isNotBlank() ||
                         uiState.baseModel.isNotBlank() ||
-                        uiState.modelType.isNotBlank(),
+                        uiState.modelType.isNotBlank() ||
+                        uiState.selectedTag.isNotBlank() ||
+                        uiState.selectedGenreId != ImageGenreCategories.ALL_ID ||
+                        uiState.workflowTypeFilter != WorkflowTypeFilter.ALL ||
+                        uiState.onlyUncollected,
                     onClearFilters = onClearAllFilters,
                     onRefresh = onRetry,
                     modifier = Modifier.align(Alignment.Center),
@@ -1303,7 +1562,7 @@ private fun DiscoverFeedContent(
             }
             uiState.tab == DiscoveryTab.IMAGES -> {
                 ImageStaggeredFeed(
-                    items = uiState.displayedImages,
+                    items = visibleImages,
                     uiState = uiState,
                     blurNsfw = uiState.blurNsfw,
                     isFilterActive = uiState.isFilterActive,
@@ -1313,11 +1572,13 @@ private fun DiscoverFeedContent(
                     onClickImage = onClickImage,
                     onOpenCollectedPrompt = onOpenCollectedPrompt,
                     onRequestDeleteCollectedPrompt = onRequestDeleteCollectedPrompt,
+                    onFilterByBaseModel = onFilterByBaseModel,
+                    onFilterByAuthor = onFilterByAuthor,
                 )
             }
             else -> {
                 ModelGridFeed(
-                    items = uiState.models,
+                    items = visibleModels,
                     uiState = uiState,
                     isWorkflowTab = uiState.tab == DiscoveryTab.WORKFLOWS,
                     blurNsfw = uiState.blurNsfw,
@@ -1329,6 +1590,11 @@ private fun DiscoverFeedContent(
                     onOpenCollectedPrompt = onOpenCollectedPrompt,
                     onRequestDeleteCollectedPrompt = onRequestDeleteCollectedPrompt,
                     onRequestDeleteRemoteWorkflow = onRequestDeleteRemoteWorkflow,
+                    onOpenModelExampleImages = onOpenModelExampleImages,
+                    onFilterByBaseModel = onFilterByBaseModel,
+                    onFilterByAuthor = onFilterByAuthor,
+                    onFilterByTag = onFilterByTag,
+                    onCollectWorkflowJson = onCollectWorkflowJson,
                 )
             }
         }
@@ -1347,6 +1613,8 @@ private fun ImageStaggeredFeed(
     onClickImage: (DiscoveryImageItem) -> Unit,
     onOpenCollectedPrompt: (String) -> Unit,
     onRequestDeleteCollectedPrompt: (promptId: String, label: String) -> Unit,
+    onFilterByBaseModel: (String) -> Unit,
+    onFilterByAuthor: (String) -> Unit,
 ) {
     val gridState = rememberLazyStaggeredGridState()
 
@@ -1394,6 +1662,8 @@ private fun ImageStaggeredFeed(
                         item.username.ifBlank { "作品 #${item.id}" },
                     )
                 },
+                onFilterByBaseModel = onFilterByBaseModel,
+                onFilterByAuthor = onFilterByAuthor,
             )
         }
 
@@ -1417,6 +1687,8 @@ private fun ImageFeedCard(
     onClick: () -> Unit,
     onOpenCollectedPrompt: (String) -> Unit,
     onRequestDeleteCollectedPrompt: (String) -> Unit,
+    onFilterByBaseModel: (String) -> Unit,
+    onFilterByAuthor: (String) -> Unit,
 ) {
     var quickMenuExpanded by remember { mutableStateOf(false) }
 
@@ -1432,6 +1704,9 @@ private fun ImageFeedCard(
     val hasPrompt = DiscoveryContentFilterMatcher.hasPrompt(item)
     val effectiveLoraCount = remember(item) { DiscoveryContentFilterMatcher.loraCount(item) }
     val isVideo = DiscoveryContentFilterMatcher.isVideo(item)
+    val effectiveBaseModel = remember(item.baseModel, item.meta?.baseModel) {
+        item.baseModel.trim().ifBlank { item.meta?.baseModel?.trim().orEmpty() }
+    }
 
     Card(
         onClick = onClick,
@@ -1457,7 +1732,7 @@ private fun ImageFeedCard(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            // Top-start status & rating pills
+            // Top-start status, rating & clickable baseModel pills
             Column(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -1473,6 +1748,22 @@ private fun ImageFeedCard(
                         isNsfw = item.isNsfw,
                     )
                 }
+                if (effectiveBaseModel.isNotBlank()) {
+                    Surface(
+                        onClick = { onFilterByBaseModel(effectiveBaseModel) },
+                        color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.8f),
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            text = effectiveBaseModel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
             }
 
             // Top-end consistent feature badges (含工作流 / 含 Prompt / N LoRA / 视频)
@@ -1486,14 +1777,14 @@ private fun ImageFeedCard(
                     .padding(8.dp),
             )
 
-            // Bottom gradient info strip
+            // Bottom gradient info strip with clickable @author
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)),
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.74f)),
                         ),
                     )
                     .padding(horizontal = 9.dp, vertical = 7.dp),
@@ -1503,14 +1794,32 @@ private fun ImageFeedCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = item.username.ifBlank { "#${item.id}" },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (item.username.isNotBlank()) {
+                        Surface(
+                            onClick = { onFilterByAuthor(item.username) },
+                            color = Color.White.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(5.dp),
+                            modifier = Modifier.weight(1f, fill = false),
+                        ) {
+                            Text(
+                                text = "@${item.username}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "#${item.id}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     Spacer(Modifier.width(4.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1602,6 +1911,11 @@ private fun ModelGridFeed(
     onOpenCollectedPrompt: (String) -> Unit,
     onRequestDeleteCollectedPrompt: (promptId: String, label: String) -> Unit,
     onRequestDeleteRemoteWorkflow: (fileName: String) -> Unit,
+    onOpenModelExampleImages: (modelId: String) -> Unit,
+    onFilterByBaseModel: (String) -> Unit,
+    onFilterByAuthor: (String) -> Unit,
+    onFilterByTag: (String) -> Unit,
+    onCollectWorkflowJson: (DiscoveryModelItem, DiscoveryModelVersion, DiscoveryModelFile) -> Unit,
 ) {
     val gridState = rememberLazyGridState()
 
@@ -1655,6 +1969,11 @@ private fun ModelGridFeed(
                     )
                 },
                 onRequestDeleteRemoteWorkflow = onRequestDeleteRemoteWorkflow,
+                onOpenModelExampleImages = onOpenModelExampleImages,
+                onFilterByBaseModel = onFilterByBaseModel,
+                onFilterByAuthor = onFilterByAuthor,
+                onFilterByTag = onFilterByTag,
+                onCollectWorkflowJson = onCollectWorkflowJson,
             )
         }
 
@@ -1681,12 +2000,23 @@ private fun ModelFeedCard(
     onOpenCollectedPrompt: (String) -> Unit,
     onRequestDeleteCollectedPrompt: (String) -> Unit,
     onRequestDeleteRemoteWorkflow: (String) -> Unit,
+    onOpenModelExampleImages: (String) -> Unit,
+    onFilterByBaseModel: (String) -> Unit,
+    onFilterByAuthor: (String) -> Unit,
+    onFilterByTag: (String) -> Unit,
+    onCollectWorkflowJson: (DiscoveryModelItem, DiscoveryModelVersion, DiscoveryModelFile) -> Unit,
 ) {
     var quickMenuExpanded by remember { mutableStateOf(false) }
 
     val firstVersion = model.versions.firstOrNull()
     val cover = model.selectedPreview ?: firstVersion?.previewImages?.firstOrNull()
     val effectiveNsfw = model.nsfw || (cover?.isNsfw == true)
+    val isWorkflowItem = isWorkflowTab ||
+        model.type.equals("Workflows", ignoreCase = true) ||
+        model.type.equals("ComfyWorkflows", ignoreCase = true)
+    val workflowFileInfo = remember(model, isWorkflowItem) {
+        if (isWorkflowItem) WorkflowFileClassifier.inspect(model) else null
+    }
     val coverHasWorkflow = model.hasWorkflow || (cover?.let(DiscoveryContentFilterMatcher::hasWorkflow) == true)
     val coverHasPrompt = model.hasPrompt || (cover?.let(DiscoveryContentFilterMatcher::hasPrompt) == true)
     val coverLoraCount = maxOf(
@@ -1697,6 +2027,12 @@ private fun ModelFeedCard(
     val importedFileName = importedRemoteWorkflow?.let { info ->
         info.name.ifBlank { info.path.substringAfterLast('/') }
     }
+    val directCollectFile = if (isWorkflowItem && workflowFileInfo?.isDirectJson == true && firstVersion != null) {
+        workflowFileInfo.primaryFile
+    } else {
+        null
+    }
+    val hasQuickMenuActions = collectedPromptId != null || importedFileName != null || directCollectFile != null
 
     Card(
         onClick = onClick,
@@ -1723,7 +2059,7 @@ private fun ModelFeedCard(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                // Top-left status, type & baseModel badges
+                // Top-left status, workflow file badge, type & clickable baseModel badges
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -1736,14 +2072,34 @@ private fun ModelFeedCard(
                     if (importedRemoteWorkflow != null) {
                         ImportedComfyStatusBadge()
                     }
-                    val typeLabel = if (isWorkflowTab) "工作流" else model.type.ifBlank { "Model" }
+                    workflowFileInfo?.let { info ->
+                        WorkflowFileTypeBadge(fileInfo = info)
+                    }
+                    val typeLabel = when {
+                        model.type.equals("ComfyWorkflows", ignoreCase = true) -> "ComfyWorkflows"
+                        isWorkflowTab -> "工作流"
+                        else -> model.type.ifBlank { "Model" }
+                    }
                     OverlayPill(
                         text = typeLabel,
                         containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
                         contentColor = MaterialTheme.colorScheme.onPrimary,
                     )
                     firstVersion?.baseModel?.takeIf { it.isNotBlank() }?.let { bm ->
-                        OverlayPill(text = bm)
+                        Surface(
+                            onClick = { onFilterByBaseModel(bm) },
+                            color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.82f),
+                            shape = RoundedCornerShape(6.dp),
+                        ) {
+                            Text(
+                                text = bm,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.inverseOnSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
                     }
                 }
 
@@ -1773,7 +2129,7 @@ private fun ModelFeedCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Text(
                     text = model.name,
@@ -1784,14 +2140,86 @@ private fun ModelFeedCard(
                     overflow = TextOverflow.Ellipsis,
                 )
 
-                if (model.creatorName.isNotBlank()) {
-                    Text(
-                        text = model.creatorName,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                // Clickable @author + compact 示例图 button row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (model.creatorName.isNotBlank()) {
+                        Surface(
+                            onClick = { onFilterByAuthor(model.creatorName) },
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(5.dp),
+                            modifier = Modifier.weight(1f, fill = false),
+                        ) {
+                            Text(
+                                text = "@${model.creatorName}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.width(1.dp))
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Surface(
+                        onClick = { onOpenModelExampleImages(model.id) },
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Image,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(11.dp),
+                            )
+                            Text(
+                                text = "示例图",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                // Compact clickable #tag chips (up to 2 on card)
+                val visibleCardTags = remember(model.tags) {
+                    model.tags.map { it.trim() }.filter { it.isNotEmpty() }.take(2)
+                }
+                if (visibleCardTags.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        visibleCardTags.forEach { tag ->
+                            Surface(
+                                onClick = { onFilterByTag(tag) },
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                shape = RoundedCornerShape(5.dp),
+                            ) {
+                                Text(
+                                    text = "#$tag",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Row(
@@ -1839,7 +2267,7 @@ private fun ModelFeedCard(
                             }
                         }
 
-                        if (collectedPromptId != null || importedFileName != null) {
+                        if (hasQuickMenuActions) {
                             Box {
                                 IconButton(
                                     onClick = { quickMenuExpanded = true },
@@ -1856,6 +2284,22 @@ private fun ModelFeedCard(
                                     expanded = quickMenuExpanded,
                                     onDismissRequest = { quickMenuExpanded = false },
                                 ) {
+                                    if (directCollectFile != null && firstVersion != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("收入提示词库（解析依赖）") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.BookmarkAdd,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                quickMenuExpanded = false
+                                                onCollectWorkflowJson(model, firstVersion, directCollectFile)
+                                            },
+                                        )
+                                    }
                                     if (collectedPromptId != null) {
                                         DropdownMenuItem(
                                             text = { Text("查看已收录条目") },
@@ -2270,44 +2714,4 @@ private fun DiscoverEmptyResultsState(
             }
         }
     }
-}
-
-@Composable
-private fun CustomBaseModelDialog(
-    currentBaseModel: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
-) {
-    var input by remember(currentBaseModel) { mutableStateOf(currentBaseModel) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("自定义底模筛选") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "输入服务端支持的 baseModels 名称（留空则清除筛选）：",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    singleLine = true,
-                    placeholder = { Text("例如 SDXL 1.0 / Flux.1 S / HiDream") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = { onConfirm(input.trim()) }) {
-                Text("应用")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
-        },
-    )
 }

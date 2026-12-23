@@ -3,6 +3,7 @@ package com.mokidor.atelierp.domain.comfyui
 import com.mokidor.atelierp.domain.model.DiscoveryContentFilters
 import com.mokidor.atelierp.domain.model.DiscoveryImageItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelItem
+import com.mokidor.atelierp.domain.model.ImageGenreCategories
 import com.mokidor.atelierp.domain.model.MediaFilter
 import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
 
@@ -13,6 +14,8 @@ import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
 object DiscoveryContentFilterMatcher {
 
     const val DEFAULT_MAX_MODEL_PREVIEWS: Int = 8
+
+    private val whitespaceRegex = Regex("""\s+""")
 
     fun isVideo(image: DiscoveryImageItem): Boolean =
         image.isVideo || DiscoveryUrlBuilder.isVideoMedia(image.mediaType, image.url)
@@ -108,6 +111,56 @@ object DiscoveryContentFilterMatcher {
     }
 
     /**
+     * Evaluates local keyword search (multi-word case-insensitive match across `positivePrompt`,
+     * `negativePrompt`, `baseModel`, `username`, `resources`, and `meta.loras`) together with
+     * an optional [genreCategoryId] from [ImageGenreCategories].
+     */
+    fun matchesImageSearchAndGenre(
+        image: DiscoveryImageItem,
+        keyword: String,
+        genreCategoryId: String,
+    ): Boolean {
+        val cleanGenreId = genreCategoryId.trim()
+        if (cleanGenreId.isNotEmpty() && !cleanGenreId.equals(ImageGenreCategories.ALL_ID, ignoreCase = true)) {
+            val category = ImageGenreCategories.byId(cleanGenreId)
+            if (category != null && !ImageGenreCategories.matches(image, category)) {
+                return false
+            }
+        }
+
+        val cleanKeyword = keyword.trim()
+        if (cleanKeyword.isEmpty()) return true
+
+        val tokens = cleanKeyword
+            .split(whitespaceRegex)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return true
+
+        val corpus = buildImageSearchCorpus(image)
+        return tokens.all { token -> corpus.contains(token, ignoreCase = true) }
+    }
+
+    private fun buildImageSearchCorpus(image: DiscoveryImageItem): String = buildString {
+        image.meta?.positivePrompt?.takeIf { it.isNotBlank() }?.let { append(it).append(' ') }
+        image.meta?.negativePrompt?.takeIf { it.isNotBlank() }?.let { append(it).append(' ') }
+        image.baseModel.takeIf { it.isNotBlank() }?.let { append(it).append(' ') }
+        image.meta?.baseModel?.takeIf { it.isNotBlank() }?.let { append(it).append(' ') }
+        image.username.takeIf { it.isNotBlank() }?.let { append(it).append(' ') }
+        for (res in image.resources) {
+            if (res.name.isNotBlank()) append(res.name).append(' ')
+            if (res.fileName.isNotBlank()) append(res.fileName).append(' ')
+        }
+        for (res in image.meta?.resources.orEmpty()) {
+            if (res.name.isNotBlank()) append(res.name).append(' ')
+            if (res.fileName.isNotBlank()) append(res.fileName).append(' ')
+        }
+        for (lora in image.meta?.loras.orEmpty()) {
+            if (lora.name.isNotBlank()) append(lora.name).append(' ')
+        }
+    }
+
+    /**
      * Evaluates a model against [filters] using the latest version's first [maxPreviews] (default 8)
      * preview images and selects the first matching preview as [DiscoveryModelItem.selectedPreview].
      *
@@ -125,7 +178,9 @@ object DiscoveryContentFilterMatcher {
             .take(maxPreviews.coerceAtLeast(0))
 
         val isWorkflowModel = model.type.equals("Workflows", ignoreCase = true) ||
-            model.type.equals("Workflow", ignoreCase = true)
+            model.type.equals("Workflow", ignoreCase = true) ||
+            model.type.equals("ComfyWorkflows", ignoreCase = true) ||
+            model.type.equals("ComfyWorkflow", ignoreCase = true)
         val isLoraModel = MetaResourceExtractor.isLoraType(model.type)
 
         if (!filters.isActive) {

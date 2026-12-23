@@ -1282,6 +1282,12 @@ private fun DetailWorkflowDependenciesCard(
                         color = StatusMissingAmber,
                     )
                 }
+                if (summary.failedToTrigger.isNotEmpty()) {
+                    DependencyStatusSummaryPill(
+                        label = "提交失败 ${summary.failedToTrigger.size}（可重试）",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 if (summary.unresolved.isNotEmpty()) {
                     DependencyStatusSummaryPill(
                         label = "未知来源 ${summary.unresolved.size}",
@@ -1292,13 +1298,27 @@ private fun DetailWorkflowDependenciesCard(
             }
         }
 
+        val hasSubmitFailure = !dependencyState.errorMessage.isNullOrBlank() ||
+            (summary?.failedToTrigger?.isNotEmpty() == true)
         val infoBanner = dependencyState.errorMessage?.takeIf { it.isNotBlank() }
             ?: summary?.skippedReason?.takeIf { it.isNotBlank() }
+            ?: summary?.failedToTrigger?.takeIf { it.isNotEmpty() }?.let {
+                "${it.size} 个缺失依赖提交下载失败，请检查服务器日志后重试"
+            }
         if (infoBanner != null) {
+            val bannerAccent = if (hasSubmitFailure) {
+                MaterialTheme.colorScheme.error
+            } else {
+                StatusMissingAmber
+            }
             Surface(
                 shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, StatusMissingAmber.copy(alpha = 0.45f)),
+                color = if (hasSubmitFailure) {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.5f)),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -1311,13 +1331,17 @@ private fun DetailWorkflowDependenciesCard(
                     Icon(
                         imageVector = Icons.Rounded.WarningAmber,
                         contentDescription = null,
-                        tint = StatusMissingAmber,
+                        tint = bannerAccent,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
                         text = infoBanner,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (hasSubmitFailure) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 }
             }
@@ -1349,6 +1373,7 @@ private fun DetailWorkflowDependenciesCard(
             )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val failedToTriggerItems = summary?.failedToTrigger.orEmpty()
                 displayItems.forEach { item ->
                     val resource = item.resource
                     val displaySubdir = item.subdir.ifBlank { resolveTargetSubdir(resource) }
@@ -1361,6 +1386,12 @@ private fun DetailWorkflowDependenciesCard(
                     }
                     val copyTarget = resource.fileName.ifBlank { resource.name }
                     val hasDownloadUrl = !resource.downloadUrl.isNullOrBlank()
+                    val isFailedToTrigger = item in failedToTriggerItems
+                    val effectiveStatus = if (isFailedToTrigger) {
+                        DependencyInstallStatus.MISSING_WITH_URL
+                    } else {
+                        item.status
+                    }
 
                     Surface(
                         shape = MaterialTheme.shapes.small,
@@ -1447,7 +1478,7 @@ private fun DetailWorkflowDependenciesCard(
                                 }
 
                                 // Real-time ComfyUI status chip
-                                DependencyStatusChip(status = item.status)
+                                DependencyStatusChip(status = effectiveStatus)
 
                                 // Target ComfyUI models/<subdir> badge
                                 Surface(
@@ -1496,7 +1527,7 @@ private fun DetailWorkflowDependenciesCard(
                             }
 
                             val matchedName = item.matchedInstalledName?.trim().orEmpty()
-                            if (item.status == DependencyInstallStatus.INSTALLED &&
+                            if (effectiveStatus == DependencyInstallStatus.INSTALLED &&
                                 matchedName.isNotEmpty() &&
                                 !matchedName.equals(resource.fileName.trim(), ignoreCase = true)
                             ) {
@@ -1513,7 +1544,7 @@ private fun DetailWorkflowDependenciesCard(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                if (item.status == DependencyInstallStatus.UNRESOLVED) {
+                                if (effectiveStatus == DependencyInstallStatus.UNRESOLVED) {
                                     FilledTonalButton(
                                         onClick = { onRequestManualUrl(item) },
                                         enabled = !isBusy && !dependencyState.isSyncing,
@@ -1527,7 +1558,7 @@ private fun DetailWorkflowDependenciesCard(
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text("手动粘贴下载链接")
                                     }
-                                } else if (item.status == DependencyInstallStatus.MISSING_WITH_URL &&
+                                } else if (effectiveStatus == DependencyInstallStatus.MISSING_WITH_URL &&
                                     supportsRemoteDownload &&
                                     hasDownloadUrl
                                 ) {
@@ -1542,7 +1573,13 @@ private fun DetailWorkflowDependenciesCard(
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("推送下载到 models/$resolvedPushDir")
+                                        Text(
+                                            if (isFailedToTrigger) {
+                                                "重新推送下载到 models/$resolvedPushDir"
+                                            } else {
+                                                "推送下载到 models/$resolvedPushDir"
+                                            },
+                                        )
                                     }
                                 }
 

@@ -34,26 +34,33 @@ class DiscoveryFilterPreferencesStoreTest {
             )
             val store = DiscoveryFilterPreferencesStore(dataStore)
 
-            // Defaults: ALL media, all toggles false, hideNsfw = false
-            assertEquals(DiscoveryContentFilters(), store.filters.first())
+            // Defaults: ALL media, all toggles false (including onlyUncollected), hideNsfw = false
+            val initialFilters = store.filters.first()
+            assertEquals(DiscoveryContentFilters(), initialFilters)
+            assertFalse(initialFilters.onlyUncollected)
             assertFalse(store.hideNsfw.first())
 
-            // Update all 4 filter dimensions + enable hideNsfw
+            // Update all 5 filter dimensions (including onlyUncollected) + enable hideNsfw
             val customFilters = DiscoveryContentFilters(
                 mediaFilter = MediaFilter.VIDEO,
                 onlyWithWorkflow = true,
                 onlyWithPrompt = true,
                 onlyWithLora = true,
+                onlyUncollected = true,
             )
             store.updateFilters(customFilters)
             store.setHideNsfw(true)
 
-            assertEquals(customFilters, store.filters.first())
+            val savedFilters = store.filters.first()
+            assertEquals(customFilters, savedFilters)
+            assertTrue(savedFilters.onlyUncollected)
             assertTrue(store.hideNsfw.first())
 
-            // Resetting content filters must preserve Global NSFW Safe Mode (hideNsfw = true)
+            // Resetting content filters resets onlyUncollected while preserving Global NSFW Safe Mode (hideNsfw = true)
             store.resetFilters()
-            assertEquals(DiscoveryContentFilters(), store.filters.first())
+            val afterReset = store.filters.first()
+            assertEquals(DiscoveryContentFilters(), afterReset)
+            assertFalse(afterReset.onlyUncollected)
             assertTrue(store.hideNsfw.first())
 
             // Turning off hideNsfw persists cleanly

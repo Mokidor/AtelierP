@@ -1291,46 +1291,64 @@ private fun WorkflowDependencyStatusCard(
 ) {
     var expanded by rememberSaveable { mutableStateOf(true) }
 
-    val orderedItems = remember(summary) {
+    val failedToTriggerSet = remember(summary) { summary.failedToTrigger.toSet() }
+    val hasSubmitFailure = summary.failedToTrigger.isNotEmpty()
+    val queuedCount = remember(summary) {
+        summary.alreadyQueued.size +
+            summary.triggered.count { it.status == DependencyInstallStatus.QUEUED }
+    }
+    val retryableMissingWithUrlCount = remember(summary) {
+        summary.failedToTrigger.size +
+            summary.triggered.count { it.status != DependencyInstallStatus.QUEUED }
+    }
+    val totalMissingDisplayCount = retryableMissingWithUrlCount + summary.unresolved.size
+
+    val orderedItems = remember(summary, failedToTriggerSet) {
         summary.allItems.sortedBy { item ->
-            when (item.status) {
-                DependencyInstallStatus.MISSING_WITH_URL -> 0
-                DependencyInstallStatus.UNRESOLVED -> 1
-                DependencyInstallStatus.QUEUED -> 2
-                DependencyInstallStatus.INSTALLED -> 3
+            when {
+                item in failedToTriggerSet -> 0
+                item.status == DependencyInstallStatus.MISSING_WITH_URL -> 1
+                item.status == DependencyInstallStatus.UNRESOLVED -> 2
+                item.status == DependencyInstallStatus.QUEUED -> 3
+                else -> 4
             }
         }
     }
 
     val borderColor = when {
-        summary.missingCount > 0 -> warningColor.copy(alpha = 0.45f)
-        summary.alreadyQueued.isNotEmpty() -> infoColor.copy(alpha = 0.45f)
+        hasSubmitFailure -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+        totalMissingDisplayCount > 0 -> warningColor.copy(alpha = 0.45f)
+        queuedCount > 0 -> infoColor.copy(alpha = 0.45f)
         summary.isAllInstalled -> successColor.copy(alpha = 0.42f)
         else -> MaterialTheme.colorScheme.outlineVariant
     }
     val containerColor = when {
-        summary.missingCount > 0 -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.36f)
+        hasSubmitFailure -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.22f)
+        totalMissingDisplayCount > 0 -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.36f)
         else -> MaterialTheme.colorScheme.surfaceContainerLow
     }
     val headerIcon = when {
-        summary.missingCount > 0 -> Icons.Rounded.WarningAmber
-        summary.alreadyQueued.isNotEmpty() -> Icons.Rounded.CloudDownload
+        hasSubmitFailure -> Icons.Rounded.ErrorOutline
+        totalMissingDisplayCount > 0 -> Icons.Rounded.WarningAmber
+        queuedCount > 0 -> Icons.Rounded.CloudDownload
         else -> Icons.Rounded.CheckCircleOutline
     }
     val headerTint = when {
-        summary.missingCount > 0 -> warningColor
-        summary.alreadyQueued.isNotEmpty() -> infoColor
+        hasSubmitFailure -> MaterialTheme.colorScheme.error
+        totalMissingDisplayCount > 0 -> warningColor
+        queuedCount > 0 -> infoColor
         else -> successColor
     }
 
-    val subtitleText = remember(summary) {
+    val subtitleText = remember(summary, queuedCount, totalMissingDisplayCount) {
         if (summary.isAllInstalled) {
             "全部 ${summary.totalCount} 项依赖均已在 ComfyUI 就绪"
         } else {
             val parts = buildList {
                 if (summary.alreadyInstalled.isNotEmpty()) add("${summary.alreadyInstalled.size} 已安装")
-                if (summary.alreadyQueued.isNotEmpty()) add("${summary.alreadyQueued.size} 下载中")
-                if (summary.missingCount > 0) add("${summary.missingCount} 缺失")
+                if (queuedCount > 0) add("$queuedCount 下载中")
+                if (totalMissingDisplayCount > 0) add("$totalMissingDisplayCount 缺失")
+                if (summary.failedToTrigger.isNotEmpty()) add("${summary.failedToTrigger.size} 提交失败")
             }
             if (parts.isEmpty()) {
                 "共 ${summary.totalCount} 项工作流依赖"
@@ -1408,12 +1426,67 @@ private fun WorkflowDependencyStatusCard(
                 }
             }
 
-            // Optional skipped/offline hint
-            summary.skippedReason?.takeIf { it.isNotBlank() }?.let { reason ->
+            // Compact live status count chips
+            if (!summary.isAllInstalled) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (summary.alreadyInstalled.isNotEmpty()) {
+                        DependencyBadgeChip(
+                            text = "已安装 ${summary.alreadyInstalled.size}",
+                            containerColor = successColor.copy(alpha = 0.16f),
+                            contentColor = successColor,
+                        )
+                    }
+                    if (queuedCount > 0) {
+                        DependencyBadgeChip(
+                            text = "下载中 $queuedCount",
+                            containerColor = infoColor.copy(alpha = 0.16f),
+                            contentColor = infoColor,
+                        )
+                    }
+                    if (totalMissingDisplayCount > 0) {
+                        DependencyBadgeChip(
+                            text = "缺失 $totalMissingDisplayCount",
+                            containerColor = warningColor.copy(alpha = 0.16f),
+                            contentColor = warningColor,
+                        )
+                    }
+                    if (summary.failedToTrigger.isNotEmpty()) {
+                        DependencyBadgeChip(
+                            text = "提交失败 ${summary.failedToTrigger.size}（可重试）",
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                    if (summary.unresolved.isNotEmpty()) {
+                        DependencyBadgeChip(
+                            text = "待补链接 ${summary.unresolved.size}",
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            // Skipped reason or download submission failure banner
+            val bannerMessage = summary.skippedReason?.trim().orEmpty().ifBlank {
+                if (hasSubmitFailure) {
+                    "${summary.failedToTrigger.size} 个缺失依赖提交下载失败，请检查服务器状态后重试"
+                } else {
+                    ""
+                }
+            }
+            if (bannerMessage.isNotBlank()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f),
+                    color = if (hasSubmitFailure) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f)
+                    },
                 ) {
                     Row(
                         modifier = Modifier
@@ -1423,15 +1496,23 @@ private fun WorkflowDependencyStatusCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Info,
+                            imageVector = if (hasSubmitFailure) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (hasSubmitFailure) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
-                            text = reason,
+                            text = bannerMessage,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (hasSubmitFailure) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                         )
                     }
                 }
@@ -1470,6 +1551,7 @@ private fun WorkflowDependencyStatusCard(
                     orderedItems.forEach { item ->
                         DependencyStatusItemRow(
                             item = item,
+                            isFailedSubmission = item in failedToTriggerSet,
                             isSyncing = isSyncing,
                             hasActiveServer = hasActiveServer,
                             supportsColabDownloader = supportsColabDownloader,
@@ -1491,6 +1573,7 @@ private fun WorkflowDependencyStatusCard(
 @Composable
 private fun DependencyStatusItemRow(
     item: DependencyCheckItem,
+    isFailedSubmission: Boolean = false,
     isSyncing: Boolean,
     hasActiveServer: Boolean,
     supportsColabDownloader: Boolean,
@@ -1504,11 +1587,12 @@ private fun DependencyStatusItemRow(
     val typeLabel = item.displayTypeZh.trim().ifBlank {
         ModelDirMapper.displayTypeZh(item.resource.type, item.subdir)
     }
-    val (statusLabel, statusColor) = when (item.status) {
-        DependencyInstallStatus.INSTALLED -> "已安装" to successColor
-        DependencyInstallStatus.QUEUED -> "下载中" to infoColor
-        DependencyInstallStatus.MISSING_WITH_URL -> "缺失" to warningColor
-        DependencyInstallStatus.UNRESOLVED -> "缺失" to warningColor
+    val (statusLabel, statusColor) = when {
+        isFailedSubmission -> "缺失" to warningColor
+        item.status == DependencyInstallStatus.INSTALLED -> "已安装" to successColor
+        item.status == DependencyInstallStatus.QUEUED -> "下载中" to infoColor
+        item.status == DependencyInstallStatus.MISSING_WITH_URL -> "缺失" to warningColor
+        else -> "缺失" to warningColor
     }
     val displayFileName = item.resource.fileName.trim().ifBlank { item.resource.name.trim() }
     val downloadUrl = item.resource.downloadUrl?.trim().orEmpty()
@@ -1585,15 +1669,20 @@ private fun DependencyStatusItemRow(
                         item.resource.weight?.let { weight ->
                             add("权重 ${String.format(Locale.US, "%.2f", weight)}")
                         }
-                        if (item.status == DependencyInstallStatus.UNRESOLVED) {
-                            add("未解析下载直链")
+                        when {
+                            isFailedSubmission -> add("上次提交下载失败，可点击上方按钮重试")
+                            item.status == DependencyInstallStatus.UNRESOLVED -> add("未解析下载直链")
                         }
                     }
                     if (secondaryHints.isNotEmpty()) {
                         Text(
                             text = secondaryHints.joinToString(" · "),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (isFailedSubmission) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1628,8 +1717,8 @@ private fun DependencyStatusItemRow(
                 }
             }
 
-            // Manual paste URL push action for UNRESOLVED items
-            if (item.status == DependencyInstallStatus.UNRESOLVED) {
+            // Manual paste URL push action for truly UNRESOLVED items (not retryable failed submissions)
+            if (!isFailedSubmission && item.status == DependencyInstallStatus.UNRESOLVED) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),

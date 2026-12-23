@@ -37,14 +37,20 @@ import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipInputStream
 
+data class FetchedDiscoveryEnums(
+    val activeBaseModels: List<String> = emptyList(),
+    val allBaseModels: List<String> = emptyList(),
+    val modelTypes: List<String> = emptyList(),
+)
+
 /**
  * HTTP API client for user-configured Civitai-compatible v1 Discovery sites.
  *
  * Strictly delegates URL & query building to [DiscoveryUrlBuilder]:
  * - Never sends `browsingLevel`.
  * - Sends `nsfw=true/false` and `withMeta=true` on `/api/v1/images`.
- * - Omits `period` when `query` is non-blank on `/api/v1/models`.
- * - Uses `types=Workflows` for the Workflows tab.
+ * - Omits `period` when `query` is non-blank on `/api/v1/models` or `username`/`modelId` on `/api/v1/images`.
+ * - Uses dual `types=Workflows&types=ComfyWorkflows` for the Workflows tab (`WorkflowTypeFilter.ALL`).
  * - Zero hardcoded domains, URLs, or API keys; never logs credentials.
  */
 class DiscoveryApiClient(
@@ -115,6 +121,45 @@ class DiscoveryApiClient(
             nextCursor = nextCursor,
             nextPageUrl = nextPageUrl,
         )
+    }
+
+    /**
+     * Fetches dynamic site enumerations via `GET {apiV1}/enums`, robustly parsing `ActiveBaseModel`,
+     * `BaseModel`, and `ModelType` from either JSON arrays of strings or JSON object maps.
+     */
+    suspend fun fetchEnums(
+        site: DiscoverySiteConfig,
+        apiKey: String?,
+    ): Result<FetchedDiscoveryEnums> = runNetworkCatching {
+        val normalizedBase = AtelierHttpClientFactory.normalizeBaseUrl(site.baseUrl)
+        val url = DiscoveryUrlBuilder.buildEnumsUrl(normalizedBase)
+        val request = AtelierHttpClientFactory
+            .applyDiscoveryAuth(Request.Builder().url(url), apiKey)
+            .get()
+            .build()
+
+        val bodyText = executeStringRequest(baseClient, request)
+        parseEnumsResponse(bodyText)
+    }
+
+    /**
+     * Fetches popular tags via `GET {apiV1}/tags?limit=<limit>`, extracting trimmed & deduplicated
+     * `items[].name` values.
+     */
+    suspend fun fetchPopularTags(
+        site: DiscoverySiteConfig,
+        apiKey: String?,
+        limit: Int = 40,
+    ): Result<List<String>> = runNetworkCatching {
+        val normalizedBase = AtelierHttpClientFactory.normalizeBaseUrl(site.baseUrl)
+        val url = DiscoveryUrlBuilder.buildTagsUrl(normalizedBase, limit)
+        val request = AtelierHttpClientFactory
+            .applyDiscoveryAuth(Request.Builder().url(url), apiKey)
+            .get()
+            .build()
+
+        val bodyText = executeStringRequest(baseClient, request)
+        parseTagsResponse(bodyText)
     }
 
     /**
@@ -457,8 +502,13 @@ class DiscoveryApiClient(
             ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
             .orEmpty()
 
-        val suggestedSubdir = if (normalizedType.isNotBlank()) {
-            ModelDirMapper.defaultDirForModelType(normalizedType)
+        val suggestedSubdir = if (normalizedType.isNotBlank() || fileName.isNotBlank() || baseModel.isNotBlank()) {
+            ModelDirMapper.inferSubdirFromMetadata(
+                type = normalizedType,
+                fileName = fileName,
+                modelName = modelName,
+                baseModel = baseModel,
+            )
         } else {
             ""
         }
@@ -475,6 +525,116 @@ class DiscoveryApiClient(
             suggestedSubdir = suggestedSubdir,
             trainedWords = trainedWords,
         )
+    }
+
+    internal fun parseEnumsResponse(rawBody: String): FetchedDiscoveryEnums {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return FetchedDiscoveryEnums()
+        val root = parseJsonObject(trimmed, "发现站枚举目录")
+        val target = (root["enums"] as? JsonObject)
+            ?: (root["data"] as? JsonObject)
+            ?: root
+
+        val activeBaseModels = extractEnumValues(
+            findFieldIgnoreCase(target, "ActiveBaseModel", "activeBaseModels", "ActiveBaseModels"),
+        )
+        val allBaseModels = extractEnumValues(
+            findFieldIgnoreCase(target, "BaseModel", "baseModels", "BaseModels"),
+        )
+        val modelTypes = extractEnumValues(
+            findFieldIgnoreCase(target, "ModelType", "modelTypes", "ModelTypes"),
+        )
+
+        return FetchedDiscoveryEnums(
+            activeBaseModels = activeBaseModels,
+            allBaseModels = allBaseModels,
+            modelTypes = modelTypes,
+        )
+    }
+
+    internal fun parseTagsResponse(rawBody: String): List<String> {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = try {
+            json.parseToJsonElement(trimmed)
+        } catch (e: Exception) {
+            throw AppError.ParseError(
+                details = "热门标签 JSON 解析失败：${e.message?.take(120).orEmpty()}",
+                cause = e,
+            )
+        }
+        val itemsArr = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["items"] ?: element["tags"] ?: element["data"]) as? JsonArray
+            else -> null
+        } ?: return emptyList()
+
+        val seenLower = LinkedHashSet<String>()
+        val result = mutableListOf<String>()
+        for (item in itemsArr) {
+            val tagName = when (item) {
+                is JsonObject -> item.stringField("name").ifBlank { item.stringField("tag") }
+                is JsonPrimitive -> item.takeUnless { it is JsonNull }?.contentOrNull?.trim().orEmpty()
+                else -> ""
+            }
+            if (tagName.isNotEmpty() && seenLower.add(tagName.lowercase())) {
+                result.add(tagName)
+            }
+        }
+        return result
+    }
+
+    private fun findFieldIgnoreCase(obj: JsonObject, vararg candidates: String): JsonElement? {
+        for (candidate in candidates) {
+            obj[candidate]?.let { return it }
+        }
+        val lowerCandidates = candidates.map { it.lowercase() }.toSet()
+        for ((key, value) in obj) {
+            if (key.lowercase() in lowerCandidates) {
+                return value
+            }
+        }
+        return null
+    }
+
+    private fun extractEnumValues(element: JsonElement?): List<String> {
+        if (element == null || element is JsonNull) return emptyList()
+        val rawValues = when (element) {
+            is JsonArray -> element.mapNotNull { item ->
+                when (item) {
+                    is JsonPrimitive -> item.takeUnless { it is JsonNull }?.contentOrNull?.trim()
+                    is JsonObject -> item.stringField("name")
+                        .ifBlank { item.stringField("value") }
+                        .ifBlank { item.stringField("label") }
+                    else -> null
+                }
+            }
+            is JsonObject -> element.entries.mapNotNull { (key, value) ->
+                when (value) {
+                    is JsonPrimitive -> when {
+                        value is JsonNull -> key.trim()
+                        value.isString -> value.content.trim().ifBlank { key.trim() }
+                        else -> key.trim()
+                    }
+                    is JsonObject -> value.stringField("name")
+                        .ifBlank { value.stringField("value") }
+                        .ifBlank { value.stringField("label") }
+                        .ifBlank { key.trim() }
+                    else -> key.trim()
+                }
+            }
+            else -> emptyList()
+        }
+
+        val seenLower = LinkedHashSet<String>()
+        val deduped = mutableListOf<String>()
+        for (raw in rawValues) {
+            val clean = raw.trim()
+            if (clean.isNotEmpty() && seenLower.add(clean.lowercase())) {
+                deduped.add(clean)
+            }
+        }
+        return deduped
     }
 
     private fun parseImageItem(
@@ -513,6 +673,12 @@ class DiscoveryApiClient(
             .ifBlank { (obj["user"] as? JsonObject)?.stringField("username").orEmpty() }
 
         val parsedMeta = parseMetaElement(obj["meta"])
+        val rawMetaObj = obj["meta"] as? JsonObject
+        val baseModel = obj.stringField("baseModel")
+            .ifBlank { rawMetaObj?.stringField("baseModel").orEmpty() }
+            .ifBlank { (rawMetaObj?.get("meta") as? JsonObject)?.stringField("baseModel").orEmpty() }
+            .ifBlank { parsedMeta?.baseModel.orEmpty() }
+
         val hasWorkflow = !parsedMeta?.workflowApiJson.isNullOrBlank() ||
             !parsedMeta?.workflowUiJson.isNullOrBlank()
         val workflowNodeCount = parsedMeta?.workflowNodeCount ?: 0
@@ -544,6 +710,7 @@ class DiscoveryApiClient(
             resources = resources,
             loraCount = loraCount,
             mediaType = mediaType,
+            baseModel = baseModel,
         )
     }
 

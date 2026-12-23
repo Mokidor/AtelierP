@@ -50,6 +50,7 @@ captures/
 
 # Kotlin / KSP caches
 *.kotlin_module
+.kotlin/
 
 # OS files
 .DS_Store

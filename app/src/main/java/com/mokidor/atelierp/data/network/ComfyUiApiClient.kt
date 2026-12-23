@@ -536,11 +536,13 @@ class ComfyUiApiClient(
         filename: String? = null,
     ): Result<RemoteDownloadTask> = runNetworkCatching {
         val baseUrl = AtelierHttpClientFactory.normalizeBaseUrl(server.baseUrl)
+        val trimmedTargetDir = targetDir.trim()
         val trimmedFilename = filename?.trim().orEmpty()
         val payload = buildJsonObject {
             put("url", url.trim())
-            put("dir", targetDir.trim())
-            put("target_dir", targetDir.trim())
+            put("subdir", trimmedTargetDir)
+            put("dir", trimmedTargetDir)
+            put("target_dir", trimmedTargetDir)
             if (trimmedFilename.isNotEmpty()) {
                 put("filename", trimmedFilename)
             }
@@ -554,7 +556,7 @@ class ComfyUiApiClient(
         parseSingleDownloadTask(
             rawBody = responseText,
             fallbackUrl = url.trim(),
-            fallbackDir = targetDir.trim(),
+            fallbackDir = trimmedTargetDir,
             fallbackFilename = trimmedFilename,
         )
     }
@@ -993,34 +995,59 @@ class ComfyUiApiClient(
         fallbackDir: String = "",
         fallbackFilename: String = "",
     ): RemoteDownloadTask {
-        val rawProgress = obj.floatField("progress")
-            ?: obj.floatField("percent")
-            ?: 0f
-        val normalizedProgress = when {
-            rawProgress > 1f -> (rawProgress / 100f).coerceIn(0f, 1f)
-            rawProgress < 0f -> 0f
-            else -> rawProgress
+        val status = obj.stringField("status")
+            .ifBlank { obj.stringField("state") }
+            .ifBlank { "queued" }
+
+        val explicitProgress = obj.floatField("progress") ?: obj.floatField("percent")
+        val normalizedProgress = if (explicitProgress != null) {
+            when {
+                explicitProgress > 1f -> (explicitProgress / 100f).coerceIn(0f, 1f)
+                explicitProgress < 0f -> 0f
+                else -> explicitProgress
+            }
+        } else {
+            parseProgressFromStatus(status)
         }
+
         return RemoteDownloadTask(
             id = obj.stringField("id")
                 .ifBlank { obj.stringField("task_id") }
                 .ifBlank { fallbackId },
             url = obj.stringField("url").ifBlank { fallbackUrl },
-            targetDir = obj.stringField("target_dir")
+            targetDir = obj.stringField("subdir")
+                .ifBlank { obj.stringField("target_dir") }
                 .ifBlank { obj.stringField("dir") }
                 .ifBlank { obj.stringField("directory") }
                 .ifBlank { fallbackDir },
             filename = obj.stringField("filename")
                 .ifBlank { obj.stringField("name") }
                 .ifBlank { fallbackFilename },
-            status = obj.stringField("status")
-                .ifBlank { obj.stringField("state") }
-                .ifBlank { "queued" },
+            status = status,
             progress = normalizedProgress,
             message = obj.stringField("message")
                 .ifBlank { obj.stringField("error") }
                 .ifBlank { obj.stringField("detail") },
         )
+    }
+
+    private fun parseProgressFromStatus(status: String): Float {
+        val match = STATUS_PERCENT_REGEX.find(status)
+        if (match != null) {
+            val pct = match.groupValues[1].toDoubleOrNull()
+            if (pct != null) {
+                return (pct / 100.0).toFloat().coerceIn(0f, 1f)
+            }
+        }
+        val lower = status.lowercase()
+        if (lower.contains("下载完成") ||
+            lower.contains("已存在") ||
+            lower.contains("completed") ||
+            lower.contains("done")
+        ) {
+            return 1f
+        }
+        return 0f
     }
 
     // -------------------------------------------------------------------------
@@ -1235,5 +1262,6 @@ class ComfyUiApiClient(
 
     companion object {
         private val JSON_MEDIA_TYPE: MediaType = "application/json; charset=utf-8".toMediaType()
+        private val STATUS_PERCENT_REGEX = Regex("""(\d+(?:\.\d+)?)\s*%""")
     }
 }

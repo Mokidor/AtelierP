@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudUpload
@@ -42,13 +43,18 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.ImageNotSupported
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.PlayCircleOutline
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -69,6 +75,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -108,10 +115,13 @@ import com.mokidor.atelierp.domain.model.DiscoveryModelFile
 import com.mokidor.atelierp.domain.model.DiscoveryModelItem
 import com.mokidor.atelierp.domain.model.DiscoveryModelVersion
 import com.mokidor.atelierp.domain.model.DiscoveryPeriod
+import com.mokidor.atelierp.domain.model.DiscoverySiteCatalog
 import com.mokidor.atelierp.domain.model.DiscoverySort
 import com.mokidor.atelierp.domain.model.DuplicateResolutionAction
 import com.mokidor.atelierp.domain.model.ParsedMetadata
 import com.mokidor.atelierp.domain.model.PromptResource
+import com.mokidor.atelierp.domain.model.WorkflowFileClassifier
+import com.mokidor.atelierp.domain.model.WorkflowFileInfo
 import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
 import com.mokidor.atelierp.domain.parser.WorkflowDependencyExtractor
 import com.mokidor.atelierp.ui.theme.AtelierPMonoTextStyle
@@ -254,6 +264,8 @@ internal fun ImageDetailBottomSheet(
     onCollectAndGenerate: () -> Unit,
     onOpenCollectedPrompt: (String) -> Unit = {},
     onRequestDeleteCollectedPrompt: (String) -> Unit = {},
+    onFilterByBaseModel: (String) -> Unit = {},
+    onFilterByAuthor: (String) -> Unit = {},
     onCopiedFeedback: (String) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -261,6 +273,9 @@ internal fun ImageDetailBottomSheet(
     val clipboard = LocalClipboardManager.current
     val isVideo = DiscoveryContentFilterMatcher.isVideo(item)
     val hasWorkflow = DiscoveryContentFilterMatcher.hasWorkflow(item)
+    val effectiveBaseModel = remember(item.baseModel, item.meta?.baseModel) {
+        item.baseModel.trim().ifBlank { item.meta?.baseModel?.trim().orEmpty() }
+    }
     val workflowNodeCount = item.workflowNodeCount.takeIf { it > 0 }
         ?: item.meta?.workflowNodeCount
         ?: 0
@@ -394,20 +409,63 @@ internal fun ImageDetailBottomSheet(
                 }
             }
 
-            // Creator & stats row
+            // Creator, clickable baseModel, & stats row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Top,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = item.username.ifBlank { "匿名创作者" },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (item.username.isNotBlank()) {
+                            Surface(
+                                onClick = { onFilterByAuthor(item.username) },
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(
+                                    text = "@${item.username}",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "匿名创作者",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+
+                        if (effectiveBaseModel.isNotBlank()) {
+                            Surface(
+                                onClick = { onFilterByBaseModel(effectiveBaseModel) },
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text(
+                                    text = effectiveBaseModel,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+
                     val dimText = if (item.width > 0 && item.height > 0) {
                         "${item.width} × ${item.height}  ·  ID #${item.id}"
                     } else {
@@ -879,6 +937,10 @@ internal fun ModelDetailBottomSheet(
     onPushRemoteDownload: (DiscoveryModelVersion, DiscoveryModelFile, String) -> Unit,
     onOpenCollectedPrompt: (String) -> Unit = {},
     onRequestDeleteCollectedPrompt: (String) -> Unit = {},
+    onOpenExampleImages: (String) -> Unit = {},
+    onFilterByBaseModel: (String) -> Unit = {},
+    onFilterByAuthor: (String) -> Unit = {},
+    onFilterByTag: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
     onCopiedFeedback: (String) -> Unit,
 ) {
@@ -902,10 +964,20 @@ internal fun ModelDetailBottomSheet(
     var localBlur by remember(model.id, globalBlurNsfw) { mutableStateOf(globalBlurNsfw) }
 
     val availableDirs = activeComfyServer?.capabilities?.colabDownloadDirs.orEmpty()
-    val defaultResolvedDir = remember(model.type, availableDirs) {
-        ModelDirMapper.resolveTargetDir(model.type, availableDirs)
+    val primaryFileName = remember(version) {
+        version?.files?.firstOrNull { it.primary }?.name
+            ?: version?.files?.firstOrNull()?.name.orEmpty()
     }
-    var selectedTargetDir by remember(model.id, defaultResolvedDir) {
+    val defaultResolvedDir = remember(model.type, model.name, version?.baseModel, primaryFileName, availableDirs) {
+        ModelDirMapper.resolveTargetDir(
+            modelType = model.type,
+            availableDirs = availableDirs,
+            fileName = primaryFileName,
+            modelName = model.name,
+            baseModel = version?.baseModel.orEmpty(),
+        )
+    }
+    var selectedTargetDir by remember(model.id, selectedVersionIdx, defaultResolvedDir) {
         mutableStateOf(defaultResolvedDir)
     }
     var dirMenuExpanded by remember { mutableStateOf(false) }
@@ -926,7 +998,7 @@ internal fun ModelDetailBottomSheet(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
             // Model Header
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -949,12 +1021,13 @@ internal fun ModelDetailBottomSheet(
                     }
                     version?.baseModel?.takeIf { it.isNotBlank() }?.let { bm ->
                         Surface(
+                            onClick = { onFilterByBaseModel(bm) },
                             color = MaterialTheme.colorScheme.tertiaryContainer,
                             shape = RoundedCornerShape(6.dp),
                         ) {
                             Text(
                                 text = bm,
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             )
@@ -972,48 +1045,105 @@ internal fun ModelDetailBottomSheet(
                 )
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (model.creatorName.isNotBlank()) {
-                        Text(
-                            text = "作者：${model.creatorName}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = formatCompactCount(model.downloadCount),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (model.rating > 0.0) {
+                        if (model.creatorName.isNotBlank()) {
+                            Surface(
+                                onClick = { onFilterByAuthor(model.creatorName) },
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(7.dp),
+                            ) {
+                                Text(
+                                    text = "@${model.creatorName}",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.align(Alignment.CenterVertically),
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.StarOutline,
+                                imageVector = Icons.Outlined.Download,
                                 contentDescription = null,
                                 modifier = Modifier.size(14.dp),
-                                tint = MaterialTheme.colorScheme.tertiary,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = String.format(Locale.US, "%.1f", model.rating),
+                                text = formatCompactCount(model.downloadCount),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                        if (model.rating > 0.0) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.StarOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%.1f", model.rating),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { onOpenExampleImages(model.id) },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Image,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("示例图", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                if (model.tags.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        model.tags.take(8).forEach { tag ->
+                            val cleanTag = tag.trim()
+                            if (cleanTag.isNotEmpty()) {
+                                Surface(
+                                    onClick = { onFilterByTag(cleanTag) },
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    shape = RoundedCornerShape(7.dp),
+                                ) {
+                                    Text(
+                                        text = "#$cleanTag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1358,17 +1488,27 @@ internal fun WorkflowDetailBottomSheet(
     globalBlurNsfw: Boolean,
     activeComfyServer: ComfyServerConfig?,
     isPerformingAction: Boolean,
+    actionProgressMessage: String? = null,
+    collectedPromptId: String? = null,
     importedRemoteWorkflows: List<ComfyRemoteWorkflowInfo> = emptyList(),
     snackbarHostState: SnackbarHostState,
     onDismiss: () -> Unit,
     onImportToComfyUi: (DiscoveryModelVersion, DiscoveryModelFile) -> Unit,
+    onCollectWorkflowToLibrary: (DiscoveryModelVersion, DiscoveryModelFile) -> Unit = { _, _ -> },
     onSaveAsLocalTemplate: (DiscoveryModelVersion, DiscoveryModelFile) -> Unit,
+    onOpenCollectedPrompt: (String) -> Unit = {},
+    onRequestDeleteCollectedPrompt: (String) -> Unit = {},
     onRequestDeleteRemoteWorkflow: (fileName: String) -> Unit = {},
+    onOpenExampleImages: (String) -> Unit = {},
+    onFilterByBaseModel: (String) -> Unit = {},
+    onFilterByAuthor: (String) -> Unit = {},
+    onFilterByTag: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedVersionIdx by remember(model.id) { mutableIntStateOf(0) }
     val version = model.versions.getOrNull(selectedVersionIdx)
+    val workflowFileInfo = remember(model) { WorkflowFileClassifier.inspect(model) }
     val coverPreview = (if (selectedVersionIdx == 0) model.selectedPreview else null)
         ?: version?.previewImages?.firstOrNull()
         ?: model.versions.firstOrNull()?.previewImages?.firstOrNull()
@@ -1403,20 +1543,28 @@ internal fun WorkflowDetailBottomSheet(
                 )
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (collectedPromptId != null) {
+                        CollectedStatusBadge()
+                    }
                     if (importedRemoteWorkflows.isNotEmpty()) {
                         ImportedComfyStatusBadge()
                     }
+                    WorkflowFileTypeBadge(fileInfo = workflowFileInfo)
                     Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         shape = RoundedCornerShape(6.dp),
                     ) {
                         Text(
-                            text = "ComfyUI 工作流",
+                            text = if (model.type.equals("ComfyWorkflows", ignoreCase = true)) {
+                                "ComfyWorkflows"
+                            } else {
+                                "ComfyUI 工作流"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -1424,12 +1572,13 @@ internal fun WorkflowDetailBottomSheet(
                     }
                     version?.baseModel?.takeIf { it.isNotBlank() }?.let { bm ->
                         Surface(
+                            onClick = { onFilterByBaseModel(bm) },
                             color = MaterialTheme.colorScheme.tertiaryContainer,
                             shape = RoundedCornerShape(6.dp),
                         ) {
                             Text(
                                 text = bm,
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             )
@@ -1443,20 +1592,87 @@ internal fun WorkflowDetailBottomSheet(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (model.creatorName.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                    ) {
+                        if (model.creatorName.isNotBlank()) {
+                            Surface(
+                                onClick = { onFilterByAuthor(model.creatorName) },
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(7.dp),
+                            ) {
+                                Text(
+                                    text = "@${model.creatorName}",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
                         Text(
-                            text = "作者：${model.creatorName}",
+                            text = "下载 ${formatCompactCount(model.downloadCount)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.CenterVertically),
                         )
                     }
-                    Text(
-                        text = "下载 ${formatCompactCount(model.downloadCount)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+
+                    OutlinedButton(
+                        onClick = { onOpenExampleImages(model.id) },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Image,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("示例图", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
+
+                if (model.tags.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        model.tags.take(8).forEach { tag ->
+                            val cleanTag = tag.trim()
+                            if (cleanTag.isNotEmpty()) {
+                                Surface(
+                                    onClick = { onFilterByTag(cleanTag) },
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    shape = RoundedCornerShape(7.dp),
+                                ) {
+                                    Text(
+                                        text = "#$cleanTag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (collectedPromptId != null) {
+                CollectedEntryBanner(
+                    enabled = !isPerformingAction,
+                    onOpen = { onOpenCollectedPrompt(collectedPromptId) },
+                    onDelete = { onRequestDeleteCollectedPrompt(collectedPromptId) },
+                )
             }
 
             if (importedRemoteWorkflows.isNotEmpty()) {
@@ -1539,6 +1755,31 @@ internal fun WorkflowDetailBottomSheet(
                 }
             }
 
+            if (isPerformingAction && !actionProgressMessage.isNullOrBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            text = actionProgressMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+            }
+
             if (version != null) {
                 val jsonFiles = remember(version) {
                     val all = version.files
@@ -1579,6 +1820,7 @@ internal fun WorkflowDetailBottomSheet(
                                 activeComfyServer = activeComfyServer,
                                 isPerformingAction = isPerformingAction,
                                 onImportToComfyUi = { onImportToComfyUi(version, file) },
+                                onCollectToLibrary = { onCollectWorkflowToLibrary(version, file) },
                                 onSaveAsLocalTemplate = { onSaveAsLocalTemplate(version, file) },
                             )
                         }
@@ -1895,8 +2137,15 @@ private fun WorkflowFileCard(
     activeComfyServer: ComfyServerConfig?,
     isPerformingAction: Boolean,
     onImportToComfyUi: () -> Unit,
+    onCollectToLibrary: () -> Unit,
     onSaveAsLocalTemplate: () -> Unit,
 ) {
+    val isJsonFile = remember(file.name, file.downloadUrl) {
+        val nameLower = file.name.trim().lowercase()
+        val urlPath = file.downloadUrl.trim().substringBefore('#').substringBefore('?').lowercase()
+        nameLower.endsWith(".json") || urlPath.endsWith(".json") || (nameLower.isEmpty() && !urlPath.endsWith(".zip"))
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(12.dp),
@@ -1957,7 +2206,7 @@ private fun WorkflowFileCard(
                             color = MaterialTheme.colorScheme.onPrimary,
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("正在上传…")
+                        Text("正在处理…")
                     } else {
                         Icon(
                             imageVector = Icons.Outlined.CloudUpload,
@@ -1971,6 +2220,27 @@ private fun WorkflowFileCard(
                             } else {
                                 "导入到当前 ComfyUI 服务器"
                             },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (isJsonFile) {
+                    FilledTonalButton(
+                        onClick = onCollectToLibrary,
+                        enabled = !isPerformingAction,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.BookmarkAdd,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "收入提示词库（解析依赖 + 自动补齐）",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -2593,3 +2863,408 @@ internal fun formatFileSizeKb(sizeKb: Double): String = when {
 
 internal fun formatCfg(cfg: Double): String =
     if (cfg % 1.0 == 0.0) cfg.toInt().toString() else String.format(Locale.US, "%.1f", cfg)
+
+@Composable
+internal fun WorkflowFileTypeBadge(
+    fileInfo: WorkflowFileInfo,
+    modifier: Modifier = Modifier,
+) {
+    when {
+        fileInfo.isDirectJson -> {
+            CompactBadgePill(
+                text = "JSON 直导",
+                icon = Icons.Outlined.AccountTree,
+                containerColor = FilterEmerald.copy(alpha = 0.94f),
+                contentColor = Color.White,
+                modifier = modifier,
+            )
+        }
+        fileInfo.isArchiveZip -> {
+            CompactBadgePill(
+                text = "ZIP/压缩包",
+                icon = Icons.Outlined.Inventory2,
+                containerColor = FilterAmber.copy(alpha = 0.94f),
+                contentColor = Color(0xFF1F1600),
+                modifier = modifier,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun BaseModelPickerBottomSheet(
+    catalog: DiscoverySiteCatalog,
+    selectedBaseModel: String,
+    isLoadingCatalog: Boolean,
+    onSelectBaseModel: (String) -> Unit,
+    onRefreshCatalog: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var filterText by remember { mutableStateOf("") }
+    val grouped = remember(catalog) { catalog.groupedBaseModels() }
+    val query = filterText.trim()
+
+    val filteredHot = remember(grouped.hotAndLatest, query) {
+        if (query.isEmpty()) grouped.hotAndLatest else grouped.hotAndLatest.filter { it.contains(query, ignoreCase = true) }
+    }
+    val filteredActive = remember(grouped.allActive, query) {
+        if (query.isEmpty()) grouped.allActive else grouped.allActive.filter { it.contains(query, ignoreCase = true) }
+    }
+    val filteredLegacy = remember(grouped.legacyExtended, query) {
+        if (query.isEmpty()) grouped.legacyExtended else grouped.legacyExtended.filter { it.contains(query, ignoreCase = true) }
+    }
+    val exactCatalogMatch = remember(grouped, query) {
+        query.isNotEmpty() && (
+            grouped.hotAndLatest.any { it.equals(query, ignoreCase = true) } ||
+                grouped.allActive.any { it.equals(query, ignoreCase = true) } ||
+                grouped.legacyExtended.any { it.equals(query, ignoreCase = true) }
+            )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Header row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "全部底模",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = if (catalog.isFallback) {
+                            "当前为内置最新底模目录，可点击右侧刷新站点枚举"
+                        } else {
+                            "已同步站点目录 · ${catalog.activeBaseModels.size} 活跃 / ${catalog.allBaseModels.size} 总计"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onRefreshCatalog,
+                    enabled = !isLoadingCatalog,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    if (isLoadingCatalog) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text("刷新最新底模", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            // Filter / custom input field
+            OutlinedTextField(
+                value = filterText,
+                onValueChange = { filterText = it },
+                singleLine = true,
+                placeholder = { Text("筛选底模或输入自定义底模名称…") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Outlined.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = {
+                    if (filterText.isNotEmpty()) {
+                        IconButton(onClick = { filterText = "" }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "清除筛选",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            // Quick reset / custom entry row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = selectedBaseModel.isBlank(),
+                    onClick = {
+                        onSelectBaseModel("")
+                        onDismiss()
+                    },
+                    label = { Text("全部底模（不限）") },
+                )
+                if (query.isNotEmpty() && !exactCatalogMatch) {
+                    FilledTonalButton(
+                        onClick = {
+                            onSelectBaseModel(query)
+                            onDismiss()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("筛选「$query」", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+
+            if (filteredHot.isNotEmpty()) {
+                BaseModelSectionBlock(
+                    title = "热门与最新架构（${filteredHot.size}）",
+                    items = filteredHot,
+                    selectedBaseModel = selectedBaseModel,
+                    onSelect = { bm ->
+                        onSelectBaseModel(if (bm == selectedBaseModel) "" else bm)
+                        onDismiss()
+                    },
+                )
+            }
+
+            if (filteredActive.isNotEmpty()) {
+                BaseModelSectionBlock(
+                    title = "全部活跃底模（${filteredActive.size}）",
+                    items = filteredActive,
+                    selectedBaseModel = selectedBaseModel,
+                    onSelect = { bm ->
+                        onSelectBaseModel(if (bm == selectedBaseModel) "" else bm)
+                        onDismiss()
+                    },
+                )
+            }
+
+            if (filteredLegacy.isNotEmpty()) {
+                BaseModelSectionBlock(
+                    title = "历史扩展底模（${filteredLegacy.size}）",
+                    items = filteredLegacy,
+                    selectedBaseModel = selectedBaseModel,
+                    onSelect = { bm ->
+                        onSelectBaseModel(if (bm == selectedBaseModel) "" else bm)
+                        onDismiss()
+                    },
+                )
+            }
+
+            if (filteredHot.isEmpty() && filteredActive.isEmpty() && filteredLegacy.isEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "未在目录中找到「$query」，可点击上方「筛选「$query」」直接按自定义底模查询。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BaseModelSectionBlock(
+    title: String,
+    items: List<String>,
+    selectedBaseModel: String,
+    onSelect: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items.forEach { bm ->
+                FilterChip(
+                    selected = bm.equals(selectedBaseModel, ignoreCase = true),
+                    onClick = { onSelect(bm) },
+                    label = { Text(bm, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun PopularTagsBottomSheet(
+    tags: List<String>,
+    selectedTag: String,
+    isLoadingCatalog: Boolean,
+    onSelectTag: (String) -> Unit,
+    onRefreshCatalog: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var filterText by remember { mutableStateOf("") }
+    val query = filterText.trim().removePrefix("#").trim()
+    val filteredTags = remember(tags, query) {
+        if (query.isEmpty()) tags else tags.filter { it.contains(query, ignoreCase = true) }
+    }
+    val exactMatch = remember(tags, query) {
+        query.isNotEmpty() && tags.any { it.equals(query, ignoreCase = true) }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "热门分类标签（${tags.size}）",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "原生按站点 tag 参数直查，精准过滤模型与工作流分类",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(
+                    onClick = onRefreshCatalog,
+                    enabled = !isLoadingCatalog,
+                ) {
+                    if (isLoadingCatalog) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "刷新热门标签",
+                        )
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = filterText,
+                onValueChange = { filterText = it },
+                singleLine = true,
+                placeholder = { Text("筛选标签或输入任意 tag 名…") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Outlined.Tag,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = {
+                    if (filterText.isNotEmpty()) {
+                        IconButton(onClick = { filterText = "" }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "清除",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = selectedTag.isBlank(),
+                    onClick = {
+                        onSelectTag("")
+                        onDismiss()
+                    },
+                    label = { Text("全部标签（不限）") },
+                )
+                if (query.isNotEmpty() && !exactMatch) {
+                    FilledTonalButton(
+                        onClick = {
+                            onSelectTag(query)
+                            onDismiss()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("按 #$query 筛选", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+
+            if (filteredTags.isEmpty()) {
+                Text(
+                    text = "未找到匹配「$query」的预设标签，可直接点击上方按钮按自定义标签查询。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    filteredTags.forEach { tag ->
+                        FilterChip(
+                            selected = tag.equals(selectedTag, ignoreCase = true),
+                            onClick = {
+                                onSelectTag(if (tag.equals(selectedTag, ignoreCase = true)) "" else tag)
+                                onDismiss()
+                            },
+                            label = { Text("#$tag") },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
