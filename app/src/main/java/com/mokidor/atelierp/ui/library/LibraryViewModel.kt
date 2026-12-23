@@ -1,0 +1,1348 @@
+package com.mokidor.atelierp.ui.library
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.mokidor.atelierp.domain.comfyui.ComfyWorkflowBuilder
+import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
+import com.mokidor.atelierp.domain.comfyui.NsfwContentDetector
+import com.mokidor.atelierp.domain.model.ComfyServerConfig
+import com.mokidor.atelierp.domain.model.LoraSpec
+import com.mokidor.atelierp.domain.model.ParsedMetadata
+import com.mokidor.atelierp.domain.model.PromptEntry
+import com.mokidor.atelierp.domain.model.PromptImage
+import com.mokidor.atelierp.domain.model.PromptResource
+import com.mokidor.atelierp.domain.model.PromptSortOrder
+import com.mokidor.atelierp.domain.model.PromptSummaryWithImages
+import com.mokidor.atelierp.domain.model.PromptWithImages
+import com.mokidor.atelierp.domain.model.UserErrorMapper
+import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
+import com.mokidor.atelierp.domain.parser.ParameterTextParser
+import com.mokidor.atelierp.domain.parser.PngMetadataParser
+import com.mokidor.atelierp.domain.repository.ComfyUiRepository
+import com.mokidor.atelierp.domain.repository.DiscoveryFilterStore
+import com.mokidor.atelierp.domain.repository.LocalImageStore
+import com.mokidor.atelierp.domain.repository.PromptRepository
+import com.mokidor.atelierp.domain.repository.ServerRepository
+import com.mokidor.atelierp.domain.repository.StoredImageFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+/**
+ * UI state exposed by [LibraryViewModel] for the offline prompt library screen.
+ * Uses lightweight [PromptSummaryWithImages] so large workflow JSON payloads are never
+ * loaded into the list memory.
+ */
+data class LibraryUiState(
+    val searchQuery: String = "",
+    val selectedTag: String? = null,
+    val selectedBaseModel: String? = null,
+    val sortOrder: PromptSortOrder = PromptSortOrder.UPDATED_DESC,
+    val allTags: List<String> = emptyList(),
+    val allBaseModels: List<String> = emptyList(),
+    val prompts: List<PromptSummaryWithImages> = emptyList(),
+    val totalCount: Int = 0,
+    val hideNsfw: Boolean = false,
+    val hiddenNsfwPromptCount: Int = 0,
+    val isLoading: Boolean = true,
+    val isBusy: Boolean = false,
+    val userMessage: String? = null,
+) {
+    val hasActiveFilters: Boolean
+        get() = searchQuery.isNotBlank() || selectedTag != null || selectedBaseModel != null
+}
+
+/**
+ * Detail view wrapper preserving both the safe-mode-filtered [PromptWithImages]
+ * and the count of NSFW images hidden while safe mode is active.
+ */
+data class PromptDetailViewData(
+    val promptWithImages: PromptWithImages,
+    val hiddenNsfwImageCount: Int = 0,
+)
+
+/**
+ * Optional prefill payload when opening [PromptEditorScreen] from an external share or quick action.
+ */
+data class PromptEditorPrefill(
+    val title: String = "",
+    val positivePrompt: String = "",
+    val negativePrompt: String = "",
+    val tags: List<String> = emptyList(),
+    val baseModel: String = "",
+    val loras: List<LoraSpec> = emptyList(),
+    val seed: String = "",
+    val steps: Int? = null,
+    val cfg: Double? = null,
+    val sampler: String = "",
+    val scheduler: String = "",
+    val width: Int? = null,
+    val height: Int? = null,
+    val sourceUrl: String = "",
+    val notes: String = "",
+    val pendingImageUris: List<String> = emptyList(),
+    val workflowApiJson: String? = null,
+    val workflowUiJson: String? = null,
+    val resources: List<PromptResource> = emptyList(),
+    val isNsfw: Boolean = false,
+)
+
+private data class FilterCriteria(
+    val rawQuery: String,
+    val debouncedQuery: String,
+    val selectedTag: String?,
+    val selectedBaseModel: String?,
+    val sortOrder: PromptSortOrder,
+)
+
+private data class TransientState(
+    val isBusy: Boolean = false,
+    val userMessage: String? = null,
+)
+
+private data class LibrarySnapshot(
+    val allPrompts: List<PromptSummaryWithImages>,
+    val allTags: List<String>,
+    val allBaseModels: List<String>,
+    val loaded: Boolean,
+)
+
+@OptIn(FlowPreview::class)
+class LibraryViewModel(
+    private val promptRepository: PromptRepository,
+    private val localImageStore: LocalImageStore,
+    private val serverRepository: ServerRepository? = null,
+    private val comfyUiRepository: ComfyUiRepository? = null,
+    private val discoveryFilterStore: DiscoveryFilterStore? = null,
+) : ViewModel() {
+
+    private val _searchQuery = MutableStateFlow("")
+    private val _selectedTag = MutableStateFlow<String?>(null)
+    private val _selectedBaseModel = MutableStateFlow<String?>(null)
+    private val _sortOrder = MutableStateFlow(PromptSortOrder.UPDATED_DESC)
+    private val _transient = MutableStateFlow(TransientState())
+    private val _fallbackHideNsfw = MutableStateFlow(false)
+
+    private val latestAllPrompts = MutableStateFlow<List<PromptSummaryWithImages>>(emptyList())
+
+    val activeComfyServer: StateFlow<ComfyServerConfig?> = (
+        serverRepository?.observeActiveServer() ?: flowOf(null)
+        )
+        .catch { emit(null) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = null,
+        )
+
+    val hideNsfw: StateFlow<Boolean> = (
+        discoveryFilterStore?.hideNsfw ?: _fallbackHideNsfw
+        )
+        .catch { emit(false) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = false,
+        )
+
+    private val debouncedQueryFlow: Flow<String> = _searchQuery.debounce { query ->
+        if (query.isBlank()) 0L else SEARCH_DEBOUNCE_MS
+    }
+
+    private val filterCriteriaFlow: Flow<FilterCriteria> = combine(
+        _searchQuery,
+        debouncedQueryFlow,
+        _selectedTag,
+        _selectedBaseModel,
+        _sortOrder,
+    ) { rawQuery, debouncedQuery, tag, baseModel, sortOrder ->
+        FilterCriteria(
+            rawQuery = rawQuery,
+            debouncedQuery = debouncedQuery,
+            selectedTag = tag,
+            selectedBaseModel = baseModel,
+            sortOrder = sortOrder,
+        )
+    }
+
+    private val librarySnapshotFlow: Flow<LibrarySnapshot> = combine(
+        promptRepository.observePromptSummariesWithImages(
+            query = "",
+            tag = null,
+            baseModel = null,
+            sortOrder = PromptSortOrder.UPDATED_DESC,
+        ),
+        promptRepository.observeAllTags(),
+        promptRepository.observeAllBaseModels(),
+    ) { prompts, tags, baseModels ->
+        latestAllPrompts.value = prompts
+        LibrarySnapshot(
+            allPrompts = prompts,
+            allTags = tags,
+            allBaseModels = baseModels,
+            loaded = true,
+        )
+    }.catch { throwable ->
+        _transient.update { it.copy(userMessage = UserErrorMapper.toUserMessage(throwable)) }
+        emit(
+            LibrarySnapshot(
+                allPrompts = emptyList(),
+                allTags = emptyList(),
+                allBaseModels = emptyList(),
+                loaded = true,
+            ),
+        )
+    }
+
+    val uiState: StateFlow<LibraryUiState> = combine(
+        librarySnapshotFlow,
+        filterCriteriaFlow,
+        _transient,
+        hideNsfw,
+    ) { snapshot, criteria, transient, safeModeEnabled ->
+        val hiddenCount = if (safeModeEnabled) {
+            snapshot.allPrompts.count { it.prompt.isNsfw }
+        } else {
+            0
+        }
+
+        val visibleSourcePrompts = if (safeModeEnabled) {
+            snapshot.allPrompts
+                .filterNot { it.prompt.isNsfw }
+                .map { item ->
+                    val safeImages = item.images.filterNot { img ->
+                        NsfwContentDetector.isImageHiddenBySafeMode(
+                            image = img,
+                            parentPromptIsNsfw = item.prompt.isNsfw,
+                            hideNsfw = true,
+                        )
+                    }
+                    val safeCoverId = item.prompt.coverImageId?.takeIf { cid ->
+                        safeImages.any { it.id == cid }
+                    }
+                    item.copy(
+                        prompt = item.prompt.copy(coverImageId = safeCoverId),
+                        images = safeImages,
+                    )
+                }
+        } else {
+            snapshot.allPrompts
+        }
+
+        val filteredAndSorted = applyFilterAndSort(
+            items = visibleSourcePrompts,
+            query = criteria.debouncedQuery,
+            selectedTag = criteria.selectedTag,
+            selectedBaseModel = criteria.selectedBaseModel,
+            sortOrder = criteria.sortOrder,
+        )
+
+        val effectiveTags = if (!safeModeEnabled && snapshot.allTags.isNotEmpty()) {
+            snapshot.allTags
+        } else {
+            visibleSourcePrompts
+                .flatMap { it.prompt.tags }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+                .sortedBy { it.lowercase() }
+        }
+
+        val effectiveModels = if (!safeModeEnabled && snapshot.allBaseModels.isNotEmpty()) {
+            snapshot.allBaseModels
+        } else {
+            visibleSourcePrompts
+                .map { it.prompt.baseModel.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
+                .sortedBy { it.lowercase() }
+        }
+
+        LibraryUiState(
+            searchQuery = criteria.rawQuery,
+            selectedTag = criteria.selectedTag,
+            selectedBaseModel = criteria.selectedBaseModel,
+            sortOrder = criteria.sortOrder,
+            allTags = effectiveTags,
+            allBaseModels = effectiveModels,
+            prompts = filteredAndSorted,
+            totalCount = visibleSourcePrompts.size,
+            hideNsfw = safeModeEnabled,
+            hiddenNsfwPromptCount = hiddenCount,
+            isLoading = !snapshot.loaded,
+            isBusy = transient.isBusy,
+            userMessage = transient.userMessage,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = LibraryUiState(),
+    )
+
+    /**
+     * Observes a single prompt with its images, automatically excluding NSFW images
+     * whenever [hideNsfw] is enabled.
+     */
+    fun observePrompt(promptId: String): Flow<PromptWithImages?> =
+        combine(
+            promptRepository.observePromptWithImages(promptId),
+            hideNsfw,
+        ) { item, safeModeEnabled ->
+            if (item == null) {
+                null
+            } else if (!safeModeEnabled) {
+                item
+            } else {
+                val safeImages = item.images.filterNot { img ->
+                    NsfwContentDetector.isImageHiddenBySafeMode(
+                        image = img,
+                        parentPromptIsNsfw = item.prompt.isNsfw,
+                        hideNsfw = true,
+                    )
+                }
+                val safeCoverId = item.prompt.coverImageId?.takeIf { cid ->
+                    safeImages.any { it.id == cid }
+                }
+                item.copy(
+                    prompt = item.prompt.copy(coverImageId = safeCoverId),
+                    images = safeImages,
+                )
+            }
+        }
+
+    /**
+     * Observes a single prompt for [PromptDetailScreen], exposing both the safe-mode-filtered
+     * images and the count of hidden NSFW images.
+     */
+    fun observePromptDetail(promptId: String): Flow<PromptDetailViewData?> =
+        combine(
+            promptRepository.observePromptWithImages(promptId),
+            hideNsfw,
+        ) { item, safeModeEnabled ->
+            if (item == null) {
+                null
+            } else if (!safeModeEnabled) {
+                PromptDetailViewData(
+                    promptWithImages = item,
+                    hiddenNsfwImageCount = 0,
+                )
+            } else {
+                val safeImages = item.images.filterNot { img ->
+                    NsfwContentDetector.isImageHiddenBySafeMode(
+                        image = img,
+                        parentPromptIsNsfw = item.prompt.isNsfw,
+                        hideNsfw = true,
+                    )
+                }
+                val hiddenImages = (item.images.size - safeImages.size).coerceAtLeast(0)
+                val safeCoverId = item.prompt.coverImageId?.takeIf { cid ->
+                    safeImages.any { it.id == cid }
+                }
+                PromptDetailViewData(
+                    promptWithImages = item.copy(
+                        prompt = item.prompt.copy(coverImageId = safeCoverId),
+                        images = safeImages,
+                    ),
+                    hiddenNsfwImageCount = hiddenImages,
+                )
+            }
+        }
+
+    suspend fun loadPrompt(promptId: String): PromptWithImages? =
+        runCatching { promptRepository.getPromptWithImages(promptId) }.getOrNull()
+
+    fun setHideNsfw(enabled: Boolean) {
+        viewModelScope.launch {
+            _fallbackHideNsfw.value = enabled
+            runCatching { discoveryFilterStore?.setHideNsfw(enabled) }
+            showMessage(
+                if (enabled) "已开启全局 NSFW 隐藏开关" else "已关闭 NSFW 隐藏开关，显示全部内容",
+            )
+        }
+    }
+
+    fun toggleHideNsfw() {
+        setHideNsfw(!hideNsfw.value)
+    }
+
+    fun setPromptNsfw(promptId: String, isNsfw: Boolean) {
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                val updated = withContext(Dispatchers.IO) {
+                    val existing = promptRepository.getPromptWithImages(promptId)?.prompt
+                        ?: return@withContext false
+                    promptRepository.upsertPrompt(
+                        existing.copy(
+                            isNsfw = isNsfw,
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                    true
+                }
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = when {
+                            !updated -> "未找到该提示词"
+                            isNsfw -> "已标记为 NSFW 条目"
+                            else -> "已取消 NSFW 标记"
+                        },
+                    )
+                }
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    fun onSearchQueryChange(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun onSelectTag(tag: String?) {
+        _selectedTag.value = if (_selectedTag.value.equals(tag, ignoreCase = true)) {
+            null
+        } else {
+            tag?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    fun onSelectBaseModel(baseModel: String?) {
+        _selectedBaseModel.value = baseModel?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun onSortOrderChange(sortOrder: PromptSortOrder) {
+        _sortOrder.value = sortOrder
+    }
+
+    fun clearTagAndModelFilters() {
+        _selectedTag.value = null
+        _selectedBaseModel.value = null
+    }
+
+    fun clearFilters() {
+        _searchQuery.value = ""
+        _selectedTag.value = null
+        _selectedBaseModel.value = null
+    }
+
+    fun showMessage(message: String) {
+        _transient.update { it.copy(userMessage = message) }
+    }
+
+    fun clearMessage() {
+        _transient.update { it.copy(userMessage = null) }
+    }
+
+    fun parsePngBytes(bytes: ByteArray): ParsedMetadata? = PngMetadataParser.parse(bytes)
+
+    fun parseParameterText(rawText: String): ParsedMetadata = ParameterTextParser.parse(rawText)
+
+    fun formatParameterBlock(prompt: PromptEntry): String =
+        ParameterTextParser.formatParameterBlock(prompt)
+
+    fun generateRandomSeed(): String = ComfyWorkflowBuilder.resolveSeed("")
+
+    fun resolveResourceTargetDir(
+        resource: PromptResource,
+        availableDirs: List<String> = activeComfyServer.value?.capabilities?.colabDownloadDirs.orEmpty(),
+    ): String {
+        val typeHint = resource.type.trim()
+        val subdirHint = resource.suggestedSubdir?.trim().orEmpty()
+        if (availableDirs.isNotEmpty()) {
+            if (typeHint.isNotEmpty()) {
+                ModelDirMapper.matchAvailableDir(typeHint, availableDirs)?.let { return it }
+            }
+            if (subdirHint.isNotEmpty()) {
+                ModelDirMapper.matchAvailableDir(subdirHint, availableDirs)?.let { return it }
+                availableDirs.firstOrNull { dir ->
+                    val leaf = dir.trim().trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                    dir.equals(subdirHint, ignoreCase = true) || leaf.equals(subdirHint, ignoreCase = true)
+                }?.let { return it }
+            }
+        }
+        if (subdirHint.isNotEmpty()) return subdirHint
+        return ModelDirMapper.resolveTargetDir(typeHint, availableDirs)
+    }
+
+    fun pushWorkflowToComfySidebar(prompt: PromptEntry) {
+        val server = activeComfyServer.value
+        val repo = comfyUiRepository
+        if (server == null || repo == null) {
+            showMessage("请先在「设置」中配置并启用 ComfyUI 服务器")
+            return
+        }
+        val workflowJson = prompt.workflowUiJson?.takeIf { it.isNotBlank() }
+            ?: prompt.workflowApiJson?.takeIf { it.isNotBlank() }
+        if (workflowJson == null) {
+            showMessage("该提示词未包含可推送的工作流 JSON")
+            return
+        }
+
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            val safeFilename = buildSafeWorkflowFilename(prompt.title, prompt.id)
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    repo.uploadWorkflowToUserdata(
+                        server = server,
+                        filename = safeFilename,
+                        contentJson = workflowJson,
+                    )
+                }.fold(
+                    onSuccess = { it },
+                    onFailure = { Result.failure(it) },
+                )
+            }
+            result.fold(
+                onSuccess = {
+                    val formatHint = if (!prompt.workflowUiJson.isNullOrBlank()) "UI" else "API"
+                    _transient.update {
+                        it.copy(
+                            isBusy = false,
+                            userMessage = "已推送 $formatHint 工作流「$safeFilename」到 ${server.alias} 侧边栏",
+                        )
+                    }
+                },
+                onFailure = { throwable ->
+                    _transient.update {
+                        it.copy(
+                            isBusy = false,
+                            userMessage = UserErrorMapper.toUserMessage(throwable),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun pushResourceRemoteDownload(resource: PromptResource) {
+        val server = activeComfyServer.value
+        val repo = comfyUiRepository
+        if (server == null || repo == null) {
+            showMessage("请先在「设置」中配置并启用 ComfyUI 服务器")
+            return
+        }
+        if (!server.capabilities.supportsColabDownloader) {
+            showMessage("当前服务器不支持远程下载扩展，请复制文件名或使用浏览器下载")
+            return
+        }
+        val url = resource.downloadUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (url == null) {
+            showMessage("该资源缺少下载链接，请复制文件名手动获取")
+            return
+        }
+
+        val targetDir = resolveResourceTargetDir(resource, server.capabilities.colabDownloadDirs)
+        val fileName = resource.fileName.trim().ifBlank { null }
+        val displayLabel = fileName ?: resource.name.ifBlank { "模型文件" }
+
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    repo.submitRemoteDownload(
+                        server = server,
+                        url = url,
+                        targetDir = targetDir,
+                        filename = fileName,
+                    )
+                }.fold(
+                    onSuccess = { it },
+                    onFailure = { Result.failure(it) },
+                )
+            }
+            result.fold(
+                onSuccess = {
+                    _transient.update {
+                        it.copy(
+                            isBusy = false,
+                            userMessage = "已推送「$displayLabel」至 models/$targetDir 远程下载队列",
+                        )
+                    }
+                },
+                onFailure = { throwable ->
+                    _transient.update {
+                        it.copy(
+                            isBusy = false,
+                            userMessage = UserErrorMapper.toUserMessage(throwable),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun savePromptWithNewImages(
+        entry: PromptEntry,
+        newImageUriStrings: List<String> = emptyList(),
+        onSaved: (String) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                val now = System.currentTimeMillis()
+                val normalizedTags = normalizeTags(entry.tags)
+                val normalizedLoras = normalizeLoras(entry.loras)
+                val normalizedResources = MetaResourceExtractor.mergeResources(entry.resources)
+                val trimmedPositive = entry.positivePrompt.trim()
+                val resolvedIsNsfw = entry.isNsfw || NsfwContentDetector.isPromptLikelyNsfw(
+                    positivePrompt = trimmedPositive,
+                    tags = normalizedTags,
+                )
+                val resolvedTitle = entry.title.trim().ifBlank {
+                    deriveTitleFromText(trimmedPositive) ?: "未命名提示词"
+                }
+
+                val targetId = entry.id.trim().ifBlank { UUID.randomUUID().toString() }
+                val normalizedEntry = entry.copy(
+                    id = targetId,
+                    title = resolvedTitle,
+                    positivePrompt = trimmedPositive,
+                    negativePrompt = entry.negativePrompt.trim(),
+                    tags = normalizedTags,
+                    baseModel = entry.baseModel.trim(),
+                    loras = normalizedLoras,
+                    seed = entry.seed.trim(),
+                    sampler = entry.sampler.trim(),
+                    scheduler = entry.scheduler.trim(),
+                    sourceUrl = entry.sourceUrl.trim(),
+                    notes = entry.notes.trim(),
+                    createdAt = if (entry.createdAt > 0L) entry.createdAt else now,
+                    updatedAt = now,
+                    workflowApiJson = entry.workflowApiJson?.takeIf { it.isNotBlank() },
+                    workflowUiJson = entry.workflowUiJson?.takeIf { it.isNotBlank() },
+                    resources = normalizedResources,
+                    isNsfw = resolvedIsNsfw,
+                )
+
+                val savedEntry = withContext(Dispatchers.IO) {
+                    promptRepository.upsertPrompt(normalizedEntry)
+                }
+
+                var importedCount = 0
+                var failedCount = 0
+                var capturedWorkflowFromPng = false
+                if (newImageUriStrings.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        val importedFiles = mutableListOf<StoredImageFile>()
+                        for (uriString in newImageUriStrings) {
+                            val result = runCatching {
+                                val stored = localImageStore.copyFromUriString(uriString)
+                                val image = PromptImage(
+                                    id = UUID.randomUUID().toString(),
+                                    promptId = savedEntry.id,
+                                    localPath = stored.localPath,
+                                    width = stored.width,
+                                    height = stored.height,
+                                    fileSize = stored.fileSize,
+                                    isCover = false,
+                                    createdAt = System.currentTimeMillis(),
+                                    isNsfw = resolvedIsNsfw,
+                                )
+                                promptRepository.addImageToPrompt(
+                                    promptId = savedEntry.id,
+                                    image = image,
+                                    setAsCoverIfFirst = true,
+                                )
+                                stored
+                            }
+                            result.onSuccess { stored ->
+                                importedCount++
+                                importedFiles.add(stored)
+                            }.onFailure {
+                                failedCount++
+                            }
+                        }
+
+                        if (importedFiles.isNotEmpty()) {
+                            capturedWorkflowFromPng = backfillWorkflowAndResourcesFromStoredPngs(
+                                prompt = savedEntry,
+                                storedFiles = importedFiles,
+                            )
+                        }
+                    }
+                }
+
+                val message = when {
+                    importedCount > 0 && failedCount > 0 ->
+                        "已保存提示词，成功导入 $importedCount 张图片，$failedCount 张失败"
+                    importedCount > 0 && capturedWorkflowFromPng ->
+                        "已保存提示词、导入 $importedCount 张图片并提取原图工作流"
+                    importedCount > 0 ->
+                        "已保存提示词并导入 $importedCount 张图片"
+                    failedCount > 0 ->
+                        "已保存提示词，但 $failedCount 张图片导入失败"
+                    else -> "已保存提示词"
+                }
+                _transient.update { it.copy(isBusy = false, userMessage = message) }
+                onSaved(savedEntry.id)
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    fun clonePrompt(
+        promptId: String,
+        onCloned: (String) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                val cloned = withContext(Dispatchers.IO) {
+                    promptRepository.clonePrompt(promptId)
+                }
+                if (cloned != null) {
+                    _transient.update {
+                        it.copy(
+                            isBusy = false,
+                            userMessage = "已克隆变体：${cloned.title}",
+                        )
+                    }
+                    onCloned(cloned.id)
+                } else {
+                    _transient.update {
+                        it.copy(
+                            isBusy = false,
+                            userMessage = "克隆失败：未找到原提示词",
+                        )
+                    }
+                }
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    fun deletePrompt(
+        promptId: String,
+        onDeleted: () -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                withContext(Dispatchers.IO) {
+                    val existing = promptRepository.getPromptWithImages(promptId)
+                    val pathsToCheck = existing?.images?.map { it.localPath }.orEmpty()
+                    promptRepository.deletePrompt(promptId)
+                    for (path in pathsToCheck) {
+                        if (!isPathReferencedByOtherPrompts(path, excludedPromptId = promptId)) {
+                            runCatching { localImageStore.deleteImage(path) }
+                        }
+                    }
+                }
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = "已删除提示词",
+                    )
+                }
+                onDeleted()
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    fun addImagesToPrompt(
+        promptId: String,
+        uriStrings: List<String>,
+        onCompleted: (Int) -> Unit = {},
+    ) {
+        if (uriStrings.isEmpty()) return
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                var importedCount = 0
+                var lastError: Throwable? = null
+                var capturedWorkflowFromPng = false
+                withContext(Dispatchers.IO) {
+                    val existingPrompt = promptRepository.getPromptWithImages(promptId)?.prompt
+                    val propagateNsfw = existingPrompt?.isNsfw == true
+                    val importedFiles = mutableListOf<StoredImageFile>()
+                    for (uriString in uriStrings) {
+                        val result = runCatching {
+                            val stored = localImageStore.copyFromUriString(uriString)
+                            val image = PromptImage(
+                                id = UUID.randomUUID().toString(),
+                                promptId = promptId,
+                                localPath = stored.localPath,
+                                width = stored.width,
+                                height = stored.height,
+                                fileSize = stored.fileSize,
+                                isCover = false,
+                                createdAt = System.currentTimeMillis(),
+                                isNsfw = propagateNsfw,
+                            )
+                            promptRepository.addImageToPrompt(
+                                promptId = promptId,
+                                image = image,
+                                setAsCoverIfFirst = true,
+                            )
+                            stored
+                        }
+                        result.onSuccess { stored ->
+                            importedCount++
+                            importedFiles.add(stored)
+                        }.onFailure { err ->
+                            lastError = err
+                        }
+                    }
+
+                    if (importedFiles.isNotEmpty() && existingPrompt != null) {
+                        capturedWorkflowFromPng = backfillWorkflowAndResourcesFromStoredPngs(
+                            prompt = existingPrompt,
+                            storedFiles = importedFiles,
+                        )
+                    }
+                }
+                val msg = when {
+                    importedCount == uriStrings.size && capturedWorkflowFromPng ->
+                        "已添加 $importedCount 张本地图片，并自动提取 PNG 工作流与资源"
+                    importedCount == uriStrings.size -> "已添加 $importedCount 张本地图片"
+                    importedCount > 0 ->
+                        "已添加 $importedCount/${uriStrings.size} 张图片，部分图片读取失败"
+                    lastError != null -> UserErrorMapper.toUserMessage(lastError!!)
+                    else -> "未能导入所选图片"
+                }
+                _transient.update { it.copy(isBusy = false, userMessage = msg) }
+                onCompleted(importedCount)
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    fun setCoverImage(promptId: String, imageId: String) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    promptRepository.setCoverImage(promptId, imageId)
+                }
+                _transient.update { it.copy(userMessage = "已设为封面图") }
+            } catch (throwable: Throwable) {
+                _transient.update { it.copy(userMessage = UserErrorMapper.toUserMessage(throwable)) }
+            }
+        }
+    }
+
+    fun deleteImage(
+        image: PromptImage,
+        onDeleted: () -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    promptRepository.deleteImage(image.id)
+                    if (!isPathReferencedByOtherImages(image.localPath, excludedImageId = image.id)) {
+                        runCatching { localImageStore.deleteImage(image.localPath) }
+                    }
+                }
+                _transient.update { it.copy(userMessage = "已删除图片") }
+                onDeleted()
+            } catch (throwable: Throwable) {
+                _transient.update { it.copy(userMessage = UserErrorMapper.toUserMessage(throwable)) }
+            }
+        }
+    }
+
+    fun exportImageToSystemGallery(
+        image: PromptImage,
+        displayNameHint: String? = null,
+    ) {
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    localImageStore.exportToSystemGallery(
+                        localPath = image.localPath,
+                        displayName = displayNameHint,
+                    )
+                }.fold(
+                    onSuccess = { it },
+                    onFailure = { Result.failure(it) },
+                )
+            }
+            result.fold(
+                onSuccess = {
+                    _transient.update {
+                        it.copy(isBusy = false, userMessage = "已保存到系统相册")
+                    }
+                },
+                onFailure = { throwable ->
+                    _transient.update {
+                        it.copy(
+                            isBusy = false,
+                            userMessage = UserErrorMapper.toUserMessage(throwable),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    /**
+     * Handles incoming Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` payloads.
+     * - Copies any shared images into app-private storage.
+     * - Inspects PNG metadata (`tEXt`/`iTXt`/`zTXt`) from imported images to auto-fill prompts,
+     *   parameters, raw `workflowApiJson`/`workflowUiJson`, and `resources`.
+     * - Detects URLs vs. parameter text blocks in [sharedText].
+     * - Auto-detects NSFW status via [NsfwContentDetector.isPromptLikelyNsfw] and propagates it
+     *   to imported images.
+     */
+    fun importSharedPayload(
+        sharedText: String?,
+        sharedImageUris: List<String>,
+        onImportedPrompt: (String) -> Unit = {},
+    ) {
+        val trimmedText = sharedText?.trim().orEmpty()
+        if (trimmedText.isEmpty() && sharedImageUris.isEmpty()) return
+
+        viewModelScope.launch {
+            _transient.update { it.copy(isBusy = true) }
+            try {
+                val (savedId, summaryMessage) = withContext(Dispatchers.IO) {
+                    val storedFiles = mutableListOf<StoredImageFile>()
+                    for (uriStr in sharedImageUris) {
+                        runCatching { localImageStore.copyFromUriString(uriStr) }
+                            .onSuccess { storedFiles.add(it) }
+                    }
+
+                    var pngMeta: ParsedMetadata? = null
+                    var pngWorkflowApiJson: String? = null
+                    var pngWorkflowUiJson: String? = null
+                    val pngResources = mutableListOf<PromptResource>()
+
+                    for (stored in storedFiles) {
+                        val bytes = runCatching {
+                            localImageStore.readImageBytes(stored.localPath)
+                        }.getOrNull() ?: continue
+                        val parsed = PngMetadataParser.parse(bytes) ?: continue
+                        if (!parsed.isEmpty) {
+                            if (pngMeta == null) pngMeta = parsed
+                            if (pngWorkflowApiJson.isNullOrBlank() && !parsed.workflowApiJson.isNullOrBlank()) {
+                                pngWorkflowApiJson = parsed.workflowApiJson
+                            }
+                            if (pngWorkflowUiJson.isNullOrBlank() && !parsed.workflowUiJson.isNullOrBlank()) {
+                                pngWorkflowUiJson = parsed.workflowUiJson
+                            }
+                            if (parsed.resources.isNotEmpty()) {
+                                pngResources.addAll(parsed.resources)
+                            }
+                        }
+                    }
+
+                    val extractedUrl = extractFirstUrl(trimmedText)
+                    val isPureUrl = extractedUrl != null && trimmedText == extractedUrl
+                    val textWithoutUrl = if (extractedUrl != null) {
+                        trimmedText.replace(extractedUrl, "").trim()
+                    } else {
+                        trimmedText
+                    }
+
+                    val parsedTextMeta = if (textWithoutUrl.isNotEmpty()) {
+                        ParameterTextParser.parse(textWithoutUrl)
+                    } else {
+                        null
+                    }
+                    val textHasStructuredParams = parsedTextMeta != null && (
+                        parsedTextMeta.negativePrompt.isNotBlank() ||
+                            parsedTextMeta.baseModel.isNotBlank() ||
+                            parsedTextMeta.seed.isNotBlank() ||
+                            parsedTextMeta.steps != null ||
+                            parsedTextMeta.cfg != null ||
+                            parsedTextMeta.sampler.isNotBlank() ||
+                            parsedTextMeta.scheduler.isNotBlank() ||
+                            parsedTextMeta.loras.isNotEmpty()
+                        )
+
+                    val mergedResources = MetaResourceExtractor.mergeResources(
+                        pngResources + parsedTextMeta?.resources.orEmpty(),
+                    )
+
+                    val positivePrompt = pngMeta?.positivePrompt?.takeIf { it.isNotBlank() }
+                        ?: parsedTextMeta?.positivePrompt?.takeIf { it.isNotBlank() }
+                        ?: if (!isPureUrl) textWithoutUrl else ""
+
+                    val negativePrompt = pngMeta?.negativePrompt?.takeIf { it.isNotBlank() }
+                        ?: parsedTextMeta?.negativePrompt.orEmpty()
+
+                    val baseModel = pngMeta?.baseModel?.takeIf { it.isNotBlank() }
+                        ?: parsedTextMeta?.baseModel?.takeIf { it.isNotBlank() }
+                        ?: mergedResources.firstOrNull {
+                            it.type.equals("Checkpoint", ignoreCase = true) ||
+                                it.type.equals("DiffusionModel", ignoreCase = true)
+                        }?.let { it.fileName.ifBlank { it.name } }.orEmpty()
+
+                    val loras = when {
+                        !pngMeta?.loras.isNullOrEmpty() -> pngMeta!!.loras
+                        !parsedTextMeta?.loras.isNullOrEmpty() -> parsedTextMeta!!.loras
+                        else -> mergedResources
+                            .filter { MetaResourceExtractor.isLoraType(it.type) }
+                            .map { res ->
+                                val w = res.weight ?: 1.0f
+                                LoraSpec(
+                                    name = res.fileName.ifBlank { res.name },
+                                    strengthModel = w,
+                                    strengthClip = w,
+                                )
+                            }
+                    }
+
+                    val seed = pngMeta?.seed?.takeIf { it.isNotBlank() }
+                        ?: parsedTextMeta?.seed.orEmpty()
+
+                    val steps = pngMeta?.steps ?: parsedTextMeta?.steps
+                    val cfg = pngMeta?.cfg ?: parsedTextMeta?.cfg
+                    val sampler = pngMeta?.sampler?.takeIf { it.isNotBlank() }
+                        ?: parsedTextMeta?.sampler.orEmpty()
+                    val scheduler = pngMeta?.scheduler?.takeIf { it.isNotBlank() }
+                        ?: parsedTextMeta?.scheduler.orEmpty()
+                    val width = pngMeta?.width
+                        ?: parsedTextMeta?.width
+                        ?: storedFiles.firstOrNull()?.width?.takeIf { it > 0 }
+                    val height = pngMeta?.height
+                        ?: parsedTextMeta?.height
+                        ?: storedFiles.firstOrNull()?.height?.takeIf { it > 0 }
+
+                    val workflowApiJson = pngWorkflowApiJson
+                        ?: parsedTextMeta?.workflowApiJson?.takeIf { it.isNotBlank() }
+                    val workflowUiJson = pngWorkflowUiJson
+                        ?: parsedTextMeta?.workflowUiJson?.takeIf { it.isNotBlank() }
+
+                    val notes = if (
+                        pngMeta != null &&
+                        textWithoutUrl.isNotBlank() &&
+                        !textHasStructuredParams &&
+                        textWithoutUrl != positivePrompt
+                    ) {
+                        textWithoutUrl
+                    } else {
+                        ""
+                    }
+
+                    val title = deriveTitleFromText(positivePrompt)
+                        ?: deriveTitleFromText(textWithoutUrl)
+                        ?: if (extractedUrl != null) "分享导入的灵感" else "分享导入的图片"
+
+                    val initialTags = listOf("分享导入")
+                    val detectedNsfw = NsfwContentDetector.isPromptLikelyNsfw(
+                        positivePrompt = positivePrompt,
+                        tags = initialTags,
+                    )
+
+                    val now = System.currentTimeMillis()
+                    val newPromptId = UUID.randomUUID().toString()
+                    val entry = PromptEntry(
+                        id = newPromptId,
+                        title = title,
+                        positivePrompt = positivePrompt,
+                        negativePrompt = negativePrompt,
+                        tags = initialTags,
+                        baseModel = baseModel,
+                        loras = normalizeLoras(loras),
+                        seed = seed,
+                        steps = steps,
+                        cfg = cfg,
+                        sampler = sampler,
+                        scheduler = scheduler,
+                        width = width,
+                        height = height,
+                        sourceUrl = extractedUrl.orEmpty(),
+                        notes = notes,
+                        createdAt = now,
+                        updatedAt = now,
+                        workflowApiJson = workflowApiJson,
+                        workflowUiJson = workflowUiJson,
+                        resources = mergedResources,
+                        isNsfw = detectedNsfw,
+                    )
+
+                    val saved = promptRepository.upsertPrompt(entry)
+                    for (stored in storedFiles) {
+                        val image = PromptImage(
+                            id = UUID.randomUUID().toString(),
+                            promptId = saved.id,
+                            localPath = stored.localPath,
+                            width = stored.width,
+                            height = stored.height,
+                            fileSize = stored.fileSize,
+                            isCover = false,
+                            createdAt = System.currentTimeMillis(),
+                            isNsfw = detectedNsfw,
+                        )
+                        promptRepository.addImageToPrompt(
+                            promptId = saved.id,
+                            image = image,
+                            setAsCoverIfFirst = true,
+                        )
+                    }
+
+                    val hasWorkflow = !workflowApiJson.isNullOrBlank() || !workflowUiJson.isNullOrBlank()
+                    val msg = buildString {
+                        append("已从外部分享导入")
+                        if (storedFiles.isNotEmpty()) append(" ${storedFiles.size} 张图片")
+                        if (hasWorkflow) {
+                            append("，并自动提取原图工作流")
+                        } else if (pngMeta != null) {
+                            append("，并自动解析 PNG 参数")
+                        } else if (textHasStructuredParams) {
+                            append("，并自动解析参数文本")
+                        }
+                    }
+                    saved.id to msg
+                }
+
+                _transient.update { it.copy(isBusy = false, userMessage = summaryMessage) }
+                onImportedPrompt(savedId)
+            } catch (throwable: Throwable) {
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = UserErrorMapper.toUserMessage(throwable),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Inspects newly stored local PNG images via [PngMetadataParser] and persists any
+     * newly discovered `workflowApiJson`, `workflowUiJson`, or merged `resources` onto [prompt].
+     * Returns `true` when workflow JSON was newly captured from PNG chunks.
+     */
+    private suspend fun backfillWorkflowAndResourcesFromStoredPngs(
+        prompt: PromptEntry,
+        storedFiles: List<StoredImageFile>,
+    ): Boolean {
+        var resolvedApi = prompt.workflowApiJson?.takeIf { it.isNotBlank() }
+        var resolvedUi = prompt.workflowUiJson?.takeIf { it.isNotBlank() }
+        val discoveredResources = mutableListOf<PromptResource>()
+        var capturedNewWorkflow = false
+
+        for (stored in storedFiles) {
+            val bytes = runCatching { localImageStore.readImageBytes(stored.localPath) }
+                .getOrNull() ?: continue
+            val parsed = PngMetadataParser.parse(bytes) ?: continue
+
+            if (resolvedApi.isNullOrBlank() && !parsed.workflowApiJson.isNullOrBlank()) {
+                resolvedApi = parsed.workflowApiJson
+                capturedNewWorkflow = true
+            }
+            if (resolvedUi.isNullOrBlank() && !parsed.workflowUiJson.isNullOrBlank()) {
+                resolvedUi = parsed.workflowUiJson
+                capturedNewWorkflow = true
+            }
+            if (parsed.resources.isNotEmpty()) {
+                discoveredResources.addAll(parsed.resources)
+            }
+        }
+
+        val mergedResources = if (discoveredResources.isNotEmpty()) {
+            MetaResourceExtractor.mergeResources(prompt.resources + discoveredResources)
+        } else {
+            prompt.resources
+        }
+
+        val resourcesChanged = mergedResources != prompt.resources
+        if (capturedNewWorkflow || resourcesChanged) {
+            promptRepository.updateWorkflowAndResources(
+                promptId = prompt.id,
+                workflowApiJson = resolvedApi,
+                workflowUiJson = resolvedUi,
+                resources = mergedResources,
+            )
+        }
+        return capturedNewWorkflow
+    }
+
+    private fun isPathReferencedByOtherPrompts(localPath: String, excludedPromptId: String): Boolean =
+        latestAllPrompts.value.any { item ->
+            item.prompt.id != excludedPromptId &&
+                item.images.any { it.localPath == localPath }
+        }
+
+    private fun isPathReferencedByOtherImages(localPath: String, excludedImageId: String): Boolean =
+        latestAllPrompts.value.any { item ->
+            item.images.any { it.id != excludedImageId && it.localPath == localPath }
+        }
+
+    companion object {
+        private const val SEARCH_DEBOUNCE_MS = 250L
+        private val URL_REGEX = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE)
+        private val UNSAFE_FILENAME_REGEX = Regex("""[^a-zA-Z0-9\u4e00-\u9fff._-]+""")
+
+        fun createFactory(
+            promptRepository: PromptRepository,
+            localImageStore: LocalImageStore,
+            serverRepository: ServerRepository? = null,
+            comfyUiRepository: ComfyUiRepository? = null,
+            discoveryFilterStore: DiscoveryFilterStore? = null,
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                if (modelClass.isAssignableFrom(LibraryViewModel::class.java)) {
+                    return LibraryViewModel(
+                        promptRepository = promptRepository,
+                        localImageStore = localImageStore,
+                        serverRepository = serverRepository,
+                        comfyUiRepository = comfyUiRepository,
+                        discoveryFilterStore = discoveryFilterStore,
+                    ) as T
+                }
+                throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+            }
+        }
+
+        internal fun buildSafeWorkflowFilename(title: String, promptId: String): String {
+            val cleaned = title
+                .trim()
+                .replace(UNSAFE_FILENAME_REGEX, "_")
+                .trim('_', '.')
+                .take(48)
+            val stem = cleaned.ifBlank {
+                "atelierp_${promptId.take(8).ifBlank { "workflow" }}"
+            }
+            return if (stem.endsWith(".json", ignoreCase = true)) stem else "$stem.json"
+        }
+
+        internal fun applyFilterAndSort(
+            items: List<PromptSummaryWithImages>,
+            query: String,
+            selectedTag: String?,
+            selectedBaseModel: String?,
+            sortOrder: PromptSortOrder,
+        ): List<PromptSummaryWithImages> {
+            val tokens = query
+                .trim()
+                .split(Regex("""\s+"""))
+                .filter { it.isNotEmpty() }
+                .map { it.lowercase() }
+
+            val filtered = items.filter { item ->
+                val prompt = item.prompt
+                val tagMatches = selectedTag.isNullOrBlank() ||
+                    prompt.tags.any { it.equals(selectedTag, ignoreCase = true) }
+                if (!tagMatches) return@filter false
+
+                val modelMatches = selectedBaseModel.isNullOrBlank() ||
+                    prompt.baseModel.equals(selectedBaseModel, ignoreCase = true)
+                if (!modelMatches) return@filter false
+
+                if (tokens.isEmpty()) return@filter true
+
+                val searchableFields = buildList {
+                    add(prompt.title)
+                    add(prompt.positivePrompt)
+                    add(prompt.negativePrompt)
+                    add(prompt.baseModel)
+                    add(prompt.notes)
+                    addAll(prompt.tags)
+                    prompt.loras.forEach { add(it.name) }
+                }.map { it.lowercase() }
+
+                tokens.all { token ->
+                    searchableFields.any { field -> field.contains(token) }
+                }
+            }
+
+            return when (sortOrder) {
+                PromptSortOrder.UPDATED_DESC ->
+                    filtered.sortedByDescending { it.prompt.updatedAt }
+                PromptSortOrder.CREATED_DESC ->
+                    filtered.sortedByDescending { it.prompt.createdAt }
+                PromptSortOrder.IMAGE_COUNT_DESC ->
+                    filtered.sortedWith(
+                        compareByDescending<PromptSummaryWithImages> { it.imageCount }
+                            .thenByDescending { it.prompt.updatedAt },
+                    )
+                PromptSortOrder.TITLE_ASC ->
+                    filtered.sortedWith(
+                        compareBy<PromptSummaryWithImages> { it.prompt.title.lowercase() }
+                            .thenByDescending { it.prompt.updatedAt },
+                    )
+            }
+        }
+
+        internal fun normalizeTags(rawTags: List<String>): List<String> {
+            val seen = LinkedHashSet<String>()
+            val result = mutableListOf<String>()
+            for (tag in rawTags) {
+                val cleaned = tag.trim().removePrefix("#").trim()
+                if (cleaned.isEmpty()) continue
+                if (seen.add(cleaned.lowercase())) {
+                    result.add(cleaned)
+                }
+            }
+            return result
+        }
+
+        internal fun normalizeLoras(rawLoras: List<LoraSpec>): List<LoraSpec> {
+            val seen = LinkedHashMap<String, LoraSpec>()
+            for (lora in rawLoras) {
+                val cleanedName = lora.name.trim()
+                if (cleanedName.isEmpty()) continue
+                seen[cleanedName.lowercase()] = lora.copy(name = cleanedName)
+            }
+            return seen.values.toList()
+        }
+
+        internal fun deriveTitleFromText(text: String): String? {
+            val singleLine = text
+                .replace("\r\n", " ")
+                .replace('\n', ' ')
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            if (singleLine.isEmpty()) return null
+            val firstSegment = singleLine.substringBefore(',').trim().ifEmpty { singleLine }
+            return if (firstSegment.length > 28) {
+                firstSegment.take(28).trimEnd() + "…"
+            } else {
+                firstSegment
+            }
+        }
+
+        internal fun extractFirstUrl(text: String): String? =
+            URL_REGEX.find(text)?.value?.trimEnd('.', ',', ';', ')', ']', '>', '。', '，')
+    }
+}

@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AtelierP — 原生安卓 AI 提示词图库与 ComfyUI 移动工作台</title>
+  <meta name="description" content="AtelierP 是一款原生 Kotlin + Jetpack Compose + Material 3 安卓应用：集离线 AI 提示词图库、PNG 元数据解析、5 模式 ComfyUI 移动生图工作台与可配置多站点发现榜于一体，坚持零硬编码域名与本地加密凭据存储。" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("atelierp-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "light");
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-mark" src="favicon.svg" alt="AtelierP Icon" width="34" height="34" />
+        <span>AtelierP</span>
+      </a>
+
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#download">下载 APK</a>
+        <a href="#features">核心模块</a>
+        <a href="#architecture">架构与技术栈</a>
+        <a href="#abi">打包矩阵</a>
+        <a href="#quickstart">快速上手</a>
+        <a href="#license">开源协议</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="切换主题">
+          <span id="theme-toggle-label">深色</span>
+        </button>
+        <a class="icon-btn" href="https://github.com/Mokidor/AtelierP" target="_blank" rel="noopener noreferrer">
+          GitHub
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            Native Android · Kotlin + Jetpack Compose + Material 3
+          </div>
+          <h1>把 AI 绘画提示词图库与 ComfyUI 工作台装进口袋</h1>
+          <p class="hero-subtitle-en">Offline-First Prompt Atelier, 5-Mode Mobile ComfyUI Studio &amp; Configurable Discovery Client</p>
+          <p class="hero-desc">
+            AtelierP 是专为移动创作打造的原生安卓客户端：支持纯二进制 PNG 双引擎元数据解析、五种主流 ComfyUI 节点工作流直连生图与后台续跑、以及完全由用户自定义的多站点社区发现榜。源码零硬编码任何域名与 API Key，所有凭据仅在本机加密保存。
+          </p>
+          <div class="hero-cta">
+            <a id="hero-primary-download" class="btn btn-primary" href="#download">下载最新 Release APK</a>
+            <a class="btn btn-secondary" href="https://github.com/Mokidor/AtelierP" target="_blank" rel="noopener noreferrer">浏览 GitHub 源码</a>
+          </div>
+          <ul class="hero-highlights">
+            <li>Android 8.0 – 15 (API 26–35)</li>
+            <li>仅保留 ARM 架构，剔除 x86 / x86_64</li>
+            <li>零 WebView · 纯原生 Compose 体验</li>
+            <li>零硬编码站点与密钥</li>
+          </ul>
+        </div>
+
+        <!-- Interactive Studio Device Preview -->
+        <aside class="phone-frame" aria-label="AtelierP 界面交互预览">
+          <div class="phone-screen">
+            <div class="phone-topbar">
+              <span id="phone-screen-title" class="phone-title">提示词图库 · Library</span>
+              <span class="phone-pill">M3 Studio</span>
+            </div>
+
+            <div class="phone-body">
+              <div class="preview-panel active" data-preview-panel="library">
+                <div class="mini-card">
+                  <div class="mini-card-head">
+                    <span class="mini-card-title">暖调胶片棚拍人像</span>
+                    <span class="mini-tag">4 张参考图</span>
+                  </div>
+                  <p class="mini-prompt">editorial portrait, warm rim lighting, shallow depth of field, subtle film grain, medium format</p>
+                  <div class="mini-meta-row">
+                    <span class="mini-chip">PNG iTXt 已解析</span>
+                    <span class="mini-chip">Steps 28</span>
+                    <span class="mini-chip">CFG 4.0</span>
+                  </div>
+                </div>
+                <div class="mini-card">
+                  <div class="mini-card-head">
+                    <span class="mini-card-title">水墨建筑速写</span>
+                    <span class="mini-tag mini-tag-coral">含工作流 · 3 LoRA</span>
+                  </div>
+                  <p class="mini-prompt">architectural ink wash sketch, ivory paper texture, refined indigo linework, soft amber wash</p>
+                  <div class="mini-meta-row">
+                    <span class="mini-chip">原图 ComfyUI JSON</span>
+                    <span class="mini-chip">直推侧边栏</span>
+                    <span class="mini-chip">关联模型下载</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="preview-panel" data-preview-panel="studio">
+                <div class="mini-card">
+                  <div class="mini-card-head">
+                    <span class="mini-card-title">5 模式 ComfyUI 工作台</span>
+                    <span class="mini-tag">WebSocket 实时</span>
+                  </div>
+                  <p class="mini-prompt">自动载入原图工作流 · 支持「套用参数修补 / 100% 原样复刻」切换与 5 大内置管线。</p>
+                  <div class="mini-meta-row">
+                    <span class="mini-chip">已匹配 2/3 在线 LoRA</span>
+                    <span class="mini-chip">WorkManager 续跑</span>
+                  </div>
+                  <div class="mini-progress-track" aria-hidden="true">
+                    <div class="mini-progress-bar"></div>
+                  </div>
+                </div>
+                <div class="mini-card">
+                  <div class="mini-card-head">
+                    <span class="mini-card-title">缺失 1 个 LoRA — 一键推送下载</span>
+                    <span class="mini-tag mini-tag-coral">模糊匹配</span>
+                  </div>
+                  <p class="mini-prompt">自动比对服务端在线 LoRA 列表，缺失资源可一键推送至 ComfyUI 远端下载器或复制文件名。</p>
+                </div>
+              </div>
+
+              <div class="preview-panel" data-preview-panel="discover">
+                <div class="mini-card">
+                  <div class="mini-card-head">
+                    <span class="mini-card-title">多站点发现榜 · 四维内容筛选</span>
+                    <span class="mini-tag">含工作流 · 2 LoRA</span>
+                  </div>
+                  <p class="mini-prompt">全部/仅图/仅视频 + 有工作流/有提示词/有 LoRA，多页游标智能回填不丢尾页，一键「收录并用原工作流生图」。</p>
+                  <div class="mini-meta-row">
+                    <span class="mini-chip">7 源全通道提取</span>
+                    <span class="mini-chip">8 图优选</span>
+                    <span class="mini-chip">DataStore 持久化</span>
+                  </div>
+                </div>
+                <div class="mini-blur-box">
+                  <span>全局 NSFW 隐藏开关 + 默认高斯模糊</span>
+                  <span class="mini-tag">隐私保护</span>
+                </div>
+              </div>
+
+              <div class="preview-panel" data-preview-panel="settings">
+                <div class="mini-card">
+                  <div class="mini-card-head">
+                    <span class="mini-card-title">多站点凭据与零硬编码安全</span>
+                    <span class="mini-tag">Keystore 加密</span>
+                  </div>
+                  <p class="mini-prompt">支持 Bearer / X-Api-Key / Basic / Custom Header，可标记 NSFW 专属站并随全局开关一键隐藏。</p>
+                  <div class="mini-meta-row">
+                    <span class="mini-chip">allowBackup=false</span>
+                    <span class="mini-chip">备份自动脱敏</span>
+                  </div>
+                </div>
+                <div class="mini-card">
+                  <div class="mini-card-head">
+                    <span class="mini-card-title">外观与主题</span>
+                    <span class="mini-tag mini-tag-coral">动态取色</span>
+                  </div>
+                  <p class="mini-prompt">支持跟随系统 / 浅色 / 深色与 Android 12+ Material You 动态配色。</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="phone-navbar" role="tablist" aria-label="预览模块切换">
+              <button class="phone-tab active" type="button" role="tab" aria-selected="true" data-preview="library" data-title="提示词图库 · Library">图库</button>
+              <button class="phone-tab" type="button" role="tab" aria-selected="false" data-preview="studio" data-title="生图工作台 · Studio">生图</button>
+              <button class="phone-tab" type="button" role="tab" aria-selected="false" data-preview="discover" data-title="社区发现榜 · Discover">发现</button>
+              <button class="phone-tab" type="button" role="tab" aria-selected="false" data-preview="settings" data-title="服务器与设置 · Settings">设置</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Download Section -->
+    <section id="download" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Direct APK Download</div>
+          <h2>下载签名 Release APK</h2>
+          <p>页面自动拉取 GitHub 最新正式版资产。所有安装包仅包含 ARM 架构库，并经过签名验证与 SHA-256 校验。</p>
+        </div>
+
+        <div class="release-meta-bar">
+          <div class="release-status-group">
+            <span id="release-version-badge" class="release-badge">正在检查最新版本…</span>
+            <span id="release-date-text">正在从 GitHub Releases 获取构建信息</span>
+          </div>
+          <div class="release-links">
+            <a id="release-checksum-link" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer" hidden>SHA256SUMS.txt</a>
+            <a href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">全部历史版本 →</a>
+          </div>
+        </div>
+
+        <div class="apk-grid">
+          <article class="apk-card apk-card-featured">
+            <div>
+              <div class="apk-card-top">
+                <span class="apk-abi">arm64-v8a</span>
+                <span class="apk-pill">推荐 · 64 位</span>
+              </div>
+              <p class="apk-desc">适用于绝大多数现代 64 位 ARM 安卓手机与平板，安装包体积最小、运行效率最优。</p>
+              <div id="apk-info-arm64" class="apk-fileinfo">等待获取最新 arm64-v8a 资产…</div>
+            </div>
+            <a id="apk-link-arm64" class="btn btn-primary" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">前往 Releases 下载</a>
+          </article>
+
+          <article class="apk-card">
+            <div>
+              <div class="apk-card-top">
+                <span class="apk-abi">armeabi-v7a</span>
+                <span class="apk-pill apk-pill-neutral">32 位兼容</span>
+              </div>
+              <p class="apk-desc">面向 32 位 ARM 架构的老款设备或精简 ROM，保持完整的原生 Compose 与 Room 离线能力。</p>
+              <div id="apk-info-armv7" class="apk-fileinfo">等待获取最新 armeabi-v7a 资产…</div>
+            </div>
+            <a id="apk-link-armv7" class="btn btn-secondary" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">前往 Releases 下载</a>
+          </article>
+
+          <article class="apk-card">
+            <div>
+              <div class="apk-card-top">
+                <span class="apk-abi">universal</span>
+                <span class="apk-pill apk-pill-neutral">全 ARM 通用</span>
+              </div>
+              <p class="apk-desc">同时打包 <code>arm64-v8a</code> 与 <code>armeabi-v7a</code>（严格剔除 x86 / x86_64），不确定设备架构时直接安装。</p>
+              <div id="apk-info-universal" class="apk-fileinfo">等待获取最新 universal 资产…</div>
+            </div>
+            <a id="apk-link-universal" class="btn btn-secondary" href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">前往 Releases 下载</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4 Core Modules -->
+    <section id="features" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Core Capabilities</div>
+          <h2>四大核心模块，打通移动端 AI 创作闭环</h2>
+          <p>从本地提示词沉淀、元信息无损解析，到远端 ComfyUI 节点生图与多源发现，每一层均针对手机交互深度重构。</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-num">MODULE 01</div>
+            <h3>离线提示词图库 + 工作流原生存储</h3>
+            <p class="feature-en">Offline Prompt Library, Binary PNG Parser &amp; Workflow Storage</p>
+            <p>基于 Room 原生持久化提示词、多图作品集、原始 ComfyUI 工作流与结构化关联模型，列表页零大 JSON 内存负担。</p>
+            <ul class="feature-bullets">
+              <li>Room 原生存放 <code>workflowApiJson</code>、<code>workflowUiJson</code> 与 <code>resourcesJson</code>，列表查询采用轻量 SQL 投影（<code>hasWorkflow</code> / <code>resourceCount</code>），超大工作流 JSON 不进列表内存。</li>
+              <li>纯 Kotlin 二进制解析 PNG <code>tEXt</code> / <code>iTXt</code>（含 zlib 解压）与 <code>zTXt</code>，同时兼容 A1111 参数块与 ComfyUI 节点图，64 位 Seed 字符串无损保留。</li>
+              <li>详情页内置<strong>原图工作流卡片</strong>（一键按原工作流生图 / 推送至 ComfyUI 侧边栏 <code>/api/userdata/workflows%2F...</code> / 预览、复制、导出 <code>.json</code>）与<strong>关联模型 / LoRA 下载列表</strong>。</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-num">MODULE 02</div>
+            <h3>5 模式 ComfyUI 工作台 + 原图工作流自动修补</h3>
+            <p class="feature-en">5-Mode Native ComfyUI Studio, Workflow Patcher &amp; LoRA Matcher</p>
+            <p>既支持五大内置生图管线，也支持从图库或发现榜自动载入原图工作流并智能修补节点或原样复刻。</p>
+            <ul class="feature-bullets">
+              <li>内置 <code>Z-Image-Turbo</code>（锁定 CFG 1.0 + <code>lumina2</code> + <code>ModelSamplingAuraFlow</code>）、<code>FLUX Krea</code>、<code>Anime / SDXL</code>、<code>通用 DiT</code> 与 <code>自定义 API 模板</code>，全模式支持文生图 / 图生图（多 Batch 自动 <code>RepeatLatentBatch</code>）。</li>
+              <li>绑定含工作流的提示词时自动载入原工作流，提供<strong>「套用本次参数修补 / 100% 原样复刻」</strong>开关（自动修补提示词、随机 Seed、尺寸与图生图节点，或原封不动运行）。</li>
+              <li>拉取服务端在线模型后自动执行 <strong>LoRA 模糊匹配</strong>，并以<strong>「缺失 N 个 LoRA — 一键推送下载」</strong>横幅直推远端下载器；WebSocket 实时进度 + WorkManager 后台续跑。</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-num">MODULE 03</div>
+            <h3>可配置发现榜 + 四维筛选与 7 源资源解析</h3>
+            <p class="feature-en">Configurable Discovery, 4D Filters, Backfill Engine &amp; 7-Source Extraction</p>
+            <p>兼容任意用户自配的 Civitai v1 接口规范站点，深度还原每一张作品的底模、LoRA 与完整工作流。</p>
+            <ul class="feature-bullets">
+              <li><strong>四维内容筛选 + 多页游标智能回填</strong>：支持媒体类型（全部 / 仅图 / 仅视频）与「有工作流 / 有提示词 / 有 LoRA」自由组合，并通过 Jetpack DataStore 持久化；内置多页游标回填补齐引擎（不丢尾页、去重防死循环、partial failure 优雅降级、模型 8 示例图自动优选）。</li>
+              <li><strong>7 源全通道提取与容错兜底</strong>：聚合 <code>civitaiResources</code>、<code>additionalResources</code>、<code>Lora_N</code>、<code>resources</code>/<code>unmatchedResources</code>、<code>hashes</code>、<code>meta.comfy</code>（含 <code>Power Lora Loader (rgthree)</code>）与正文 <code>&lt;lora:...&gt;</code>，并发回查用户自配站点版本与哈希；自动清洗 <code>undefined</code>/<code>NaN</code>/<code>Infinity</code>，支持 <code>postId</code> 双态与 PNG 二进制兜底。</li>
+              <li>卡片直观展示<strong>「含工作流」</strong>与<strong>「N LoRA」</strong>徽章，一键<strong>「收录并用原工作流生图」</strong>。</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-num">MODULE 04</div>
+            <h3>多站点零硬编码安全与全局 NSFW 控制</h3>
+            <p class="feature-en">Zero-Hardcoding Multi-Site Security &amp; Global NSFW Hide Switch</p>
+            <p>源码、资源与默认配置中零硬编码任何外部服务地址、图床域名或密钥，全部回查与下载均仅面向用户自配地址。</p>
+            <ul class="feature-bullets">
+              <li><strong>全局 NSFW 隐藏开关（零硬编码域名）</strong>：用户可在站点设置中自主标记 NSFW 专属站；开启隐藏开关后自动隐藏已标记站点及全部已生成/已收录 NSFW 提示词与图片，关闭时完整显示。</li>
+              <li>所有 Token、密码与 API Key 均经 Android Keystore (<code>EncryptedSharedPreferences</code>) 加密存放，支持 <code>NONE</code> / <code>Bearer</code> / <code>X-Api-Key</code> / <code>Basic</code> / <code>Custom Header</code> 五种鉴权方式并兼容局域网 HTTP 节点。</li>
+              <li><code>allowBackup="false"</code> 保护密钥库完整；JSON 备份自动脱敏全部敏感凭据；基于 Photo Picker &amp; MediaStore 零传统存储权限依赖。</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture & Tech Stack -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Architecture &amp; Stack</div>
+          <h2>清晰分层与现代安卓技术栈</h2>
+          <p>领域核心层完全不依赖 Android Framework，可在 JVM 上毫秒级运行完整单元测试。</p>
+        </div>
+
+        <div class="arch-layers">
+          <div class="arch-card">
+            <span class="arch-layer-tag">UI LAYER</span>
+            <h3>Jetpack Compose + Material 3</h3>
+            <p>声明式 UI、Edge-to-Edge 沉浸式适配、Navigation Compose 单 Activity 架构、Coil 3 高效异步解码与自适应明暗主题。</p>
+          </div>
+          <div class="arch-card">
+            <span class="arch-layer-tag">DOMAIN LAYER</span>
+            <h3>Pure Kotlin Core Engine</h3>
+            <p>纯 Kotlin 模型、仓储接口、二进制 PNG/ComfyUI/A1111 与 7 源资源解析器、5 模式工作流生成与修补引擎、四维筛选匹配器与中文错误映射器。</p>
+          </div>
+          <div class="arch-card">
+            <span class="arch-layer-tag">DATA LAYER</span>
+            <h3>Room + DataStore + OkHttp + WorkManager</h3>
+            <p>Room KSP 离线库、Jetpack DataStore 筛选与隐私状态持久化、OkHttp HTTP/WebSocket 与多页游标回填客户端、WorkManager 后台生图与 EncryptedSharedPreferences。</p>
+          </div>
+        </div>
+
+        <div class="stack-pills" aria-label="技术栈列表">
+          <span class="stack-pill">Kotlin 2.0.21</span>
+          <span class="stack-pill">Jetpack Compose BOM 2025.02</span>
+          <span class="stack-pill">Material 3</span>
+          <span class="stack-pill">AGP 8.7.3 / Gradle 8.10.2</span>
+          <span class="stack-pill">Room 2.6.1 + KSP</span>
+          <span class="stack-pill">DataStore Preferences 1.1</span>
+          <span class="stack-pill">OkHttp 4.12 + WebSocket</span>
+          <span class="stack-pill">kotlinx.serialization</span>
+          <span class="stack-pill">Coil 3</span>
+          <span class="stack-pill">WorkManager 2.10</span>
+          <span class="stack-pill">Security Crypto</span>
+          <span class="stack-pill">JUnit 5 + Vintage</span>
+          <span class="stack-pill">Zero WebView</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ABI Matrix -->
+    <section id="abi" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">ABI Packaging Matrix</div>
+          <h2>仅保留 ARM 架构的三包分发策略</h2>
+          <p>通过 Gradle <code>splits.abi</code> 与 <code>packaging.jniLibs.excludes</code> 双重约束，并在 CI 阶段执行 <code>unzip -l</code> 自动审计，彻底杜绝 x86 / x86_64 冗余库混入。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>产物 / ABI</th>
+                <th>支持状态</th>
+                <th>包含原生库</th>
+                <th>适用场景</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>*-arm64-v8a-release.apk</code></td>
+                <td class="status-ok">SUPPORTED (推荐)</td>
+                <td>仅 <code>arm64-v8a</code></td>
+                <td>绝大多数现代 64 位 ARM 安卓手机与平板</td>
+              </tr>
+              <tr>
+                <td><code>*-armeabi-v7a-release.apk</code></td>
+                <td class="status-ok">SUPPORTED</td>
+                <td>仅 <code>armeabi-v7a</code></td>
+                <td>32 位 ARM 旧款设备与兼容环境</td>
+              </tr>
+              <tr>
+                <td><code>*-universal-release.apk</code></td>
+                <td class="status-ok">SUPPORTED</td>
+                <td><code>arm64-v8a</code> + <code>armeabi-v7a</code></td>
+                <td>跨设备分发通用 ARM 安装包</td>
+              </tr>
+              <tr>
+                <td><code>x86</code> / <code>x86_64</code> / <code>mips*</code> / <code>riscv64</code></td>
+                <td class="status-no">EXCLUDED</td>
+                <td>构建与 CI 双重剔除</td>
+                <td>不打包，显著减小 APK 体积</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start & Signing Guide -->
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Quick Start &amp; Signing</div>
+          <h2>快速上手、本地构建与签名指南</h2>
+          <p>无论你是直接安装使用，还是自行二次开发与签名发布，几步即可完成。</p>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="上手指南标签">
+          <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="user">1. 手机端上手</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="local">2. 本地编译与签名</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="ci">3. GitHub Actions 发布密钥</button>
+        </div>
+
+        <div class="tab-panel active" data-tab-panel="user">
+          <ol class="steps-list">
+            <li><strong>安装 APK：</strong>在上方下载区域优先选择 <code>arm64-v8a</code>（或 <code>universal</code>）签名安装包完成安装。</li>
+            <li><strong>配置自建服务（按需）：</strong>打开「设置」页，添加你自己的 ComfyUI 服务器地址及鉴权信息，点击连通性测试即可自动探测模型、节点与插件能力；如有需要，亦可手动添加兼容的社区发现站点。</li>
+            <li><strong>开始创作：</strong>在「图库」中导入本地 PNG 自动还原提示词，或在「生图」页选择 5 种模式之一直接连接远端算力出图并一键回写图库。</li>
+          </ol>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="local">
+          <p style="margin-top:0;color:var(--ink-muted);font-size:0.92rem;">环境要求：JDK 21 与 Android SDK（compileSdk 35）。克隆仓库后可直接运行单元测试并构建全套 3 个 Debug APK：</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button">复制</button>
+            <pre><code>git clone https://github.com/Mokidor/AtelierP.git
+cd AtelierP
+./gradlew test assembleDebug</code></pre>
+          </div>
+          <p style="color:var(--ink-muted);font-size:0.92rem;">本地构建签名 Release APK 时，复制 <code>keystore.properties.example</code> 为 <code>keystore.properties</code>（已被 <code>.gitignore</code> 忽略），或通过环境变量传入后执行：</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button">复制</button>
+            <pre><code>cp keystore.properties.example keystore.properties
+# 编辑 keystore.properties 填入你的密钥库路径与密码
+./gradlew assembleRelease</code></pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="ci">
+          <p style="margin-top:0;color:var(--ink-muted);font-size:0.92rem;">推送 <code>v*</code> 标签或在 GitHub Actions 手动触发 <strong>Android Build &amp; Release</strong> 工作流即可自动构建并发布 3 个签名 Release APK 与 <code>SHA256SUMS.txt</code>。</p>
+          <p style="color:var(--ink-muted);font-size:0.92rem;">若要在多个版本之间保持固定发布签名以支持无缝覆盖升级，请在仓库 <strong>Settings → Secrets and variables → Actions</strong> 中配置以下 4 个 Secrets（未配置时 CI 会自动生成临时 PKCS12 密钥签名）：</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button">复制</button>
+            <pre><code>ANDROID_KEYSTORE_BASE64   # base64 -w 0 your-release.keystore
+KEYSTORE_PASSWORD         # Keystore 密码
+KEY_ALIAS                 # Key 别名
+KEY_PASSWORD              # Key 密码</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- License Section -->
+    <section id="license" class="section section-alt">
+      <div class="container">
+        <div class="license-card">
+          <div class="license-body">
+            <span class="license-spdx">SPDX-License-Identifier: LicenseRef-MITNC-1.0</span>
+            <h3>MIT + NO CLAUDE License (MITNC-1.0)</h3>
+            <p>Copyright &copy; 2026 Mokidor. 本项目采用 MITNC-1.0 开源协议发布：对所有非排除方免费开放使用、复制、修改、合并、发布与分发权限；同时依据协议第 2 条保留针对特定排除方（Anthropic, PBC 及其关联实体的模型、爬虫、训练与评估管线）的全部权利与文本/数据挖掘退出声明。</p>
+            <p style="margin-bottom:0;">任何再分发或衍生作品须完整保留版权声明、许可声明与第 2 条排除条款。</p>
+          </div>
+          <div>
+            <a class="btn btn-secondary" href="https://github.com/Mokidor/AtelierP/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">查看完整 LICENSE 文本</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>AtelierP &copy; 2026 Mokidor · LicenseRef-MITNC-1.0</div>
+      <div class="footer-links">
+        <a href="https://github.com/Mokidor/AtelierP" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/Mokidor/AtelierP/releases" target="_blank" rel="noopener noreferrer">Releases 下载</a>
+        <a href="https://github.com/Mokidor/AtelierP/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
+        <a href="https://github.com/Mokidor/AtelierP/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MITNC-1.0</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AtelierP</string>
+
+    <!-- Share & import -->
+    <string name="action_import_share">导入到 AtelierP</string>
+    <string name="share_chooser_title">分享提示词与图像</string>
+    <string name="share_image_chooser_title">分享图像</string>
+    <string name="share_prompt_subject">AtelierP 提示词</string>
+
+    <!-- Generation notifications -->
+    <string name="notification_channel_generation_name">图像生成任务</string>
+    <string name="notification_channel_generation_desc">显示后台图像生成进度、完成与异常提醒</string>
+    <string name="notification_generation_running">正在生成图像…</string>
+    <string name="notification_generation_uploading">正在上传参考图像…</string>
+    <string name="notification_generation_queued">任务已提交至队列…</string>
+    <string name="notification_generation_downloading">正在保存生成图像…</string>
+    <string name="notification_generation_succeeded">图像生成完成</string>
+    <string name="notification_generation_failed">图像生成失败</string>
+    <string name="notification_generation_interrupted">图像生成已中断</string>
+</resources>

@@ -1,0 +1,250 @@
+name: Android Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Build signed Release APKs and publish/update GitHub Release'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Release tag name (used for workflow_dispatch)'
+        type: string
+        default: 'v1.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Test & Build Debug APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Run unit tests and assemble debug APKs
+        run: ./gradlew test assembleDebug --stacktrace
+
+      - name: Verify ARM-only split & universal debug APKs
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/debug"
+          ls -lh "$APK_DIR"
+
+          ARM64_APK=$(find "$APK_DIR" -maxdepth 1 -name '*-arm64-v8a-debug.apk' | head -n 1)
+          ARMV7_APK=$(find "$APK_DIR" -maxdepth 1 -name '*-armeabi-v7a-debug.apk' | head -n 1)
+          UNIVERSAL_APK=$(find "$APK_DIR" -maxdepth 1 -name '*-universal-debug.apk' | head -n 1)
+
+          test -n "$ARM64_APK" || { echo "Missing arm64-v8a debug APK"; exit 1; }
+          test -n "$ARMV7_APK" || { echo "Missing armeabi-v7a debug APK"; exit 1; }
+          test -n "$UNIVERSAL_APK" || { echo "Missing universal debug APK"; exit 1; }
+
+          for apk in "$ARM64_APK" "$ARMV7_APK" "$UNIVERSAL_APK"; do
+            echo "Inspecting native libs in $apk"
+            if unzip -l "$apk" | grep -E 'lib/(x86|x86_64|armeabi|mips|mips64|riscv64)/'; then
+              echo "Forbidden ABI native library found in $apk"
+              exit 1
+            fi
+          done
+
+      - name: Upload debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: atelierp-debug-apks
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Signed Release APKs
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Prepare release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            if [ -z "${SECRET_KEYSTORE_PASSWORD}" ] || [ -z "${SECRET_KEY_ALIAS}" ] || [ -z "${SECRET_KEY_PASSWORD}" ]; then
+              echo "ANDROID_KEYSTORE_BASE64 is set, but KEYSTORE_PASSWORD, KEY_ALIAS, or KEY_PASSWORD is missing."
+              exit 1
+            fi
+            KEYSTORE_PATH="${RUNNER_TEMP}/atelierp-release.keystore"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+            {
+              echo "KEYSTORE_FILE=${KEYSTORE_PATH}"
+              echo "KEYSTORE_PASSWORD=${SECRET_KEYSTORE_PASSWORD}"
+              echo "KEY_ALIAS=${SECRET_KEY_ALIAS}"
+              echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}"
+              echo "SIGNING_MODE=maintainer"
+            } >> "$GITHUB_ENV"
+            echo "Using maintainer signing keystore from GitHub Secrets."
+          else
+            KEYSTORE_PATH="${RUNNER_TEMP}/atelierp-ephemeral-release.p12"
+            EPHEMERAL_PASS="$(openssl rand -hex 24)"
+            echo "::add-mask::${EPHEMERAL_PASS}"
+            keytool -genkeypair \
+              -keystore "${KEYSTORE_PATH}" \
+              -storetype PKCS12 \
+              -storepass "${EPHEMERAL_PASS}" \
+              -keypass "${EPHEMERAL_PASS}" \
+              -alias "atelierp-release" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=AtelierP CI Release, OU=AtelierP, O=Mokidor, L=Unknown, ST=Unknown, C=US"
+            {
+              echo "KEYSTORE_FILE=${KEYSTORE_PATH}"
+              echo "KEYSTORE_PASSWORD=${EPHEMERAL_PASS}"
+              echo "KEY_ALIAS=atelierp-release"
+              echo "KEY_PASSWORD=${EPHEMERAL_PASS}"
+              echo "SIGNING_MODE=ephemeral"
+            } >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_BASE64 not configured; generated ephemeral PKCS12 release keystore."
+          fi
+
+      - name: Run unit tests and assemble signed release APKs
+        run: ./gradlew test assembleRelease --stacktrace
+
+      - name: Verify signed ARM-only release APKs & generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/release"
+          ls -lh "$APK_DIR"
+
+          ARM64_APK=$(find "$APK_DIR" -maxdepth 1 -name '*-arm64-v8a-release.apk' | head -n 1)
+          ARMV7_APK=$(find "$APK_DIR" -maxdepth 1 -name '*-armeabi-v7a-release.apk' | head -n 1)
+          UNIVERSAL_APK=$(find "$APK_DIR" -maxdepth 1 -name '*-universal-release.apk' | head -n 1)
+
+          test -n "$ARM64_APK" || { echo "Missing signed arm64-v8a release APK"; exit 1; }
+          test -n "$ARMV7_APK" || { echo "Missing signed armeabi-v7a release APK"; exit 1; }
+          test -n "$UNIVERSAL_APK" || { echo "Missing signed universal release APK"; exit 1; }
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=""
+          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools" ]; then
+            APKSIGNER=$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1 || true)
+          fi
+
+          for apk in "$ARM64_APK" "$ARMV7_APK" "$UNIVERSAL_APK"; do
+            echo "Checking ABI entries in $apk"
+            if unzip -l "$apk" | grep -E 'lib/(x86|x86_64|armeabi|mips|mips64|riscv64)/'; then
+              echo "Forbidden ABI native library found in $apk"
+              exit 1
+            fi
+            if [ -n "$APKSIGNER" ]; then
+              echo "Verifying APK signature: $apk"
+              "$APKSIGNER" verify --print-certs "$apk"
+            fi
+          done
+
+          (
+            cd "$APK_DIR"
+            sha256sum *-release.apk > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload release APKs and checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: atelierp-release-apks
+          path: |
+            app/build/outputs/apk/release/*-release.apk
+            app/build/outputs/apk/release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Prepare GitHub Release metadata
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_RELEASE_TAG:-v1.0.0}"
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+          SIGNING_NOTE=""
+          if [ "${SIGNING_MODE}" = "maintainer" ]; then
+            SIGNING_NOTE="本版本 APK 使用仓库维护者配置的正式发布密钥签名（支持覆盖升级安装）。"
+          else
+            SIGNING_NOTE="> **签名说明（Ephemeral CI Keystore）**：由于仓库尚未配置永久发布密钥，本次 Release APK 由 GitHub Actions 使用临时生成的 PKCS12 密钥进行有效签名，可直接安装于 Android 设备。如需在后续版本间无缝覆盖升级，请仓库维护者在 **Settings → Secrets and variables → Actions** 中配置以下 4 个 Secrets：\`ANDROID_KEYSTORE_BASE64\`、\`KEYSTORE_PASSWORD\`、\`KEY_ALIAS\`、\`KEY_PASSWORD\`。"
+          fi
+
+          cat > release-notes.md <<EOF
+          ## AtelierP ${TAG}
+
+          原生 Kotlin + Jetpack Compose + Material 3 安卓 AI 绘画提示词图库与 ComfyUI 移动工作台（零硬编码域名与密钥）。
+
+          ### 安装包说明（仅包含 ARM 架构，已剔除 x86 / x86_64）
+
+          | 文件 | 适用设备 | 说明 |
+          | --- | --- | --- |
+          | \`*-arm64-v8a-release.apk\` | **现代 64 位 ARM 安卓手机（推荐）** | 体积最小、性能最佳 |
+          | \`*-armeabi-v7a-release.apk\` | 32 位 ARM 旧款设备 | 兼容 32 位 ARM 架构 |
+          | \`*-universal-release.apk\` | ARM 全架构通用包 | 同时包含 \`arm64-v8a\` 与 \`armeabi-v7a\` |
+
+          ${SIGNING_NOTE}
+
+          ### SHA-256 校验值
+
+          \`\`\`text
+          $(cat app/build/outputs/apk/release/SHA256SUMS.txt)
+          \`\`\`
+
+          - 项目主页：https://mokidor.github.io/AtelierP/
+          - 开源协议：MIT + NO CLAUDE License (\`LicenseRef-MITNC-1.0\`)
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: AtelierP ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            app/build/outputs/apk/release/*-release.apk
+            app/build/outputs/apk/release/SHA256SUMS.txt

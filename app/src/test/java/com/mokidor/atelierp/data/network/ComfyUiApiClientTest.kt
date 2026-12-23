@@ -1,0 +1,543 @@
+package com.mokidor.atelierp.data.network
+
+import com.mokidor.atelierp.data.worker.GenerationWorker
+import com.mokidor.atelierp.domain.model.AppError
+import com.mokidor.atelierp.domain.model.AuthType
+import com.mokidor.atelierp.domain.model.ComfyOutputImageRef
+import com.mokidor.atelierp.domain.model.ComfyServerConfig
+import com.mokidor.atelierp.domain.model.ComfyWsEvent
+import com.mokidor.atelierp.domain.model.ServerSecret
+import kotlinx.coroutines.test.runTest
+import okhttp3.Credentials
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.nio.charset.StandardCharsets
+
+class ComfyUiApiClientTest {
+
+    private lateinit var server: MockWebServer
+    private lateinit var client: ComfyUiApiClient
+    private lateinit var baseUrl: String
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        baseUrl = server.url("/").toString().trimEnd('/')
+        val okHttp = AtelierHttpClientFactory.createBaseClient()
+        client = ComfyUiApiClient(baseClient = okHttp)
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    private fun testServer(
+        authType: AuthType = AuthType.NONE,
+        customHeaderName: String = "",
+    ): ComfyServerConfig = ComfyServerConfig(
+        id = "srv-1",
+        alias = "Local Test Server",
+        baseUrl = baseUrl,
+        authType = authType,
+        customHeaderName = customHeaderName,
+        secretKeyId = "sec-1",
+    )
+
+    @Test
+    fun sendsBrowserUserAgentAndAllFiveAuthTypes() = runTest {
+        val sampleStats = """{"system":{"os":"posix"},"devices":[]}"""
+
+        // 1. NONE
+        server.enqueue(MockResponse().setResponseCode(200).setBody(sampleStats))
+        assertTrue(client.fetchSystemStats(testServer(AuthType.NONE), null).isSuccess)
+        val reqNone = server.takeRequest()
+        assertEquals(AtelierHttpClientFactory.BROWSER_USER_AGENT, reqNone.getHeader("User-Agent"))
+        assertTrue(reqNone.getHeader("Accept")?.contains("application/json") == true)
+        assertNull(reqNone.getHeader("Authorization"))
+        assertNull(reqNone.getHeader("X-API-Key"))
+
+        // 2. BEARER
+        server.enqueue(MockResponse().setResponseCode(200).setBody(sampleStats))
+        assertTrue(
+            client.fetchSystemStats(
+                testServer(AuthType.BEARER),
+                ServerSecret(token = "tok-bearer-123"),
+            ).isSuccess,
+        )
+        val reqBearer = server.takeRequest()
+        assertEquals("Bearer tok-bearer-123", reqBearer.getHeader("Authorization"))
+
+        // 3. X_API_KEY
+        server.enqueue(MockResponse().setResponseCode(200).setBody(sampleStats))
+        assertTrue(
+            client.fetchSystemStats(
+                testServer(AuthType.X_API_KEY),
+                ServerSecret(token = "api-key-456"),
+            ).isSuccess,
+        )
+        val reqApiKey = server.takeRequest()
+        assertEquals("api-key-456", reqApiKey.getHeader("X-API-Key"))
+        assertNull(reqApiKey.getHeader("Authorization"))
+
+        // 4. BASIC
+        server.enqueue(MockResponse().setResponseCode(200).setBody(sampleStats))
+        assertTrue(
+            client.fetchSystemStats(
+                testServer(AuthType.BASIC),
+                ServerSecret(username = "atelier", password = "secret-pass"),
+            ).isSuccess,
+        )
+        val reqBasic = server.takeRequest()
+        assertEquals(
+            Credentials.basic("atelier", "secret-pass", StandardCharsets.UTF_8),
+            reqBasic.getHeader("Authorization"),
+        )
+
+        // 5. CUSTOM_HEADER
+        server.enqueue(MockResponse().setResponseCode(200).setBody(sampleStats))
+        assertTrue(
+            client.fetchSystemStats(
+                testServer(AuthType.CUSTOM_HEADER, customHeaderName = "X-Proxy-Token"),
+                ServerSecret(headerValue = "custom-val-789"),
+            ).isSuccess,
+        )
+        val reqCustom = server.takeRequest()
+        assertEquals("custom-val-789", reqCustom.getHeader("X-Proxy-Token"))
+    }
+
+    @Test
+    fun parsesSystemStatsAndDevices() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "system": {
+                    "os": "posix",
+                    "comfyui_version": "0.3.26",
+                    "python_version": "3.11.9"
+                  },
+                  "devices": [
+                    {
+                      "name": "cuda:0 RTX 4090",
+                      "type": "cuda",
+                      "vram_total": 25769803776,
+                      "vram_free": 20000000000,
+                      "torch_vram_total": 4000000000,
+                      "torch_vram_free": 1500000000
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val result = client.fetchSystemStats(testServer(), null)
+        assertTrue(result.isSuccess)
+        val stats = result.getOrThrow()
+        assertEquals("posix", stats.os)
+        assertEquals("0.3.26", stats.comfyuiVersion)
+        assertEquals("3.11.9", stats.pythonVersion)
+        assertEquals(1, stats.devices.size)
+        assertEquals("cuda:0 RTX 4090", stats.devices[0].name)
+        assertEquals("cuda", stats.devices[0].type)
+        assertEquals(25769803776L, stats.devices[0].vramTotal)
+        assertEquals(20000000000L, stats.devices[0].vramFree)
+        assertEquals(4000000000L, stats.devices[0].torchVramTotal)
+        assertEquals(1500000000L, stats.devices[0].torchVramFree)
+    }
+
+    @Test
+    fun testConnectionAndProbeDetectsColabDownloaderWhenSupported() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/system_stats" -> MockResponse().setResponseCode(200).setBody(
+                    """{"system":{"os":"posix","comfyui_version":"0.3.20"},"devices":[]}""",
+                )
+                "/api/models/checkpoints" -> MockResponse().setResponseCode(200).setBody("""["sdxl.safetensors"]""")
+                "/api/object_info/KSampler" -> MockResponse().setResponseCode(200).setBody("""{"KSampler":{}}""")
+                "/api/userdata?dir=workflows" -> MockResponse().setResponseCode(200).setBody("""["wf.json"]""")
+                "/colab_downloader/dirs" -> MockResponse().setResponseCode(200).setBody(
+                    """{"dirs":["checkpoints","loras","diffusion_models","vae"]}""",
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val probe = client.testConnectionAndProbe(testServer(), null).getOrThrow()
+        assertEquals("0.3.20", probe.systemStats.comfyuiVersion)
+        assertTrue(probe.capabilities.supportsModelsEndpoint)
+        assertTrue(probe.capabilities.supportsObjectInfo)
+        assertTrue(probe.capabilities.supportsUserdata)
+        assertTrue(probe.capabilities.supportsColabDownloader)
+        assertEquals(
+            listOf("checkpoints", "loras", "diffusion_models", "vae"),
+            probe.capabilities.colabDownloadDirs,
+        )
+    }
+
+    @Test
+    fun testConnectionAndProbeGracefullyHandlesMissingColabDownloader() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/system_stats" -> MockResponse().setResponseCode(200).setBody(
+                    """{"system":{"os":"nt","comfyui_version":"0.3.18"},"devices":[]}""",
+                )
+                "/api/models/checkpoints" -> MockResponse().setResponseCode(404)
+                "/api/models" -> MockResponse().setResponseCode(200).setBody("""["checkpoints","loras"]""")
+                "/api/object_info/KSampler" -> MockResponse().setResponseCode(200).setBody("""{"KSampler":{}}""")
+                "/api/userdata?dir=workflows" -> MockResponse().setResponseCode(404)
+                "/colab_downloader/dirs" -> MockResponse().setResponseCode(404)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val probe = client.testConnectionAndProbe(testServer(), null).getOrThrow()
+        assertTrue(probe.capabilities.supportsModelsEndpoint)
+        assertTrue(probe.capabilities.supportsObjectInfo)
+        assertFalse(probe.capabilities.supportsUserdata)
+        assertFalse(probe.capabilities.supportsColabDownloader)
+        assertTrue(probe.capabilities.colabDownloadDirs.isEmpty())
+    }
+
+    @Test
+    fun fetchResourcesFallsBackToObjectInfoAndReadsLiveClipTypes() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/models/diffusion_models" -> MockResponse().setResponseCode(404)
+                "/api/object_info/UNETLoader" -> MockResponse().setResponseCode(200).setBody(
+                    """{"UNETLoader":{"input":{"required":{"unet_name":[["z_image_turbo.safetensors","flux_krea.safetensors"]]}}}}""",
+                )
+                "/api/models/checkpoints" -> MockResponse().setResponseCode(200).setBody(
+                    """["anime_sdxl.safetensors"]""",
+                )
+                "/api/models/text_encoders" -> MockResponse().setResponseCode(404)
+                "/api/models/clip" -> MockResponse().setResponseCode(404)
+                "/api/models/vae" -> MockResponse().setResponseCode(200).setBody("""["ae.safetensors"]""")
+                "/api/models/loras" -> MockResponse().setResponseCode(200).setBody("""["style_v1.safetensors"]""")
+                "/api/object_info/KSampler" -> MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "KSampler": {
+                        "input": {
+                          "required": {
+                            "sampler_name": [["euler", "res_multistep", "dpmpp_2m"]],
+                            "scheduler": [["normal", "simple", "karras"]]
+                          }
+                        }
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                "/api/object_info/CLIPLoader" -> MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "CLIPLoader": {
+                        "input": {
+                          "required": {
+                            "clip_name": [["qwen_3_4b.safetensors", "t5xxl.safetensors"]],
+                            "type": [["stable_diffusion", "sd3", "flux", "lumina2"]]
+                          }
+                        }
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+
+        val resources = client.fetchResources(testServer(), null).getOrThrow()
+        assertEquals(listOf("z_image_turbo.safetensors", "flux_krea.safetensors"), resources.diffusionModels)
+        assertEquals(listOf("anime_sdxl.safetensors"), resources.checkpoints)
+        assertEquals(listOf("qwen_3_4b.safetensors", "t5xxl.safetensors"), resources.textEncoders)
+        assertEquals(listOf("qwen_3_4b.safetensors", "t5xxl.safetensors"), resources.clips)
+        assertEquals(listOf("ae.safetensors"), resources.vaes)
+        assertEquals(listOf("style_v1.safetensors"), resources.loras)
+        assertEquals(listOf("euler", "res_multistep", "dpmpp_2m"), resources.samplers)
+        assertEquals(listOf("normal", "simple", "karras"), resources.schedulers)
+        assertEquals(listOf("stable_diffusion", "sd3", "flux", "lumina2"), resources.clipTypes)
+    }
+
+    @Test
+    fun submitPromptMapsHttp400NodeErrorsToChineseAppError() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(400).setBody(
+                """
+                {
+                  "error": {
+                    "type": "prompt_outputs_failed_validation",
+                    "message": "Prompt outputs failed validation"
+                  },
+                  "node_errors": {
+                    "1": {
+                      "class_type": "UNETLoader",
+                      "errors": [
+                        {
+                          "message": "Value not in list",
+                          "details": "unet_name: 'missing.safetensors' not in []",
+                          "extra_info": {"input_name": "unet_name"}
+                        }
+                      ]
+                    }
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val result = client.submitPrompt(
+            server = testServer(),
+            secret = null,
+            promptJson = """{"1":{"class_type":"UNETLoader","inputs":{"unet_name":"missing.safetensors"}}}""",
+            clientId = "client-abc",
+        )
+        assertTrue(result.isFailure)
+        val err = result.exceptionOrNull()
+        assertTrue("Expected ComfyNodeErrors400, got $err", err is AppError.ComfyNodeErrors400)
+        val nodeErr = err as AppError.ComfyNodeErrors400
+        assertTrue(nodeErr.userMessage.contains("工作流校验失败"))
+        assertTrue(nodeErr.userMessage.contains("UNETLoader"))
+        assertTrue(nodeErr.userMessage.contains("missing.safetensors"))
+        assertEquals(1, nodeErr.nodeErrors.size)
+    }
+
+    @Test
+    fun mapsHttp401403And502ToFriendlyChineseAppErrors() = runTest {
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"detail":"Invalid token"}"""))
+        val err401 = client.fetchSystemStats(testServer(), null).exceptionOrNull()
+        assertTrue(err401 is AppError.Unauthorized401)
+        assertTrue((err401 as AppError).userMessage.contains("401"))
+
+        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"message":"Access denied"}"""))
+        val err403 = client.fetchSystemStats(testServer(), null).exceptionOrNull()
+        assertTrue(err403 is AppError.Forbidden403)
+        assertTrue((err403 as AppError).userMessage.contains("403"))
+
+        server.enqueue(MockResponse().setResponseCode(502).setBody("<html><body>502 Bad Gateway</body></html>"))
+        val err502 = client.fetchSystemStats(testServer(), null).exceptionOrNull()
+        assertTrue(err502 is AppError.BadGateway502)
+        assertTrue((err502 as AppError).userMessage.contains("502"))
+    }
+
+    @Test
+    fun fetchHistoryExtractsOutputImagesAndViewDownloadsBytes() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "pid-999": {
+                    "outputs": {
+                      "9": {
+                        "images": [
+                          {"filename": "AtelierP_00001_.png", "subfolder": "daily", "type": "output"},
+                          {"filename": "AtelierP_00002_.png", "subfolder": "", "type": "output"}
+                        ]
+                      }
+                    },
+                    "status": {"status_str": "success", "completed": true}
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val images = client.fetchHistoryImages(testServer(), null, "pid-999").getOrThrow()
+        assertEquals(2, images.size)
+        assertEquals(ComfyOutputImageRef("AtelierP_00001_.png", "daily", "output"), images[0])
+        assertEquals(ComfyOutputImageRef("AtelierP_00002_.png", "", "output"), images[1])
+
+        // Check idempotent sourceRef formatting
+        assertEquals(
+            "comfyui://pid-999/daily/AtelierP_00001_.png",
+            GenerationWorker.buildComfySourceRef("pid-999", images[0]),
+        )
+        assertEquals(
+            "comfyui://pid-999/AtelierP_00002_.png",
+            GenerationWorker.buildComfySourceRef("pid-999", images[1]),
+        )
+
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "image/png")
+                .setBody(okio.Buffer().write(pngBytes)),
+        )
+        val downloaded = client.downloadImageBytes(testServer(), null, images[0]).getOrThrow()
+        assertArrayEquals(pngBytes, downloaded)
+        server.takeRequest() // consume history request
+        val viewReq = server.takeRequest()
+        assertEquals("/api/view", viewReq.requestUrl?.encodedPath)
+        assertEquals("AtelierP_00001_.png", viewReq.requestUrl?.queryParameter("filename"))
+        assertEquals("daily", viewReq.requestUrl?.queryParameter("subfolder"))
+        assertEquals("output", viewReq.requestUrl?.queryParameter("type"))
+    }
+
+    @Test
+    fun uploadWorkflowToUserdataEncodesWorkflowsPathAndOverwriteQuery() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+
+        val workflowJson = """{"1":{"class_type":"SaveImage","inputs":{}}}"""
+        val res = client.uploadWorkflowToUserdata(
+            server = testServer(),
+            secret = null,
+            filename = "My Flux Workflow",
+            contentJson = workflowJson,
+        )
+        assertTrue(res.isSuccess)
+
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals(
+            "/api/userdata/workflows%2FMy%20Flux%20Workflow.json?overwrite=true",
+            req.path,
+        )
+        assertTrue(req.getHeader("Content-Type")?.startsWith("application/json") == true)
+        assertEquals(workflowJson, req.body.readUtf8())
+    }
+
+    @Test
+    fun colabDownloaderSubmitAndListTasksParseGracefully() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"task_id":"dl-42","status":"downloading","progress":50,"dir":"loras","filename":"style.safetensors"}""",
+            ),
+        )
+        val submitted = client.submitRemoteDownload(
+            server = testServer(),
+            secret = null,
+            url = "$baseUrl/files/style.safetensors",
+            targetDir = "loras",
+            filename = "style.safetensors",
+        ).getOrThrow()
+        assertEquals("dl-42", submitted.id)
+        assertEquals("loras", submitted.targetDir)
+        assertEquals(0.5f, submitted.progress, 0.001f)
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"tasks":[{"id":"dl-42","url":"$baseUrl/files/style.safetensors","target_dir":"loras","filename":"style.safetensors","status":"completed","progress":100}]}""",
+            ),
+        )
+        val tasks = client.listRemoteDownloadTasks(testServer(), null).getOrThrow()
+        assertEquals(1, tasks.size)
+        assertEquals("completed", tasks[0].status)
+        assertEquals(1.0f, tasks[0].progress, 0.001f)
+    }
+
+    @Test
+    fun webSocketUrlConversionAndEventParsingWorkCorrectly() {
+        assertEquals(
+            "ws://127.0.0.1:8188/ws?clientId=cid-1",
+            AtelierHttpClientFactory.buildWebSocketUrl("http://127.0.0.1:8188/", "cid-1"),
+        )
+        assertEquals(
+            "wss://127.0.0.1:8443/sub/ws?clientId=cid%202",
+            AtelierHttpClientFactory.buildWebSocketUrl("https://127.0.0.1:8443/sub/", "cid 2"),
+        )
+
+        val wsClient = ComfyWebSocketClient(AtelierHttpClientFactory.createBaseClient())
+        val progress = wsClient.parseWsMessage(
+            """{"type":"progress","data":{"prompt_id":"p1","node":"5","value":7,"max":20}}""",
+        ) as ComfyWsEvent.Progress
+        assertEquals("p1", progress.promptId)
+        assertEquals("5", progress.nodeId)
+        assertEquals(7, progress.value)
+        assertEquals(20, progress.max)
+
+        val execEnd = wsClient.parseWsMessage(
+            """{"type":"executing","data":{"prompt_id":"p1","node":null}}""",
+        ) as ComfyWsEvent.Executing
+        assertEquals("p1", execEnd.promptId)
+        assertNull(execEnd.nodeId)
+
+        val execErr = wsClient.parseWsMessage(
+            """{"type":"execution_error","data":{"prompt_id":"p1","node_id":"5","node_type":"KSampler","exception_message":"OOM"}}""",
+        ) as ComfyWsEvent.ExecutionError
+        assertEquals("KSampler", execErr.nodeType)
+        assertEquals("OOM", execErr.exceptionMessage)
+    }
+
+    @Test
+    fun uploadImageQueuePromptSuccessInterruptAndFreeVramWork() = runTest {
+        // 1. POST /api/upload/image (multipart)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"name":"ref_01.png","subfolder":"inputs","type":"input"}""",
+            ),
+        )
+        val uploadRes = client.uploadImage(
+            server = testServer(),
+            secret = null,
+            imageBytes = byteArrayOf(1, 2, 3, 4),
+            filename = "ref_01.png",
+            overwrite = true,
+        ).getOrThrow()
+        assertEquals("ref_01.png", uploadRes.name)
+        assertEquals("inputs", uploadRes.subfolder)
+        val uploadReq = server.takeRequest()
+        assertEquals("/api/upload/image", uploadReq.path)
+        assertTrue(uploadReq.getHeader("Content-Type")?.startsWith("multipart/form-data") == true)
+        val uploadBody = uploadReq.body.readUtf8()
+        assertTrue(uploadBody.contains("name=\"image\"; filename=\"ref_01.png\""))
+        assertTrue(uploadBody.contains("name=\"type\""))
+        assertTrue(uploadBody.contains("input"))
+        assertTrue(uploadBody.contains("name=\"overwrite\""))
+        assertTrue(uploadBody.contains("true"))
+
+        // 2. GET /api/queue
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"queue_running":[[0,"run-1",{},{}]],"queue_pending":[[1,"pend-1",{},{}],[2,"pend-2",{},{}]]}""",
+            ),
+        )
+        val queue = client.fetchQueueStatus(testServer(), null).getOrThrow()
+        assertEquals(1, queue.runningCount)
+        assertEquals(2, queue.pendingCount)
+        assertEquals(listOf("run-1"), queue.runningPromptIds)
+        assertEquals(listOf("pend-1", "pend-2"), queue.pendingPromptIds)
+        server.takeRequest()
+
+        // 3. POST /api/prompt success
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("""{"prompt_id":"job-77","number":3}"""),
+        )
+        val submitted = client.submitPrompt(
+            server = testServer(),
+            secret = null,
+            promptJson = """{"1":{"class_type":"SaveImage","inputs":{}}}""",
+            clientId = "cid-77",
+        ).getOrThrow()
+        assertEquals("job-77", submitted.promptId)
+        assertEquals(3, submitted.number)
+        val submitReq = server.takeRequest()
+        val submitBody = submitReq.body.readUtf8()
+        assertTrue(submitBody.contains("\"client_id\":\"cid-77\""))
+        assertTrue(submitBody.contains("\"prompt\":"))
+
+        // 4. POST /api/interrupt & POST /api/free
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        assertTrue(client.interrupt(testServer(), null).isSuccess)
+        assertEquals("/api/interrupt", server.takeRequest().path)
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        assertTrue(client.freeVram(testServer(), null, unloadModels = true, freeMemory = true).isSuccess)
+        val freeReq = server.takeRequest()
+        assertEquals("/api/free", freeReq.path)
+        val freeBody = freeReq.body.readUtf8()
+        assertTrue(freeBody.contains("\"unload_models\":true"))
+        assertTrue(freeBody.contains("\"free_memory\":true"))
+    }
+}
