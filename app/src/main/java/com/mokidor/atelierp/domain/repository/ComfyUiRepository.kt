@@ -49,6 +49,21 @@ interface ComfyUiRepository {
 
     suspend fun interrupt(server: ComfyServerConfig): Result<Unit>
 
+    suspend fun interruptPrompt(
+        server: ComfyServerConfig,
+        promptId: String? = null,
+    ): Result<Unit> = interrupt(server)
+
+    suspend fun deleteQueuedPrompt(
+        server: ComfyServerConfig,
+        promptId: String,
+    ): Result<Unit> = Result.success(Unit)
+
+    suspend fun isHistoryCompletedSuccessfully(
+        server: ComfyServerConfig,
+        promptId: String,
+    ): Result<Boolean> = Result.success(false)
+
     suspend fun freeVram(
         server: ComfyServerConfig,
         unloadModels: Boolean = true,

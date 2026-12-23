@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.mokidor.atelierp.data.update.AppUpdatePreferencesStore
+import com.mokidor.atelierp.data.update.AppUpdateRepositoryImpl
 import com.mokidor.atelierp.domain.model.AppUpdateCheckResult
 import com.mokidor.atelierp.domain.model.AppUpdateDownloadState
 import com.mokidor.atelierp.domain.model.AppUpdateSettings
@@ -13,12 +14,15 @@ import com.mokidor.atelierp.domain.repository.AppUpdateRepository
 import com.mokidor.atelierp.domain.update.AppUpdateVersionComparator
 import com.mokidor.atelierp.domain.update.UpdateUrlRouter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class AppUpdateUiState(
     val currentVersion: String = "",
@@ -36,6 +40,7 @@ class AppUpdateViewModel(
     private val updateRepository: AppUpdateRepository,
     private val preferencesStore: AppUpdatePreferencesStore,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -52,7 +57,12 @@ class AppUpdateViewModel(
     private var downloadJob: Job? = null
 
     init {
-        refreshProxyStatus()
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                (updateRepository as? AppUpdateRepositoryImpl)?.cleanupStaleApks()
+            }
+            refreshProxyStatusInternal()
+        }
         viewModelScope.launch {
             preferencesStore.settings.collect { settings ->
                 _uiState.update { it.copy(settings = settings) }
@@ -61,7 +71,15 @@ class AppUpdateViewModel(
     }
 
     fun refreshProxyStatus() {
-        val detection = runCatching { updateRepository.inspectProxyStatus() }.getOrNull()
+        viewModelScope.launch(ioDispatcher) {
+            refreshProxyStatusInternal()
+        }
+    }
+
+    private suspend fun refreshProxyStatusInternal() {
+        val detection = withContext(ioDispatcher) {
+            runCatching { updateRepository.inspectProxyStatus() }.getOrNull()
+        }
         if (detection != null) {
             _uiState.update {
                 it.copy(
@@ -91,7 +109,7 @@ class AppUpdateViewModel(
                 return@launch
             }
 
-            refreshProxyStatus()
+            refreshProxyStatusInternal()
             _uiState.update { it.copy(isChecking = true) }
             val result = runCatching { updateRepository.checkForUpdate(forceManual = false) }
                 .getOrElse { Result.failure(it) }
@@ -125,9 +143,9 @@ class AppUpdateViewModel(
     fun checkManually() {
         if (_uiState.value.isChecking) return
         checkJob?.cancel()
-        refreshProxyStatus()
 
         checkJob = viewModelScope.launch {
+            refreshProxyStatusInternal()
             _uiState.update { it.copy(isChecking = true, statusMessage = null) }
             val result = runCatching { updateRepository.checkForUpdate(forceManual = true) }
                 .getOrElse { Result.failure(it) }

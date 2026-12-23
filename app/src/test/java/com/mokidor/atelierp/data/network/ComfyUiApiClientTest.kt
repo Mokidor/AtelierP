@@ -756,4 +756,107 @@ class ComfyUiApiClientTest {
         assertEquals("DELETE", reqDelete.method)
         assertEquals("/api/userdata/workflows%2Fsource_101_neon.json", reqDelete.path)
     }
+
+    @Test
+    fun invalidHeaderCharsThrowRedactedErrorWithoutLeakingSecretValue() = runTest {
+        val secretWithZeroWidthSpace = "super_secret_token_\u200B_xyz123"
+        val resApiKey = client.fetchSystemStats(
+            testServer(AuthType.X_API_KEY),
+            ServerSecret(token = secretWithZeroWidthSpace),
+        )
+        assertTrue(resApiKey.isFailure)
+        val errApiKey = resApiKey.exceptionOrNull() as? AppError.Unknown
+        assertTrue("Expected AppError.Unknown, got ${resApiKey.exceptionOrNull()}", errApiKey != null)
+        assertFalse(
+            "Error message MUST NOT leak secret token: ${errApiKey?.userMessage}",
+            errApiKey!!.userMessage.contains("super_secret_token") || errApiKey.userMessage.contains("xyz123"),
+        )
+        assertTrue(errApiKey.userMessage.contains("X-API-Key"))
+
+        val customSecret = "private_custom_key_全角_999"
+        val resCustom = client.fetchSystemStats(
+            testServer(AuthType.CUSTOM_HEADER, customHeaderName = "X-Proxy-Auth"),
+            ServerSecret(headerValue = customSecret),
+        )
+        assertTrue(resCustom.isFailure)
+        val errCustom = resCustom.exceptionOrNull() as? AppError.Unknown
+        assertTrue(errCustom != null)
+        assertFalse(errCustom!!.userMessage.contains("private_custom_key"))
+        assertFalse(errCustom.userMessage.contains("999"))
+    }
+
+    @Test
+    fun targetedCancelQueueDeleteInterruptGifsHistoryPercentScaleAndLate401Work() = runTest {
+        // 1. POST /api/queue {"delete":["pid-pend-1"]}
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        assertTrue(client.deleteQueuedPrompt(testServer(), null, "pid-pend-1").isSuccess)
+        val delReq = server.takeRequest()
+        assertEquals("POST", delReq.method)
+        assertEquals("/api/queue", delReq.path)
+        assertEquals("""{"delete":["pid-pend-1"]}""", delReq.body.readUtf8())
+
+        // 2. POST /api/interrupt {"prompt_id":"pid-run-1"}
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        assertTrue(client.interrupt(testServer(), null, promptId = "pid-run-1").isSuccess)
+        val intReq = server.takeRequest()
+        assertEquals("POST", intReq.method)
+        assertEquals("/api/interrupt", intReq.path)
+        assertEquals("""{"prompt_id":"pid-run-1"}""", intReq.body.readUtf8())
+
+        // 3. History parses outputs[*].gifs[*] alongside images[*]
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "pid-vhs": {
+                    "outputs": {
+                      "12": {
+                        "gifs": [
+                          {"filename": "AnimateDiff_00001.webp", "subfolder": "video", "type": "output"}
+                        ]
+                      }
+                    },
+                    "status": {"status_str": "success", "completed": true}
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+        val gifs = client.fetchHistoryImages(testServer(), null, "pid-vhs").getOrThrow()
+        assertEquals(1, gifs.size)
+        assertEquals(ComfyOutputImageRef("AnimateDiff_00001.webp", "video", "output"), gifs[0])
+        server.takeRequest()
+
+        // 4. Non-image workflow with status_str == "success" is detected as completed successfully
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"pid-audio":{"outputs":{},"status":{"status_str":"success","completed":true}}}""",
+            ),
+        )
+        assertTrue(client.isHistoryCompletedSuccessfully(testServer(), null, "pid-audio").getOrThrow())
+        server.takeRequest()
+
+        // 5. Explicit percent: 1 parses as 0.01f (1%), NOT 1.0f (100%)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"tasks":[{"id":"p1","subdir":"loras","url":"https://weights.example/a.safetensors","filename":"a.safetensors","status":"downloading","percent":1}]}""",
+            ),
+        )
+        val pctTasks = client.listRemoteDownloadTasks(testServer(), null).getOrThrow()
+        assertEquals(1, pctTasks.size)
+        assertEquals(0.01f, pctTasks[0].progress, 0.0001f)
+        server.takeRequest()
+
+        // 6. fetchResources surfaces 401 even when earlier endpoints return 404
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/api/models/embeddings" -> MockResponse().setResponseCode(401).setBody("""{"detail":"Token expired"}""")
+                "/api/models/checkpoints" -> MockResponse().setResponseCode(200).setBody("""["sdxl.safetensors"]""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val authRes = client.fetchResources(testServer(), null)
+        assertTrue(authRes.isFailure)
+        assertTrue("Expected Unauthorized401, got ${authRes.exceptionOrNull()}", authRes.exceptionOrNull() is AppError.Unauthorized401)
+    }
 }

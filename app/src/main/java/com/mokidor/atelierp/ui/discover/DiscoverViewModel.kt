@@ -62,6 +62,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -137,7 +138,7 @@ data class DiscoverUiState(
     val workflowTypeFilter: WorkflowTypeFilter = WorkflowTypeFilter.ALL,
     val query: String = "",
     val contentFilters: DiscoveryContentFilters = DiscoveryContentFilters(),
-    val hideNsfw: Boolean = false,
+    val hideNsfw: Boolean = true,
     val blurNsfw: Boolean = true,
     val images: List<DiscoveryImageItem> = emptyList(),
     val models: List<DiscoveryModelItem> = emptyList(),
@@ -201,6 +202,7 @@ data class DiscoverUiState(
             val keyword = (syntax as? ImageSearchSyntax.Keyword)?.keyword.orEmpty()
             val genreId = selectedGenreId.takeIf { it != ImageGenreCategories.ALL_ID }.orEmpty()
             return images.filter { item ->
+                if (hideNsfw && item.isNsfw) return@filter false
                 val matchesSearchAndGenre = if (keyword.isNotEmpty() || genreId.isNotEmpty()) {
                     DiscoveryContentFilterMatcher.matchesImageSearchAndGenre(item, keyword, genreId)
                 } else {
@@ -216,8 +218,10 @@ data class DiscoverUiState(
 
     val visibleModels: List<DiscoveryModelItem>
         get() {
-            if (!onlyUncollected) return models
+            if (!onlyUncollected && !hideNsfw) return models
             return models.filter { model ->
+                if (hideNsfw && (model.nsfw || model.selectedPreview?.isNsfw == true)) return@filter false
+                if (!onlyUncollected) return@filter true
                 val isWorkflowItem = tab == DiscoveryTab.WORKFLOWS ||
                     model.type.equals("Workflows", ignoreCase = true) ||
                     model.type.equals("ComfyWorkflows", ignoreCase = true)
@@ -379,7 +383,8 @@ class DiscoverViewModel(
     private val _uiState = MutableStateFlow(DiscoverUiState())
     val uiState: StateFlow<DiscoverUiState> = _uiState.asStateFlow()
 
-    private val localHideNsfw = MutableStateFlow(false)
+    private val localHideNsfw = MutableStateFlow(true)
+    private var hasResolvedHideNsfw: Boolean = (discoveryFilterStore == null)
     private val seenIds = HashSet<Long>()
     private var fetchJob: Job? = null
     private var searchDebounceJob: Job? = null
@@ -393,6 +398,26 @@ class DiscoverViewModel(
         observeActiveComfyServer()
         observeCollectedPromptIndex()
         observeSyncNotices()
+        observeStorageWarnings()
+    }
+
+    private fun observeStorageWarnings() {
+        viewModelScope.launch {
+            promptRepository.storageWarnings.collect { warning ->
+                val msg = warning.trim()
+                if (msg.isNotEmpty()) {
+                    _uiState.update { state ->
+                        val existing = state.actionMessage?.trim().orEmpty()
+                        val combined = when {
+                            existing.isEmpty() -> msg
+                            existing.contains(msg) -> existing
+                            else -> "$existing（$msg）"
+                        }
+                        state.copy(actionMessage = combined)
+                    }
+                }
+            }
+        }
     }
 
     private fun observeCollectedPromptIndex() {
@@ -428,23 +453,25 @@ class DiscoverViewModel(
     private fun observeContentFilters() {
         val store = discoveryFilterStore ?: return
         viewModelScope.launch {
-            store.filters.collect { persisted ->
-                val prev = _uiState.value.contentFilters
-                if (persisted == prev) return@collect
-                val upstreamFiltersChanged = persisted.mediaFilter != prev.mediaFilter ||
-                    persisted.onlyWithWorkflow != prev.onlyWithWorkflow ||
-                    persisted.onlyWithPrompt != prev.onlyWithPrompt ||
-                    persisted.onlyWithLora != prev.onlyWithLora
-                _uiState.update { it.copy(contentFilters = persisted) }
-                if (upstreamFiltersChanged && _uiState.value.activeSite != null) {
-                    resetAndLoadFirstPage()
+            store.filters
+                .catch { emit(DiscoveryContentFilters()) }
+                .collect { persisted ->
+                    val prev = _uiState.value.contentFilters
+                    if (persisted == prev) return@collect
+                    val upstreamFiltersChanged = persisted.mediaFilter != prev.mediaFilter ||
+                        persisted.onlyWithWorkflow != prev.onlyWithWorkflow ||
+                        persisted.onlyWithPrompt != prev.onlyWithPrompt ||
+                        persisted.onlyWithLora != prev.onlyWithLora
+                    _uiState.update { it.copy(contentFilters = persisted) }
+                    if (upstreamFiltersChanged && hasResolvedHideNsfw && _uiState.value.activeSite != null) {
+                        resetAndLoadFirstPage()
+                    }
                 }
-            }
         }
     }
 
     private fun observeSitesAndSafeMode() {
-        val hideNsfwFlow = discoveryFilterStore?.hideNsfw ?: localHideNsfw
+        val hideNsfwFlow = discoveryFilterStore?.hideNsfw?.catch { emit(true) } ?: localHideNsfw
         viewModelScope.launch {
             combine(
                 discoverySiteRepository.observeSites(),
@@ -453,6 +480,9 @@ class DiscoverViewModel(
             ) { allSites, rawActiveSite, hideNsfw ->
                 Triple(allSites, rawActiveSite, hideNsfw)
             }.collect { (allSites, rawActiveSite, hideNsfw) ->
+                val isFirstResolution = !hasResolvedHideNsfw
+                hasResolvedHideNsfw = true
+
                 val visibleSites = if (hideNsfw) {
                     allSites.filterNot { NsfwContentDetector.isSiteHiddenBySafeMode(it, true) }
                 } else {
@@ -480,7 +510,8 @@ class DiscoverViewModel(
                 val blurChanged = prevSite != null && resolvedActive != null &&
                     prevSite.id == resolvedActive.id && prevSite.blurNsfw != resolvedActive.blurNsfw
 
-                val shouldReload = resolvedActive != null && (siteSwitched || configChanged || hideNsfwChanged)
+                val shouldReload = resolvedActive != null &&
+                    (isFirstResolution || siteSwitched || configChanged || hideNsfwChanged)
                 val shouldReloadCatalog = resolvedActive != null && (siteSwitched || configChanged)
 
                 _uiState.update { current ->
@@ -500,8 +531,16 @@ class DiscoverViewModel(
                             blurChanged -> resolvedActive.blurNsfw
                             else -> current.blurNsfw
                         },
-                        images = if (resolvedActive == null) emptyList() else current.images,
-                        models = if (resolvedActive == null) emptyList() else current.models,
+                        images = when {
+                            resolvedActive == null -> emptyList()
+                            hideNsfw -> current.images.filterNot { it.isNsfw }
+                            else -> current.images
+                        },
+                        models = when {
+                            resolvedActive == null -> emptyList()
+                            hideNsfw -> current.models.filterNot { it.nsfw || it.selectedPreview?.isNsfw == true }
+                            else -> current.models
+                        },
                         nextCursor = if (resolvedActive == null) null else current.nextCursor,
                         nextPageUrl = if (resolvedActive == null) null else current.nextPageUrl,
                         totalScannedCount = if (resolvedActive == null) 0 else current.totalScannedCount,
@@ -888,6 +927,7 @@ class DiscoverViewModel(
     }
 
     fun openImageDetail(item: DiscoveryImageItem) {
+        if (_uiState.value.hideNsfw && item.isNsfw) return
         _uiState.update { it.copy(selectedImage = item) }
     }
 
@@ -896,6 +936,7 @@ class DiscoverViewModel(
     }
 
     fun openModelDetail(item: DiscoveryModelItem) {
+        if (_uiState.value.hideNsfw && (item.nsfw || item.selectedPreview?.isNsfw == true)) return
         _uiState.update { it.copy(selectedModel = item) }
     }
 
@@ -921,6 +962,7 @@ class DiscoverViewModel(
     }
 
     private fun resetAndLoadFirstPage() {
+        if (!hasResolvedHideNsfw) return
         val state = _uiState.value
         val site = state.activeSite ?: return
 
@@ -1011,6 +1053,7 @@ class DiscoverViewModel(
     }
 
     fun loadMore() {
+        if (!hasResolvedHideNsfw) return
         val state = _uiState.value
         val site = state.activeSite ?: return
         if (state.isLoading || state.isLoadingMore || !state.hasMore) return

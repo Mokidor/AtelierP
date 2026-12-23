@@ -433,7 +433,8 @@ object MetaResourceExtractor {
         val mergedVersionId = existing.modelVersionId?.takeIf { it.isNotBlank() }
             ?: incoming.modelVersionId?.takeIf { it.isNotBlank() }
         val mergedHash = chooseBetterHash(existing.hash, incoming.hash)
-        val (mergedDownloadUrl, mergedResolutionTier) = chooseBetterDownloadUrlAndTier(existing, incoming)
+        val (mergedDownloadUrl, mergedResolutionTier, mergedUntrustedEmbeddedUrl) =
+            chooseBetterDownloadUrlAndTier(existing, incoming)
         val mergedSubdir = when {
             isDiffusion -> "diffusion_models"
             mergedType.isNotBlank() -> ModelDirMapper.defaultDirForModelType(mergedType)
@@ -450,26 +451,27 @@ object MetaResourceExtractor {
             downloadUrl = mergedDownloadUrl,
             suggestedSubdir = mergedSubdir,
             resolutionTier = mergedResolutionTier,
+            isUntrustedEmbeddedUrl = mergedUntrustedEmbeddedUrl,
         )
     }
 
     private fun chooseBetterDownloadUrlAndTier(
         existing: PromptResource,
         incoming: PromptResource,
-    ): Pair<String?, Int?> {
+    ): Triple<String?, Int?, Boolean> {
         val eUrl = existing.downloadUrl?.trim()?.takeIf { it.isNotEmpty() }
         val iUrl = incoming.downloadUrl?.trim()?.takeIf { it.isNotEmpty() }
         return when {
-            eUrl == null && iUrl == null -> null to (existing.resolutionTier ?: incoming.resolutionTier)
-            eUrl != null && iUrl == null -> eUrl to existing.resolutionTier
-            eUrl == null && iUrl != null -> iUrl to incoming.resolutionTier
+            eUrl == null && iUrl == null -> Triple(null, existing.resolutionTier ?: incoming.resolutionTier, false)
+            eUrl != null && iUrl == null -> Triple(eUrl, existing.resolutionTier, existing.isUntrustedEmbeddedUrl)
+            eUrl == null && iUrl != null -> Triple(iUrl, incoming.resolutionTier, incoming.isUntrustedEmbeddedUrl)
             else -> {
                 val eTier = existing.resolutionTier
                 val iTier = incoming.resolutionTier
                 if (iTier != null && (eTier == null || iTier < eTier)) {
-                    iUrl to iTier
+                    Triple(iUrl, iTier, incoming.isUntrustedEmbeddedUrl)
                 } else {
-                    eUrl to eTier
+                    Triple(eUrl, eTier, existing.isUntrustedEmbeddedUrl)
                 }
             }
         }

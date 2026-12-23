@@ -81,7 +81,11 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -109,15 +113,70 @@ import com.mokidor.atelierp.ui.theme.AtelierPMonoTextStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 
+@Serializable
 private data class EditableLoraRow(
     val uid: String = UUID.randomUUID().toString(),
     val name: String = "",
     val strengthModelText: String = "1.0",
     val strengthClipText: String = "1.0",
+)
+
+private val editorSaveableJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
+
+private val StringStateListSaver: Saver<SnapshotStateList<String>, Any> = listSaver(
+    save = { it.toList() },
+    restore = { restored ->
+        mutableStateListOf<String>().apply { addAll(restored) }
+    },
+)
+
+private val EditableLoraRowListSaver: Saver<SnapshotStateList<EditableLoraRow>, String> = Saver(
+    save = { list ->
+        runCatching {
+            editorSaveableJson.encodeToString(
+                ListSerializer(EditableLoraRow.serializer()),
+                list.toList(),
+            )
+        }.getOrDefault("[]")
+    },
+    restore = { rawJson ->
+        val decoded = runCatching {
+            editorSaveableJson.decodeFromString(
+                ListSerializer(EditableLoraRow.serializer()),
+                rawJson,
+            )
+        }.getOrDefault(emptyList())
+        mutableStateListOf<EditableLoraRow>().apply { addAll(decoded) }
+    },
+)
+
+private val PromptResourceListSaver: Saver<List<PromptResource>, String> = Saver(
+    save = { list ->
+        runCatching {
+            editorSaveableJson.encodeToString(
+                ListSerializer(PromptResource.serializer()),
+                list,
+            )
+        }.getOrDefault("[]")
+    },
+    restore = { rawJson ->
+        runCatching {
+            editorSaveableJson.decodeFromString(
+                ListSerializer(PromptResource.serializer()),
+                rawJson,
+            )
+        }.getOrDefault(emptyList())
+    },
 )
 
 private data class SizePreset(
@@ -172,7 +231,8 @@ fun PromptEditorScreen(
     val libraryUiState by viewModel.uiState.collectAsStateWithLifecycle()
 
     val isEditMode = !promptId.isNullOrBlank()
-    var isInitialized by remember(promptId) { mutableStateOf(!isEditMode) }
+    var isInitialized by rememberSaveable(promptId) { mutableStateOf(!isEditMode) }
+    var hasScannedPrefill by rememberSaveable(promptId) { mutableStateOf(false) }
     var existingEntry by remember(promptId) { mutableStateOf<PromptEntry?>(null) }
 
     // Observe live existing images when in Edit mode
@@ -184,18 +244,18 @@ fun PromptEditorScreen(
         }
     }.collectAsStateWithLifecycle(initialValue = null)
 
-    // Editable form state
-    var title by remember { mutableStateOf(prefill?.title.orEmpty()) }
-    var positivePrompt by remember { mutableStateOf(prefill?.positivePrompt.orEmpty()) }
-    var negativePrompt by remember { mutableStateOf(prefill?.negativePrompt.orEmpty()) }
-    val tags = remember {
+    // Editable form state — persisted across rotation / fold / theme switches via rememberSaveable
+    var title by rememberSaveable(promptId) { mutableStateOf(prefill?.title.orEmpty()) }
+    var positivePrompt by rememberSaveable(promptId) { mutableStateOf(prefill?.positivePrompt.orEmpty()) }
+    var negativePrompt by rememberSaveable(promptId) { mutableStateOf(prefill?.negativePrompt.orEmpty()) }
+    val tags = rememberSaveable(promptId, saver = StringStateListSaver) {
         mutableStateListOf<String>().apply {
             addAll(LibraryViewModel.normalizeTags(prefill?.tags.orEmpty()))
         }
     }
-    var tagInput by remember { mutableStateOf("") }
-    var baseModel by remember { mutableStateOf(prefill?.baseModel.orEmpty()) }
-    val loraRows = remember {
+    var tagInput by rememberSaveable(promptId) { mutableStateOf("") }
+    var baseModel by rememberSaveable(promptId) { mutableStateOf(prefill?.baseModel.orEmpty()) }
+    val loraRows = rememberSaveable(promptId, saver = EditableLoraRowListSaver) {
         mutableStateListOf<EditableLoraRow>().apply {
             prefill?.loras.orEmpty().forEach { lora ->
                 add(
@@ -208,21 +268,23 @@ fun PromptEditorScreen(
             }
         }
     }
-    var seed by remember { mutableStateOf(prefill?.seed.orEmpty()) }
-    var stepsText by remember { mutableStateOf(prefill?.steps?.toString().orEmpty()) }
-    var cfgText by remember { mutableStateOf(prefill?.cfg?.let(::formatCleanNumber).orEmpty()) }
-    var sampler by remember { mutableStateOf(prefill?.sampler.orEmpty()) }
-    var scheduler by remember { mutableStateOf(prefill?.scheduler.orEmpty()) }
-    var widthText by remember { mutableStateOf(prefill?.width?.toString().orEmpty()) }
-    var heightText by remember { mutableStateOf(prefill?.height?.toString().orEmpty()) }
-    var sourceUrl by remember { mutableStateOf(prefill?.sourceUrl.orEmpty()) }
-    var notes by remember { mutableStateOf(prefill?.notes.orEmpty()) }
-    var workflowApiJson by remember { mutableStateOf(prefill?.workflowApiJson) }
-    var workflowUiJson by remember { mutableStateOf(prefill?.workflowUiJson) }
-    var resources by remember { mutableStateOf(prefill?.resources.orEmpty()) }
-    var isNsfw by remember { mutableStateOf(prefill?.isNsfw ?: false) }
+    var seed by rememberSaveable(promptId) { mutableStateOf(prefill?.seed.orEmpty()) }
+    var stepsText by rememberSaveable(promptId) { mutableStateOf(prefill?.steps?.toString().orEmpty()) }
+    var cfgText by rememberSaveable(promptId) { mutableStateOf(prefill?.cfg?.let(::formatCleanNumber).orEmpty()) }
+    var sampler by rememberSaveable(promptId) { mutableStateOf(prefill?.sampler.orEmpty()) }
+    var scheduler by rememberSaveable(promptId) { mutableStateOf(prefill?.scheduler.orEmpty()) }
+    var widthText by rememberSaveable(promptId) { mutableStateOf(prefill?.width?.toString().orEmpty()) }
+    var heightText by rememberSaveable(promptId) { mutableStateOf(prefill?.height?.toString().orEmpty()) }
+    var sourceUrl by rememberSaveable(promptId) { mutableStateOf(prefill?.sourceUrl.orEmpty()) }
+    var notes by rememberSaveable(promptId) { mutableStateOf(prefill?.notes.orEmpty()) }
+    var workflowApiJson by rememberSaveable(promptId) { mutableStateOf(prefill?.workflowApiJson) }
+    var workflowUiJson by rememberSaveable(promptId) { mutableStateOf(prefill?.workflowUiJson) }
+    var resources by rememberSaveable(promptId, stateSaver = PromptResourceListSaver) {
+        mutableStateOf(prefill?.resources.orEmpty())
+    }
+    var isNsfw by rememberSaveable(promptId) { mutableStateOf(prefill?.isNsfw ?: false) }
 
-    val pendingImageUris = remember {
+    val pendingImageUris = rememberSaveable(promptId, saver = StringStateListSaver) {
         mutableStateListOf<String>().apply {
             addAll(prefill?.pendingImageUris.orEmpty())
         }
@@ -329,51 +391,55 @@ fun PromptEditorScreen(
         }
     }
 
-    // Load existing prompt data in Edit mode
+    // Load existing prompt metadata in Edit mode; only populate editable fields on first load so
+    // unsaved drafts restored via rememberSaveable survive rotation / theme switches intact.
     LaunchedEffect(promptId) {
         if (!promptId.isNullOrBlank()) {
             val loaded = viewModel.loadPrompt(promptId)
             if (loaded != null) {
                 val p = loaded.prompt
                 existingEntry = p
-                title = p.title
-                positivePrompt = p.positivePrompt
-                negativePrompt = p.negativePrompt
-                tags.clear()
-                tags.addAll(LibraryViewModel.normalizeTags(p.tags))
-                baseModel = p.baseModel
-                loraRows.clear()
-                p.loras.forEach { lora ->
-                    loraRows.add(
-                        EditableLoraRow(
-                            name = lora.name,
-                            strengthModelText = formatCleanFloat(lora.strengthModel),
-                            strengthClipText = formatCleanFloat(lora.strengthClip),
-                        ),
-                    )
+                if (!isInitialized) {
+                    title = p.title
+                    positivePrompt = p.positivePrompt
+                    negativePrompt = p.negativePrompt
+                    tags.clear()
+                    tags.addAll(LibraryViewModel.normalizeTags(p.tags))
+                    baseModel = p.baseModel
+                    loraRows.clear()
+                    p.loras.forEach { lora ->
+                        loraRows.add(
+                            EditableLoraRow(
+                                name = lora.name,
+                                strengthModelText = formatCleanFloat(lora.strengthModel),
+                                strengthClipText = formatCleanFloat(lora.strengthClip),
+                            ),
+                        )
+                    }
+                    seed = p.seed
+                    stepsText = p.steps?.toString().orEmpty()
+                    cfgText = p.cfg?.let(::formatCleanNumber).orEmpty()
+                    sampler = p.sampler
+                    scheduler = p.scheduler
+                    widthText = p.width?.toString().orEmpty()
+                    heightText = p.height?.toString().orEmpty()
+                    sourceUrl = p.sourceUrl
+                    notes = p.notes
+                    workflowApiJson = p.workflowApiJson
+                    workflowUiJson = p.workflowUiJson
+                    resources = p.resources
+                    isNsfw = p.isNsfw
                 }
-                seed = p.seed
-                stepsText = p.steps?.toString().orEmpty()
-                cfgText = p.cfg?.let(::formatCleanNumber).orEmpty()
-                sampler = p.sampler
-                scheduler = p.scheduler
-                widthText = p.width?.toString().orEmpty()
-                heightText = p.height?.toString().orEmpty()
-                sourceUrl = p.sourceUrl
-                notes = p.notes
-                workflowApiJson = p.workflowApiJson
-                workflowUiJson = p.workflowUiJson
-                resources = p.resources
-                isNsfw = p.isNsfw
             }
             isInitialized = true
         }
     }
 
-    // Auto-scan prefilled pending images if any
+    // Auto-scan prefilled pending images once on initial create
     LaunchedEffect(prefill) {
         val uris = prefill?.pendingImageUris.orEmpty()
-        if (uris.isNotEmpty() && !isEditMode) {
+        if (uris.isNotEmpty() && !isEditMode && !hasScannedPrefill) {
+            hasScannedPrefill = true
             scanPngMetadataFromUris(uris.map { Uri.parse(it) })
         }
     }
@@ -459,7 +525,7 @@ fun PromptEditorScreen(
             sourceUrl = sourceUrl.trim(),
             notes = notes.trim(),
             coverImageId = existingPromptState?.prompt?.coverImageId ?: base?.coverImageId,
-            createdAt = base?.createdAt ?: 0L,
+            createdAt = base?.createdAt ?: existingPromptState?.prompt?.createdAt ?: 0L,
             updatedAt = System.currentTimeMillis(),
             workflowApiJson = workflowApiJson?.takeIf { it.isNotBlank() },
             workflowUiJson = workflowUiJson?.takeIf { it.isNotBlank() },

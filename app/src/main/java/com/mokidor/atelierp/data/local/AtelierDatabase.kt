@@ -115,7 +115,7 @@ class AtelierTypeConverters {
         DiscoverySiteEntity::class,
         WorkflowTemplateEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 @TypeConverters(AtelierTypeConverters::class)
@@ -146,13 +146,22 @@ abstract class AtelierDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "UPDATE prompts SET canonicalSourceKey = lower(canonicalSourceKey) " +
+                        "WHERE canonicalSourceKey IS NOT NULL AND canonicalSourceKey != lower(canonicalSourceKey)",
+                )
+            }
+        }
+
         fun create(context: Context): AtelierDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 AtelierDatabase::class.java,
                 DATABASE_NAME,
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .fallbackToDestructiveMigrationOnDowngrade()
                 .build()
     }

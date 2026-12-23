@@ -242,22 +242,24 @@ fun StudioScreen(
             }
 
             // Workbench error banner (400 node_errors, 401/403, 502, weak network, validation)
-            if (!state.workbenchError.isNullOrBlank()) {
+            val workbenchError = state.workbenchError?.takeIf { it.isNotBlank() }
+            if (workbenchError != null) {
                 item(key = "workbench_error") {
                     StudioErrorBanner(
                         title = "生成工作台提示",
-                        message = state.workbenchError!!,
+                        message = workbenchError,
                         onDismiss = viewModel::dismissWorkbenchError,
                     )
                 }
             }
 
             // Resource loading error banner
-            if (!state.resourceError.isNullOrBlank()) {
+            val resourceError = state.resourceError?.takeIf { it.isNotBlank() }
+            if (resourceError != null) {
                 item(key = "resource_error") {
                     StudioErrorBanner(
                         title = "服务器模型资源拉取失败",
-                        message = state.resourceError!!,
+                        message = resourceError,
                         actionLabel = "重新拉取",
                         onAction = viewModel::refreshResources,
                         onDismiss = viewModel::dismissResourceError,
@@ -272,7 +274,7 @@ fun StudioScreen(
                         jobState = state.jobState,
                         boundPromptId = state.boundPromptId,
                         isJobActive = state.isJobActive,
-                        hideGeneratedPreview = state.hideNsfw && state.markOutputNsfw,
+                        hideGeneratedPreview = state.hideNsfw && (state.markOutputNsfw || state.boundPromptIsNsfw),
                         successColor = successColor,
                         warningColor = warningColor,
                         onInterrupt = viewModel::interruptActiveJob,
@@ -283,10 +285,15 @@ fun StudioScreen(
             }
 
             // Bound prompt banner
+            val displayBoundPromptTitle = if (state.hideNsfw && state.boundPromptIsNsfw) {
+                "已绑定隐私条目（NSFW 隐藏模式）"
+            } else {
+                state.boundPromptTitle
+            }
             item(key = "bound_prompt_banner") {
                 BoundPromptBanner(
                     promptId = state.boundPromptId,
-                    promptTitle = state.boundPromptTitle,
+                    promptTitle = displayBoundPromptTitle,
                     imageCount = state.boundPromptImages.size,
                     hasOriginalWorkflow = state.hasOriginalPromptWorkflow,
                     matchedLoraCount = state.matchedLoraCount,
@@ -533,14 +540,14 @@ fun StudioScreen(
 
     // Reference image picker from prompt gallery sheet
     if (showPromptImagePickerSheet) {
-        val safeBoundImages = remember(state.boundPromptImages, state.hideNsfw, state.markOutputNsfw) {
+        val safeBoundImages = remember(state.boundPromptImages, state.hideNsfw, state.boundPromptIsNsfw) {
             if (!state.hideNsfw) {
                 state.boundPromptImages
             } else {
                 state.boundPromptImages.filterNot { img ->
                     NsfwContentDetector.isImageHiddenBySafeMode(
                         image = img,
-                        parentPromptIsNsfw = state.markOutputNsfw,
+                        parentPromptIsNsfw = state.boundPromptIsNsfw,
                         hideNsfw = true,
                     )
                 }
@@ -568,8 +575,13 @@ fun StudioScreen(
                 }
             }
         }
+        val pickerBoundTitle = if (state.hideNsfw && state.boundPromptIsNsfw) {
+            "已绑定隐私条目（NSFW 隐藏模式）"
+        } else {
+            state.boundPromptTitle
+        }
         PromptImagePickerSheet(
-            boundPromptTitle = state.boundPromptTitle,
+            boundPromptTitle = pickerBoundTitle,
             boundImages = safeBoundImages,
             allPrompts = safeAllPrompts,
             onDismiss = { showPromptImagePickerSheet = false },
@@ -1216,6 +1228,7 @@ private fun MissingLorasWarningBanner(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val firstDownloadUrl = downloadable.firstOrNull()?.downloadUrl?.trim().orEmpty()
                 if (canPushRemote) {
                     Button(
                         onClick = onPushDownload,
@@ -1240,9 +1253,9 @@ private fun MissingLorasWarningBanner(
                             Text("一键推送下载 (${downloadable.size})")
                         }
                     }
-                } else if (downloadable.isNotEmpty()) {
+                } else if (firstDownloadUrl.isNotEmpty()) {
                     FilledTonalButton(
-                        onClick = { onOpenExternalUrl(downloadable.first().downloadUrl!!.trim()) },
+                        onClick = { onOpenExternalUrl(firstDownloadUrl) },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Icon(

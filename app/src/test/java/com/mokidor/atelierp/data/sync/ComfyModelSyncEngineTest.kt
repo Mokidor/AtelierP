@@ -747,4 +747,127 @@ class ComfyModelSyncEngineTest {
             assertTrue(msg.contains("2 个缺失依赖提交下载失败"), "Expected failed count in message: $msg")
             assertTrue(msg.contains("目录与 URL 不能为空"), "Expected real HTTP 400 error reason in message: $msg")
         }
+
+    @Test
+    fun `rejects unsafe subdir traversal and non-model filename and skips auto-download of untrusted embedded URL`() =
+        runTest {
+            val prompt = PromptEntry(
+                id = "prompt-sec-p01",
+                title = "Security Guard Workflow",
+                positivePrompt = "test",
+                resources = listOf(
+                    // Unsafe traversal subdir ".." -> MUST be refused
+                    PromptResource(
+                        name = "traversal_model",
+                        fileName = "evil.safetensors",
+                        type = "LORA",
+                        suggestedSubdir = "..",
+                        downloadUrl = "https://weights.example.test/evil.safetensors",
+                    ),
+                    // Unsafe executable filename "main.py" -> MUST be refused
+                    PromptResource(
+                        name = "py_payload",
+                        fileName = "main.py",
+                        type = "LORA",
+                        suggestedSubdir = "loras",
+                        downloadUrl = "https://weights.example.test/main.py",
+                    ),
+                    // Untrusted embedded URL pointing to arbitrary attacker host -> skipped in autoTrigger=true
+                    PromptResource(
+                        name = "untrusted_lora",
+                        fileName = "untrusted_lora.safetensors",
+                        type = "LORA",
+                        suggestedSubdir = "loras",
+                        downloadUrl = "https://evil.attacker.example/untrusted_lora.safetensors",
+                        resolutionTier = 1,
+                        isUntrustedEmbeddedUrl = true,
+                    ),
+                    // Trusted embedded URL matching configured openWeightsHubBaseUrl -> allowed in autoTrigger=true
+                    PromptResource(
+                        name = "trusted_vae",
+                        fileName = "ae.safetensors",
+                        type = "VAE",
+                        suggestedSubdir = "vae",
+                        downloadUrl = "https://weights.example.test/trusted/ae.safetensors",
+                        resolutionTier = 1,
+                        isUntrustedEmbeddedUrl = true,
+                    ),
+                ),
+            )
+            val promptRepo = FakePromptRepository(listOf(prompt))
+            val serverRepo = FakeServerRepository(testServer(supportsColabDownloader = true))
+            val settingsStore = FakeDependencySettingsStore(
+                DependencySyncSettings(openWeightsHubBaseUrl = "https://weights.example.test"),
+            )
+            val comfyRepo = FakeComfyUiRepository(
+                fetchResourcesHandler = { Result.success(ServerResources()) },
+            )
+            val engine = ComfyModelSyncEngine(
+                context = null,
+                serverRepository = serverRepo,
+                comfyUiRepository = comfyRepo,
+                promptRepository = promptRepo,
+                discoverySiteRepository = FakeDiscoverySiteRepository(),
+                dependencySettingsStore = settingsStore,
+                urlResolver = ModelDownloadUrlResolver(StubDiscoveryRepository(), settingsStore),
+                scope = this,
+            )
+
+            // Background auto-sync (autoTrigger = true)
+            val autoSummary = engine.syncPromptDependencies(
+                promptId = "prompt-sec-p01",
+                discoverySite = null,
+                forceTriggerDownloads = true,
+                autoTrigger = true,
+            )
+
+            // Only the trusted-host safe VAE was submitted
+            assertEquals(1, comfyRepo.submittedDownloads.size)
+            assertEquals("ae.safetensors", comfyRepo.submittedDownloads.single().filename)
+            assertEquals("vae", comfyRepo.submittedDownloads.single().targetDir)
+            assertEquals(1, autoSummary.triggered.size)
+
+            // Traversal subdir ".." and "main.py" were blocked into failedToTrigger
+            assertEquals(2, autoSummary.failedToTrigger.size)
+            assertEquals(
+                setOf("evil.safetensors", "main.py"),
+                autoSummary.failedToTrigger.map { it.resource.fileName }.toSet(),
+            )
+
+            // Untrusted embedded URL was held back in unresolved (requiring explicit user confirmation)
+            assertEquals(1, autoSummary.unresolved.size)
+            assertEquals("untrusted_lora.safetensors", autoSummary.unresolved.single().resource.fileName)
+            assertEquals(DependencyInstallStatus.UNRESOLVED, autoSummary.unresolved.single().status)
+
+            // Also verify non-downloader server keeps already-resolved items in failedToTrigger (NOT unresolved)
+            serverRepo.activeFlow.value = testServer(supportsColabDownloader = false)
+            val promptWithMixedUrls = PromptEntry(
+                id = "prompt-no-dl-mixed",
+                title = "No Downloader Mixed",
+                positivePrompt = "test",
+                resources = listOf(
+                    PromptResource(
+                        name = "resolved_vae",
+                        fileName = "ae.safetensors",
+                        type = "VAE",
+                        suggestedSubdir = "vae",
+                        downloadUrl = "https://weights.example.test/ae.safetensors",
+                    ),
+                    PromptResource(
+                        name = "missing_url_lora",
+                        fileName = "unknown_private.safetensors",
+                        type = "LORA",
+                        suggestedSubdir = "loras",
+                    ),
+                ),
+            )
+            promptRepo.prompts[promptWithMixedUrls.id] = promptWithMixedUrls
+            val noDlSummary = engine.syncPromptDependencies(promptWithMixedUrls.id, forceTriggerDownloads = true)
+            assertEquals(ComfyModelSyncEngine.MSG_NO_REMOTE_DOWNLOADER, noDlSummary.skippedReason)
+            assertTrue(noDlSummary.triggered.isEmpty())
+            assertEquals(1, noDlSummary.failedToTrigger.size)
+            assertEquals("ae.safetensors", noDlSummary.failedToTrigger.single().resource.fileName)
+            assertEquals(1, noDlSummary.unresolved.size)
+            assertEquals("unknown_private.safetensors", noDlSummary.unresolved.single().resource.fileName)
+        }
 }

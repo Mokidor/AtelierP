@@ -21,7 +21,7 @@ interface WorkflowTemplateDao {
     @Query(
         """
         SELECT * FROM workflow_templates
-        WHERE contentFingerprint = :fingerprint COLLATE NOCASE
+        WHERE contentFingerprint = :fingerprint
         ORDER BY updatedAt DESC, name COLLATE NOCASE ASC
         """,
     )

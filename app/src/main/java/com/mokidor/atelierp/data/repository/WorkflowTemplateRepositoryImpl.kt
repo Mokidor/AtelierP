@@ -37,7 +37,7 @@ class WorkflowTemplateRepositoryImpl(
         }
 
         val cleanJson = template.apiPromptJson.trim()
-        val computedFingerprint = DeduplicationEngine.computeContentFingerprint(cleanJson)
+        val computedFingerprint = DeduplicationEngine.computeContentFingerprint(cleanJson)?.lowercase()
 
         val normalized = template.copy(
             id = resolvedId,
@@ -60,7 +60,11 @@ class WorkflowTemplateRepositoryImpl(
         apiPromptJson: String,
         excludeId: String?,
     ): WorkflowTemplate? {
-        val targetFingerprint = DeduplicationEngine.computeContentFingerprint(apiPromptJson) ?: return null
+        val targetFingerprint = DeduplicationEngine.computeContentFingerprint(apiPromptJson)
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
         val cleanExcludeId = excludeId?.trim()?.takeIf { it.isNotEmpty() }
 
         val indexedHit = templateDao.findByContentFingerprint(targetFingerprint)

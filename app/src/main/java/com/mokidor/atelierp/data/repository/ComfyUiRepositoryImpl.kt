@@ -97,6 +97,24 @@ class ComfyUiRepositoryImpl(
     override suspend fun interrupt(server: ComfyServerConfig): Result<Unit> =
         apiClient.interrupt(server, resolveSecret(server))
 
+    override suspend fun interruptPrompt(
+        server: ComfyServerConfig,
+        promptId: String?,
+    ): Result<Unit> =
+        apiClient.interrupt(server, resolveSecret(server), promptId)
+
+    override suspend fun deleteQueuedPrompt(
+        server: ComfyServerConfig,
+        promptId: String,
+    ): Result<Unit> =
+        apiClient.deleteQueuedPrompt(server, resolveSecret(server), promptId)
+
+    override suspend fun isHistoryCompletedSuccessfully(
+        server: ComfyServerConfig,
+        promptId: String,
+    ): Result<Boolean> =
+        apiClient.isHistoryCompletedSuccessfully(server, resolveSecret(server), promptId)
+
     override suspend fun freeVram(
         server: ComfyServerConfig,
         unloadModels: Boolean,

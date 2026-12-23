@@ -37,19 +37,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * UI state exposed by [LibraryViewModel] for the offline prompt library screen.
@@ -65,7 +71,7 @@ data class LibraryUiState(
     val allBaseModels: List<String> = emptyList(),
     val prompts: List<PromptSummaryWithImages> = emptyList(),
     val totalCount: Int = 0,
-    val hideNsfw: Boolean = false,
+    val hideNsfw: Boolean = true,
     val hiddenNsfwPromptCount: Int = 0,
     val isSelectionMode: Boolean = false,
     val selectedPromptIds: Set<String> = emptySet(),
@@ -170,12 +176,41 @@ class LibraryViewModel(
     private val _sortOrder = MutableStateFlow(PromptSortOrder.UPDATED_DESC)
     private val _transient = MutableStateFlow(TransientState())
     private val _selectionState = MutableStateFlow(SelectionState())
-    private val _fallbackHideNsfw = MutableStateFlow(false)
+    private val _fallbackHideNsfw = MutableStateFlow(true)
     private val _dependencySyncState = MutableStateFlow(PromptDependencyUiState())
     val dependencySyncState: StateFlow<PromptDependencyUiState> = _dependencySyncState.asStateFlow()
 
+    private val _navigateToPromptEvent = MutableSharedFlow<String>(
+        replay = 0,
+        extraBufferCapacity = 4,
+    )
+    val navigateToPromptEvent: SharedFlow<String> = _navigateToPromptEvent.asSharedFlow()
+
     private val latestAllPrompts = MutableStateFlow<List<PromptSummaryWithImages>>(emptyList())
     private var inspectDependenciesJob: Job? = null
+    private val pendingStorageWarning = AtomicReference<String?>(null)
+
+    init {
+        viewModelScope.launch {
+            promptRepository.storageWarnings
+                .catch { /* ignore warning stream failure */ }
+                .collect { warning ->
+                    val trimmed = warning.trim()
+                    if (trimmed.isNotEmpty()) {
+                        pendingStorageWarning.set(trimmed)
+                        _transient.update { current ->
+                            val existing = current.userMessage?.trim().orEmpty()
+                            val combined = when {
+                                existing.isEmpty() || existing == trimmed -> trimmed
+                                existing.contains(trimmed) -> existing
+                                else -> "$existing；$trimmed"
+                            }
+                            current.copy(userMessage = combined)
+                        }
+                    }
+                }
+        }
+    }
 
     val activeComfyServer: StateFlow<ComfyServerConfig?> = (
         serverRepository?.observeActiveServer() ?: flowOf(null)
@@ -190,11 +225,11 @@ class LibraryViewModel(
     val hideNsfw: StateFlow<Boolean> = (
         discoveryFilterStore?.hideNsfw ?: _fallbackHideNsfw
         )
-        .catch { emit(false) }
+        .catch { emit(true) }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000L),
-            initialValue = false,
+            initialValue = true,
         )
 
     private val debouncedQueryFlow: Flow<String> = _searchQuery.debounce { query ->
@@ -499,7 +534,14 @@ class LibraryViewModel(
     }
 
     fun clearMessage() {
+        pendingStorageWarning.set(null)
         _transient.update { it.copy(userMessage = null) }
+    }
+
+    private fun mergePendingStorageWarning(message: String): String {
+        val warning = pendingStorageWarning.getAndSet(null)?.trim().orEmpty()
+        if (warning.isEmpty() || message.contains(warning)) return message
+        return "$message；$warning"
     }
 
     fun parsePngBytes(bytes: ByteArray): ParsedMetadata? = PngMetadataParser.parse(bytes)
@@ -859,7 +901,12 @@ class LibraryViewModel(
                             else ->
                                 "已覆盖更新已有条目并补全工作流与依赖"
                         }
-                        _transient.update { it.copy(isBusy = false, userMessage = message) }
+                        _transient.update {
+                            it.copy(
+                                isBusy = false,
+                                userMessage = mergePendingStorageWarning(message),
+                            )
+                        }
                         onDone(updatedEntry.id)
                     } catch (throwable: Throwable) {
                         _transient.update {
@@ -1262,7 +1309,12 @@ class LibraryViewModel(
                         "已保存提示词，但 ${importOutcome.failedCount} 张图片导入失败"
                     else -> "已保存提示词"
                 }
-                _transient.update { it.copy(isBusy = false, userMessage = message) }
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = mergePendingStorageWarning(message),
+                    )
+                }
                 onSaved(savedEntry.id)
             } catch (throwable: Throwable) {
                 _transient.update {
@@ -1519,7 +1571,12 @@ class LibraryViewModel(
                     lastError != null -> UserErrorMapper.toUserMessage(lastError!!)
                     else -> "未能导入所选图片"
                 }
-                _transient.update { it.copy(isBusy = false, userMessage = msg) }
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = mergePendingStorageWarning(msg),
+                    )
+                }
                 refreshedPromptForInspect?.let { updated ->
                     if (_dependencySyncState.value.promptId == promptId) {
                         inspectPromptDependencies(updated)
@@ -1627,9 +1684,16 @@ class LibraryViewModel(
             try {
                 val (savedId, summaryMessage) = withContext(Dispatchers.IO) {
                     val storedFiles = mutableListOf<StoredImageFile>()
+                    var lastImageError: Throwable? = null
                     for (uriStr in sharedImageUris) {
                         runCatching { localImageStore.copyFromUriString(uriStr) }
                             .onSuccess { storedFiles.add(it) }
+                            .onFailure { lastImageError = it }
+                    }
+                    if (sharedImageUris.isNotEmpty() && storedFiles.isEmpty() && trimmedText.isEmpty()) {
+                        val reason = lastImageError?.let(UserErrorMapper::toUserMessage)
+                            ?: "未能读取分享的图片文件"
+                        return@withContext null to "导入失败：$reason"
                     }
 
                     var pngMeta: ParsedMetadata? = null
@@ -1817,8 +1881,21 @@ class LibraryViewModel(
                     saved.id to msg
                 }
 
-                _transient.update { it.copy(isBusy = false, userMessage = summaryMessage) }
-                onImportedPrompt(savedId)
+                _transient.update {
+                    it.copy(
+                        isBusy = false,
+                        userMessage = mergePendingStorageWarning(summaryMessage),
+                    )
+                }
+                if (savedId != null) {
+                    onImportedPrompt(savedId)
+                    viewModelScope.launch {
+                        withTimeoutOrNull(5_000L) {
+                            _navigateToPromptEvent.subscriptionCount.first { it > 0 }
+                        }
+                        _navigateToPromptEvent.emit(savedId)
+                    }
+                }
             } catch (throwable: Throwable) {
                 _transient.update {
                     it.copy(

@@ -15,10 +15,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.mokidor.atelierp.data.worker.GenerationNotificationHelper
 import com.mokidor.atelierp.di.AppContainer
 import com.mokidor.atelierp.ui.discover.DiscoverViewModel
@@ -29,7 +31,10 @@ import com.mokidor.atelierp.ui.studio.StudioViewModel
 import com.mokidor.atelierp.ui.theme.AtelierPTheme
 import com.mokidor.atelierp.ui.theme.ThemeMode
 import com.mokidor.atelierp.ui.update.AppUpdateViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -64,9 +69,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        requestNotificationPermissionIfNeeded()
-
         if (savedInstanceState == null) {
+            requestNotificationPermissionIfNeededOnce()
             handleIncomingIntent(intent)
         }
 
@@ -76,6 +80,14 @@ class MainActivity : ComponentActivity() {
             val dynamicColor by settingsStore.dynamicColor.collectAsStateWithLifecycle()
             val globalPrivacyBlur by settingsStore.globalPrivacyBlur.collectAsStateWithLifecycle()
             val pendingPromptId by pendingOpenPromptId.collectAsStateWithLifecycle()
+
+            LaunchedEffect(libraryViewModel) {
+                libraryViewModel.navigateToPromptEvent.collect { importedPromptId ->
+                    if (importedPromptId.isNotBlank()) {
+                        pendingOpenPromptId.value = importedPromptId
+                    }
+                }
+            }
 
             val isDark = when (themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
@@ -127,19 +139,34 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
+    private fun requestNotificationPermissionIfNeededOnce() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         val granted = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (granted) return
+
+        lifecycleScope.launch {
+            val shouldRequest = withContext(Dispatchers.IO) {
+                val prefs = applicationContext.getSharedPreferences(PREFS_ACTIVITY_FLAGS, MODE_PRIVATE)
+                val alreadyRequested = prefs.getBoolean(KEY_NOTIF_PERM_REQUESTED, false)
+                if (!alreadyRequested) {
+                    prefs.edit().putBoolean(KEY_NOTIF_PERM_REQUESTED, true).apply()
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldRequest) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
     private fun handleIncomingIntent(incoming: Intent?) {
         if (incoming == null) return
+        if ((incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
 
         val notificationPromptId = incoming
             .getStringExtra(GenerationNotificationHelper.EXTRA_PROMPT_ID)
@@ -160,9 +187,7 @@ class MainActivity : ComponentActivity() {
                     libraryViewModel.importSharedPayload(
                         sharedText = sharedText,
                         sharedImageUris = uris,
-                    ) { importedPromptId ->
-                        pendingOpenPromptId.value = importedPromptId
-                    }
+                    )
                     setIntent(Intent(Intent.ACTION_MAIN))
                 }
             }
@@ -173,9 +198,7 @@ class MainActivity : ComponentActivity() {
                     libraryViewModel.importSharedPayload(
                         sharedText = sharedText,
                         sharedImageUris = uris,
-                    ) { importedPromptId ->
-                        pendingOpenPromptId.value = importedPromptId
-                    }
+                    )
                     setIntent(Intent(Intent.ACTION_MAIN))
                 }
             }
@@ -212,6 +235,8 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val PREFS_ACTIVITY_FLAGS = "atelierp_activity_flags"
+        private const val KEY_NOTIF_PERM_REQUESTED = "notif_perm_requested"
         private val LIGHT_NAV_SCRIM = Color.argb(0xE6, 0xFF, 0xFF, 0xFF)
         private val DARK_NAV_SCRIM = Color.argb(0x80, 0x1B, 0x1B, 0x1B)
     }

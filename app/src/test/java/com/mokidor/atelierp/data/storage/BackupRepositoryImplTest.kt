@@ -126,7 +126,8 @@ class BackupRepositoryImplTest {
         assertFalse("Opaque secret key IDs must never appear in backup JSON", exported.contains("sk_srv_1"))
         assertFalse("Opaque site secret key IDs must never appear in backup JSON", exported.contains("sk_site_1"))
 
-        // Non-secret metadata must remain intact
+        // Non-secret metadata must remain intact, and export uses compact JSON (no pretty-print indentation)
+        assertFalse("Exported backup JSON should be compact without pretty-print indentation", exported.contains("\n  "))
         assertTrue(exported.contains("Studio GPU A"))
         assertTrue(exported.contains("https://studio-a.example"))
         assertTrue(exported.contains("X-Atelier-Gate"))

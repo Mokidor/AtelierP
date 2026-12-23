@@ -417,4 +417,44 @@ class ModelDownloadUrlResolverTest {
         )
         assertEquals(2, upscaler.resolutionTier)
     }
+
+    @Test
+    fun `tier 4b properly encodes special path characters in hub rfilename`() = runBlocking {
+        hubServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    [
+                      {
+                        "id": "OpenOrg/Special-Weights",
+                        "siblings": [
+                          {"rfilename": "v1#beta/model #2?rev.safetensors"}
+                        ]
+                      }
+                    ]
+                    """.trimIndent(),
+                )
+        }
+
+        val resolver = buildResolver(
+            settings = DependencySyncSettings(weightsIndexHubBaseUrl = hubBaseUrl),
+        )
+        val resolved = resolver.resolveAll(
+            resources = listOf(
+                PromptResource(
+                    name = "model #2?rev",
+                    fileName = "model #2?rev.safetensors",
+                    type = "LORA",
+                    suggestedSubdir = "loras",
+                ),
+            ),
+            discoverySite = null,
+        )
+        assertEquals(1, resolved.size)
+        assertEquals(
+            "$hubBaseUrl/OpenOrg/Special-Weights/resolve/main/v1%23beta/model%20%232%3Frev.safetensors",
+            resolved.single().downloadUrl,
+        )
+        assertEquals(4, resolved.single().resolutionTier)
+    }
 }

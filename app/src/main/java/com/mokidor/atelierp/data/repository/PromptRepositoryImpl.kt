@@ -15,12 +15,16 @@ import com.mokidor.atelierp.domain.model.PromptSortOrder
 import com.mokidor.atelierp.domain.model.PromptSummary
 import com.mokidor.atelierp.domain.model.PromptSummaryWithImages
 import com.mokidor.atelierp.domain.model.PromptWithImages
+import com.mokidor.atelierp.domain.parser.CappedWorkflowJson
 import com.mokidor.atelierp.domain.parser.DeduplicationEngine
 import com.mokidor.atelierp.domain.parser.MetaResourceExtractor
 import com.mokidor.atelierp.domain.parser.WorkflowDependencyExtractor
+import com.mokidor.atelierp.domain.parser.WorkflowStorageGuard
 import com.mokidor.atelierp.domain.repository.LocalImageStore
 import com.mokidor.atelierp.domain.repository.PromptRepository
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
 
@@ -31,6 +35,8 @@ class PromptRepositoryImpl(
 ) : PromptRepository {
 
     private val typeConverters = AtelierTypeConverters()
+    private val _storageWarnings = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    override val storageWarnings: Flow<String> = _storageWarnings.asSharedFlow()
 
     override fun observeAllPromptsWithImages(
         query: String,
@@ -154,10 +160,13 @@ class PromptRepositoryImpl(
         }
 
         val cleanSourceUrl = entry.sourceUrl.trim()
-        val cleanWorkflowApi = entry.workflowApiJson?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanWorkflowUi = entry.workflowUiJson?.trim()?.takeIf { it.isNotEmpty() }
-        val canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(cleanSourceUrl)
-        val workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(cleanWorkflowApi, cleanWorkflowUi)
+        val cappedWorkflow = capWorkflowPairAndWarn(entry.workflowApiJson, entry.workflowUiJson)
+        val cleanWorkflowApi = cappedWorkflow.workflowApiJson
+        val cleanWorkflowUi = cappedWorkflow.workflowUiJson
+        val canonicalSourceKey = normalizeDedupKey(DeduplicationEngine.extractCanonicalSourceKey(cleanSourceUrl))
+        val workflowFingerprint = normalizeDedupKey(
+            DeduplicationEngine.computeWorkflowFingerprint(cleanWorkflowApi, cleanWorkflowUi),
+        )
 
         val normalized = entry.copy(
             id = resolvedId,
@@ -296,8 +305,9 @@ class PromptRepositoryImpl(
         val now = clock()
         val baseTitle = source.title.trim().ifBlank { "未命名提示词" }
         val cleanSourceUrl = source.sourceUrl.trim()
-        val cleanWorkflowApi = source.workflowApiJson?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanWorkflowUi = source.workflowUiJson?.trim()?.takeIf { it.isNotEmpty() }
+        val cappedWorkflow = capWorkflowPairAndWarn(source.workflowApiJson, source.workflowUiJson)
+        val cleanWorkflowApi = cappedWorkflow.workflowApiJson
+        val cleanWorkflowUi = cappedWorkflow.workflowUiJson
         val cloned = source.copy(
             id = UUID.randomUUID().toString(),
             title = baseTitle + newTitleSuffix,
@@ -311,8 +321,10 @@ class PromptRepositoryImpl(
             createdAt = now,
             updatedAt = now,
             isNsfw = source.isNsfw,
-            canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(cleanSourceUrl),
-            workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(cleanWorkflowApi, cleanWorkflowUi),
+            canonicalSourceKey = normalizeDedupKey(DeduplicationEngine.extractCanonicalSourceKey(cleanSourceUrl)),
+            workflowFingerprint = normalizeDedupKey(
+                DeduplicationEngine.computeWorkflowFingerprint(cleanWorkflowApi, cleanWorkflowUi),
+            ),
         )
         promptDao.upsertPrompt(cloned.toEntity())
         return cloned
@@ -338,9 +350,12 @@ class PromptRepositoryImpl(
         workflowUiJson: String?,
         resources: List<PromptResource>?,
     ) {
-        val cleanApi = workflowApiJson?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanUi = workflowUiJson?.trim()?.takeIf { it.isNotEmpty() }
-        val workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(cleanApi, cleanUi)
+        val cappedWorkflow = capWorkflowPairAndWarn(workflowApiJson, workflowUiJson)
+        val cleanApi = cappedWorkflow.workflowApiJson
+        val cleanUi = cappedWorkflow.workflowUiJson
+        val workflowFingerprint = normalizeDedupKey(
+            DeduplicationEngine.computeWorkflowFingerprint(cleanApi, cleanUi),
+        )
         val cleanedResources = resources?.let { normalizeResources(it) }
         val encodedResources = cleanedResources?.let { AtelierTypeConverters.encodePromptResources(it) }
         val resourceCount = cleanedResources?.size
@@ -361,11 +376,13 @@ class PromptRepositoryImpl(
         excludeId: String?,
     ): DuplicateMatch? {
         val cleanExcludeId = excludeId?.trim()?.takeIf { it.isNotEmpty() }
-        val candCanonicalKey = candidate.canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() }
-            ?: DeduplicationEngine.extractCanonicalSourceKey(candidate.sourceUrl)
+        val candCanonicalKey = normalizeDedupKey(candidate.canonicalSourceKey)
+            ?: normalizeDedupKey(DeduplicationEngine.extractCanonicalSourceKey(candidate.sourceUrl))
         val candNormUrl = DeduplicationEngine.normalizeSourceUrl(candidate.sourceUrl)
-        val candFingerprint = candidate.workflowFingerprint?.trim()?.takeIf { it.isNotEmpty() }
-            ?: DeduplicationEngine.computeWorkflowFingerprint(candidate.workflowApiJson, candidate.workflowUiJson)
+        val candFingerprint = normalizeDedupKey(candidate.workflowFingerprint)
+            ?: normalizeDedupKey(
+                DeduplicationEngine.computeWorkflowFingerprint(candidate.workflowApiJson, candidate.workflowUiJson),
+            )
 
         // Fast indexed path for Tier 1 (highest priority) or Tier 3 when no sourceUrl exists.
         if (!candCanonicalKey.isNullOrBlank()) {
@@ -406,8 +423,27 @@ class PromptRepositoryImpl(
             ?: return upsertPrompt(incoming.copy(id = resolvedExistingId))
 
         val now = clock()
-        val mergedWorkflowApi = chooseRicherWorkflowJson(existing.workflowApiJson, incoming.workflowApiJson)
-        val mergedWorkflowUi = chooseRicherWorkflowJson(existing.workflowUiJson, incoming.workflowUiJson)
+        val chosenApi = chooseRicherWorkflowJson(existing.workflowApiJson, incoming.workflowApiJson)
+        val chosenUi = chooseRicherWorkflowJson(existing.workflowUiJson, incoming.workflowUiJson)
+        val cappedWorkflow = WorkflowStorageGuard.capPair(chosenApi, chosenUi)
+        val mergedWorkflowApi = cappedWorkflow.workflowApiJson
+        val mergedWorkflowUi = cappedWorkflow.workflowUiJson
+
+        val incomingApiOversized = !incoming.workflowApiJson.isNullOrBlank() &&
+            WorkflowStorageGuard.capOrNull(incoming.workflowApiJson) == null &&
+            mergedWorkflowApi == null
+        val incomingUiOversized = !incoming.workflowUiJson.isNullOrBlank() &&
+            WorkflowStorageGuard.capOrNull(incoming.workflowUiJson) == null &&
+            mergedWorkflowUi == null
+        val warningNotice = cappedWorkflow.warningNotice
+            ?: when {
+                incomingUiOversized && !incomingApiOversized && mergedWorkflowApi != null ->
+                    "${WorkflowStorageGuard.WORKFLOW_TOO_LARGE_NOTICE}（已保留可执行 API 工作流）"
+                incomingApiOversized || incomingUiOversized ->
+                    WorkflowStorageGuard.WORKFLOW_TOO_LARGE_NOTICE
+                else -> null
+            }
+        warningNotice?.let { _storageWarnings.tryEmit(it) }
 
         val combinedExternalResources = MetaResourceExtractor.mergeResources(
             normalizeResources(existing.resources) + normalizeResources(incoming.resources),
@@ -432,12 +468,15 @@ class PromptRepositoryImpl(
             mergedResources = mergedResources,
         )
         val mergedSourceUrl = incoming.sourceUrl.trim().ifBlank { existing.sourceUrl.trim() }
-        val mergedCanonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(mergedSourceUrl)
-            ?: existing.canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() }
-            ?: incoming.canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() }
-        val mergedWorkflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
-            workflowApiJson = mergedWorkflowApi,
-            workflowUiJson = mergedWorkflowUi,
+        val mergedCanonicalSourceKey = normalizeDedupKey(
+            DeduplicationEngine.extractCanonicalSourceKey(mergedSourceUrl),
+        ) ?: normalizeDedupKey(existing.canonicalSourceKey)
+            ?: normalizeDedupKey(incoming.canonicalSourceKey)
+        val mergedWorkflowFingerprint = normalizeDedupKey(
+            DeduplicationEngine.computeWorkflowFingerprint(
+                workflowApiJson = mergedWorkflowApi,
+                workflowUiJson = mergedWorkflowUi,
+            ),
         )
         val mergedCoverImageId = resolveExistingCoverId(resolvedExistingId, existing.coverImageId)
         val mergedCreatedAt = when {
@@ -505,14 +544,16 @@ class PromptRepositoryImpl(
         if (remaining.size == currentResources.size) return
 
         val cleanedRemaining = normalizeResources(remaining)
-        val workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
-            existing.workflowApiJson,
-            existing.workflowUiJson,
+        val cappedWorkflow = capWorkflowPairAndWarn(existing.workflowApiJson, existing.workflowUiJson)
+        val cappedApi = cappedWorkflow.workflowApiJson
+        val cappedUi = cappedWorkflow.workflowUiJson
+        val workflowFingerprint = normalizeDedupKey(
+            DeduplicationEngine.computeWorkflowFingerprint(cappedApi, cappedUi),
         )
         promptDao.updateWorkflowAndResources(
             promptId = promptId,
-            workflowApiJson = existing.workflowApiJson,
-            workflowUiJson = existing.workflowUiJson,
+            workflowApiJson = cappedApi,
+            workflowUiJson = cappedUi,
             workflowFingerprint = workflowFingerprint,
             resourcesJson = AtelierTypeConverters.encodePromptResources(cleanedRemaining),
             resourceCount = cleanedRemaining.size,
@@ -526,9 +567,20 @@ class PromptRepositoryImpl(
         return if (existingCover != null && existingCover.promptId == promptId) trimmed else null
     }
 
+    private fun capWorkflowPairAndWarn(apiJson: String?, uiJson: String?): CappedWorkflowJson {
+        val capped = WorkflowStorageGuard.capPair(apiJson, uiJson)
+        capped.warningNotice?.let { notice ->
+            _storageWarnings.tryEmit(notice)
+        }
+        return capped
+    }
+
+    private fun normalizeDedupKey(raw: String?): String? =
+        raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
     private fun chooseRicherWorkflowJson(existingJson: String?, incomingJson: String?): String? {
-        val ex = existingJson?.trim()?.takeIf { it.isNotEmpty() }
-        val inc = incomingJson?.trim()?.takeIf { it.isNotEmpty() }
+        val ex = WorkflowStorageGuard.capOrNull(existingJson)
+        val inc = WorkflowStorageGuard.capOrNull(incomingJson)
         if (ex == null) return inc
         if (inc == null) return ex
 
@@ -796,6 +848,7 @@ class PromptRepositoryImpl(
         }
 
     companion object {
+        const val MAX_STORED_WORKFLOW_CHARS: Int = 512_000
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val NON_IDENTITY_CHAR_REGEX = Regex("""[^a-z0-9\u4e00-\u9fff]""")
         private val MODEL_EXTENSIONS = listOf(

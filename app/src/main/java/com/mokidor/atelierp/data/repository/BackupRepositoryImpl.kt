@@ -134,12 +134,16 @@ class BackupRepositoryImpl(
                 item.copy(
                     id = resolvedId,
                     coverImageId = null,
-                    canonicalSourceKey = DeduplicationEngine.extractCanonicalSourceKey(item.sourceUrl)
-                        ?: item.canonicalSourceKey?.trim()?.takeIf { it.isNotEmpty() },
-                    workflowFingerprint = DeduplicationEngine.computeWorkflowFingerprint(
-                        item.workflowApiJson,
-                        item.workflowUiJson,
-                    ) ?: item.workflowFingerprint?.trim()?.takeIf { it.isNotEmpty() },
+                    canonicalSourceKey = (
+                        DeduplicationEngine.extractCanonicalSourceKey(item.sourceUrl)
+                            ?: item.canonicalSourceKey
+                        )?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+                    workflowFingerprint = (
+                        DeduplicationEngine.computeWorkflowFingerprint(
+                            item.workflowApiJson,
+                            item.workflowUiJson,
+                        ) ?: item.workflowFingerprint
+                        )?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
                 ),
             )
             existingPromptIds.add(saved.id)
@@ -312,7 +316,7 @@ class BackupRepositoryImpl(
 
     companion object {
         private val exportJsonCodec = Json {
-            prettyPrint = true
+            prettyPrint = false
             encodeDefaults = true
             ignoreUnknownKeys = true
         }

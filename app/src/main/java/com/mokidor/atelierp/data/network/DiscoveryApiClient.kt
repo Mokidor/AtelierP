@@ -413,7 +413,11 @@ class DiscoveryApiClient(
             AtelierHttpClientFactory.applyDiscoveryAuth(builder, apiKey)
         }
 
-        val bytes = executeBytesRequest(longRunningClient, builder.get().build())
+        val bytes = executeBytesRequest(
+            client = longRunningClient,
+            request = builder.get().build(),
+            maxBytes = MAX_WORKFLOW_DOWNLOAD_BYTES,
+        )
         val content = if (isZipArchive(bytes)) {
             extractFirstJsonFromZip(bytes)
                 ?: throw AppError.ParseError("下载的压缩包中未找到工作流 JSON 文件")
@@ -924,10 +928,22 @@ class DiscoveryApiClient(
 
     private fun extractFirstJsonFromZip(bytes: ByteArray): String? {
         ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+            val buffer = ByteArray(IO_BUFFER_SIZE)
             while (true) {
                 val entry = zis.nextEntry ?: break
                 if (!entry.isDirectory && entry.name.endsWith(".json", ignoreCase = true)) {
-                    val content = zis.readBytes().toString(StandardCharsets.UTF_8)
+                    val baos = java.io.ByteArrayOutputStream()
+                    var totalBytes = 0L
+                    while (true) {
+                        val read = zis.read(buffer)
+                        if (read <= 0) break
+                        totalBytes += read
+                        if (totalBytes > MAX_WORKFLOW_ZIP_ENTRY_BYTES) {
+                            throw AppError.ParseError("工作流压缩包解压体积超过 10 MB 上限，已拒绝解析以防内存溢出")
+                        }
+                        baos.write(buffer, 0, read)
+                    }
+                    val content = baos.toString(StandardCharsets.UTF_8.name())
                     if (content.isNotBlank()) return content
                 }
                 zis.closeEntry()
@@ -968,14 +984,35 @@ class DiscoveryApiClient(
     private suspend fun executeBytesRequest(
         client: OkHttpClient,
         request: Request,
+        maxBytes: Long = MAX_MEDIA_DOWNLOAD_BYTES,
     ): ByteArray = withContext(Dispatchers.IO) {
         client.newCall(request).awaitResponse().use { response ->
             if (!response.isSuccessful) {
                 val errBody = runCatching { response.body?.string() }.getOrNull()
                 throw UserErrorMapper.fromHttpStatus(response.code, errBody)
             }
-            response.body?.bytes()
-                ?: throw AppError.ParseError("下载的响应内容为空")
+            val body = response.body ?: throw AppError.ParseError("下载的响应内容为空")
+            val limitMb = (maxBytes / (1024L * 1024L)).coerceAtLeast(1L)
+            val headerLength = response.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+            val contentLength = maxOf(body.contentLength(), headerLength)
+            if (contentLength > maxBytes) {
+                throw AppError.Unknown("文件体积超过 $limitMb MB 上限，已中止下载以防内存溢出")
+            }
+            val baos = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(IO_BUFFER_SIZE)
+            var totalBytes = 0L
+            body.byteStream().use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    totalBytes += read
+                    if (totalBytes > maxBytes) {
+                        throw AppError.Unknown("文件体积超过 $limitMb MB 上限，已中止下载以防内存溢出")
+                    }
+                    baos.write(buffer, 0, read)
+                }
+            }
+            baos.toByteArray()
         }
     }
 
@@ -1027,6 +1064,10 @@ class DiscoveryApiClient(
         (this[key] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.booleanOrNull
 
     companion object {
+        const val MAX_WORKFLOW_ZIP_ENTRY_BYTES: Long = 10L * 1024L * 1024L
+        const val MAX_WORKFLOW_DOWNLOAD_BYTES: Long = 20L * 1024L * 1024L
+        const val MAX_MEDIA_DOWNLOAD_BYTES: Long = 50L * 1024L * 1024L
+        private const val IO_BUFFER_SIZE: Int = 16 * 1024
         private val NSFW_LEVEL_NAMES = setOf("R", "X", "XXX", "Soft", "Mature")
     }
 }

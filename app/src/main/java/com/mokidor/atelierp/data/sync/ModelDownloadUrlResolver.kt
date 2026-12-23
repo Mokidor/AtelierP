@@ -33,6 +33,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
 
 /**
  * 4-Tier concurrent download URL resolver for ComfyUI workflow dependencies.
@@ -56,6 +57,16 @@ class ModelDownloadUrlResolver(
     private val httpClient: OkHttpClient = AtelierHttpClientFactory.sharedBaseClient,
     private val perItemTimeoutMs: Long = DEFAULT_PER_ITEM_TIMEOUT_MS,
 ) {
+
+    private val shortTimeoutClient: OkHttpClient by lazy {
+        val readBudgetMs = perItemTimeoutMs.coerceIn(1_000L, DEFAULT_PER_ITEM_TIMEOUT_MS)
+        val callBudgetMs = (readBudgetMs + 1_000L).coerceAtMost(MAX_CALL_TIMEOUT_MS)
+        httpClient.newBuilder()
+            .connectTimeout(readBudgetMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readBudgetMs, TimeUnit.MILLISECONDS)
+            .callTimeout(callBudgetMs, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -271,6 +282,7 @@ class ModelDownloadUrlResolver(
         stem: String,
         targetBasename: String,
     ): String? = withContext(Dispatchers.IO) {
+        val baseHttpUrl = hubBase.toHttpUrlOrNull() ?: return@withContext null
         val encodedStem = URLEncoder.encode(stem, StandardCharsets.UTF_8.name()).replace("+", "%20")
         val searchUrl = "$hubBase/api/models?search=$encodedStem&limit=$WEIGHTS_INDEX_LIMIT&expand[]=siblings"
         val request = Request.Builder()
@@ -278,7 +290,7 @@ class ModelDownloadUrlResolver(
             .get()
             .build()
 
-        val bodyText = httpClient.newCall(request).awaitResponse().use { response ->
+        val bodyText = shortTimeoutClient.newCall(request).awaitResponse().use { response ->
             if (!response.isSuccessful) return@withContext null
             response.body?.string().orEmpty()
         }
@@ -301,14 +313,16 @@ class ModelDownloadUrlResolver(
                 if (rfilename.isEmpty()) continue
 
                 if (ComfyDependencyComparator.normalizeBasename(rfilename) == targetBasename) {
-                    val safeRfilename = rfilename.split('/').joinToString("/") { segment ->
-                        if (segment.any { it.isWhitespace() }) {
-                            URLEncoder.encode(segment, StandardCharsets.UTF_8.name()).replace("+", "%20")
-                        } else {
-                            segment
-                        }
+                    val urlBuilder = baseHttpUrl.newBuilder()
+                    for (segment in repoId.split('/').filter { it.isNotEmpty() }) {
+                        urlBuilder.addPathSegment(segment)
                     }
-                    return@withContext "$hubBase/$repoId/resolve/main/$safeRfilename"
+                    urlBuilder.addPathSegment("resolve")
+                    urlBuilder.addPathSegment("main")
+                    for (segment in rfilename.split('/').filter { it.isNotEmpty() }) {
+                        urlBuilder.addPathSegment(segment)
+                    }
+                    return@withContext urlBuilder.build().toString()
                 }
             }
         }
@@ -398,6 +412,7 @@ class ModelDownloadUrlResolver(
     companion object {
         const val MAX_CONCURRENT_RESOLUTIONS: Int = 4
         const val DEFAULT_PER_ITEM_TIMEOUT_MS: Long = 7_000L
+        private const val MAX_CALL_TIMEOUT_MS: Long = 8_000L
         private const val WEIGHTS_INDEX_LIMIT: Int = 10
         private val PLACEHOLDER_NAME_REGEX = Regex("""^[A-Za-z]+\s+#[A-Za-z0-9]+$""")
     }

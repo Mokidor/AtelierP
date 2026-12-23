@@ -11,9 +11,13 @@ import com.mokidor.atelierp.domain.model.PromptWithImages
 import com.mokidor.atelierp.domain.model.toSummaryWithImages
 import com.mokidor.atelierp.domain.parser.DeduplicationEngine
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 
 interface PromptRepository {
+    val storageWarnings: Flow<String>
+        get() = emptyFlow()
+
     fun observeAllPromptsWithImages(
         query: String = "",
         tag: String? = null,

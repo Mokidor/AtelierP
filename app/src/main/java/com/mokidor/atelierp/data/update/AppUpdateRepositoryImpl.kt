@@ -35,9 +35,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -214,36 +216,61 @@ class AppUpdateRepositoryImpl internal constructor(
             currentCoroutineContext().ensureActive()
             if (tempFile.exists()) tempFile.delete()
 
-            try {
+            val responseResult: Result<Response> = try {
                 val request = Request.Builder()
                     .url(candidate.url)
                     .get()
                     .header("Accept", "application/vnd.android.package-archive, application/octet-stream, */*")
                     .header("User-Agent", buildUserAgent())
                     .build()
+                Result.success(downloadClient.newCall(request).awaitResponse())
+            } catch (ce: CancellationException) {
+                tempFile.delete()
+                throw ce
+            } catch (e: Exception) {
+                tempFile.delete()
+                Result.failure(e)
+            }
 
-                downloadClient.newCall(request).awaitResponse().use { response ->
-                    if (response.code != 200) {
-                        lastFailureReason = "HTTP ${response.code}"
-                        return@use
-                    }
+            val response = responseResult.getOrNull()
+            if (response == null) {
+                val err = responseResult.exceptionOrNull()
+                lastFailureReason = err?.message?.take(80).orEmpty()
+                    .ifBlank { err?.javaClass?.simpleName ?: "连接失败" }
+                continue
+            }
 
-                    val contentType = response.header("Content-Type").orEmpty().lowercase()
-                    if (contentType.contains("text/html")) {
-                        lastFailureReason = "镜像返回了网页而非安装包"
-                        return@use
-                    }
+            if (response.code != 200) {
+                lastFailureReason = "HTTP ${response.code}"
+                response.close()
+                continue
+            }
 
-                    val body = response.body
-                    if (body == null) {
-                        lastFailureReason = "响应体为空"
-                        return@use
-                    }
+            val contentType = response.header("Content-Type").orEmpty().lowercase()
+            if (contentType.contains("text/html")) {
+                lastFailureReason = "镜像返回了网页而非安装包"
+                response.close()
+                continue
+            }
 
-                    val totalBytes = body.contentLength().takeIf { it > 0L }
-                        ?: asset.sizeBytes.takeIf { it > 0L }
-                        ?: -1L
+            val body = response.body
+            if (body == null) {
+                lastFailureReason = "响应体为空"
+                response.close()
+                continue
+            }
 
+            val totalBytes = body.contentLength().takeIf { it > 0L }
+                ?: asset.sizeBytes.takeIf { it > 0L }
+                ?: -1L
+
+            var downloadedBytes = 0L
+            var candidateIoFailed = false
+
+            // Stream bytes while keeping emit() outside network/IO catch blocks so downstream
+            // collector exceptions propagate transparently per Kotlin Flow contract.
+            try {
+                response.use {
                     emit(
                         AppUpdateDownloadState.Downloading(
                             downloadedBytes = 0L,
@@ -252,7 +279,6 @@ class AppUpdateRepositoryImpl internal constructor(
                         ),
                     )
 
-                    var downloadedBytes = 0L
                     var lastEmittedBytes = 0L
                     var lastEmittedAt = 0L
 
@@ -261,9 +287,23 @@ class AppUpdateRepositoryImpl internal constructor(
                             val buffer = ByteArray(DOWNLOAD_BUFFER_SIZE)
                             while (true) {
                                 currentCoroutineContext().ensureActive()
-                                val read = input.read(buffer)
+                                val read = try {
+                                    input.read(buffer)
+                                } catch (io: IOException) {
+                                    lastFailureReason = io.message?.take(80).orEmpty()
+                                        .ifBlank { io.javaClass.simpleName }
+                                    candidateIoFailed = true
+                                    break
+                                }
                                 if (read == -1) break
-                                output.write(buffer, 0, read)
+                                try {
+                                    output.write(buffer, 0, read)
+                                } catch (io: IOException) {
+                                    lastFailureReason = io.message?.take(80).orEmpty()
+                                        .ifBlank { io.javaClass.simpleName }
+                                    candidateIoFailed = true
+                                    break
+                                }
                                 downloadedBytes += read
 
                                 val now = System.nanoTime()
@@ -281,36 +321,47 @@ class AppUpdateRepositoryImpl internal constructor(
                                     )
                                 }
                             }
-                            output.flush()
+                            if (!candidateIoFailed) {
+                                try {
+                                    output.flush()
+                                } catch (io: IOException) {
+                                    lastFailureReason = io.message?.take(80).orEmpty()
+                                        .ifBlank { io.javaClass.simpleName }
+                                    candidateIoFailed = true
+                                }
+                            }
                         }
                     }
 
-                    if (downloadedBytes <= 0L) {
-                        tempFile.delete()
-                        lastFailureReason = "下载内容为空"
-                        return@use
+                    if (!candidateIoFailed && downloadedBytes > 0L) {
+                        emit(
+                            AppUpdateDownloadState.Downloading(
+                                downloadedBytes = downloadedBytes,
+                                totalBytes = if (totalBytes > 0L) totalBytes else downloadedBytes,
+                                routeLabel = candidate.route.displayLabelZh,
+                            ),
+                        )
                     }
-
-                    emit(
-                        AppUpdateDownloadState.Downloading(
-                            downloadedBytes = downloadedBytes,
-                            totalBytes = if (totalBytes > 0L) totalBytes else downloadedBytes,
-                            routeLabel = candidate.route.displayLabelZh,
-                        ),
-                    )
-
-                    lastWorkingCdnPrefix = candidate.cdnPrefix
-                    downloadSucceeded = true
                 }
-            } catch (ce: CancellationException) {
+            } catch (t: Throwable) {
                 tempFile.delete()
-                throw ce
-            } catch (e: Exception) {
-                tempFile.delete()
-                lastFailureReason = e.message?.take(80).orEmpty().ifBlank { e.javaClass.simpleName }
+                throw t
             }
 
-            if (downloadSucceeded) break
+            if (candidateIoFailed) {
+                tempFile.delete()
+                continue
+            }
+
+            if (downloadedBytes <= 0L) {
+                tempFile.delete()
+                lastFailureReason = "下载内容为空"
+                continue
+            }
+
+            lastWorkingCdnPrefix = candidate.cdnPrefix
+            downloadSucceeded = true
+            break
         }
 
         if (!downloadSucceeded || !tempFile.isFile) {
@@ -324,6 +375,18 @@ class AppUpdateRepositoryImpl internal constructor(
         }
 
         emit(AppUpdateDownloadState.Verifying)
+
+        val actualSizeBytes = tempFile.length()
+        if (asset.sizeBytes > 0L && actualSizeBytes != asset.sizeBytes) {
+            tempFile.delete()
+            finalApkFile.delete()
+            emit(
+                AppUpdateDownloadState.Error(
+                    "$SIZE_MISMATCH_ERROR（预期 ${asset.sizeBytes} 字节，实际 $actualSizeBytes 字节）",
+                ),
+            )
+            return@flow
+        }
 
         val expectedSha256 = asset.sha256
             ?.trim()
@@ -369,6 +432,33 @@ class AppUpdateRepositoryImpl internal constructor(
         )
     }.flowOn(ioDispatcher)
 
+    /**
+     * Removes stale `.apk` files (older than [maxAgeMs] or matching the currently installed version)
+     * and abandoned `.part` downloads from `cacheDir/updates/`. Safe to call off the main thread at startup.
+     */
+    fun cleanupStaleApks(maxAgeMs: Long = STALE_APK_MAX_AGE_MS) {
+        val updatesDir = File(cacheDir, UPDATES_CACHE_DIR)
+        if (!updatesDir.isDirectory) return
+        val nowMs = clockMs()
+        val normalizedCurrent = AppUpdateVersionComparator.normalizeVersion(currentVersionName)
+        updatesDir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val name = file.name
+            val isPart = name.endsWith(".part", ignoreCase = true)
+            val isApk = name.endsWith(".apk", ignoreCase = true)
+            if (!isPart && !isApk) return@forEach
+
+            val isExpired = nowMs - file.lastModified() >= maxAgeMs
+            val matchesCurrentVersion = isApk &&
+                normalizedCurrent.isNotEmpty() &&
+                name.contains(normalizedCurrent, ignoreCase = true)
+
+            if (isPart || isExpired || matchesCurrentVersion) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
     private suspend fun fetchManifestFromCandidate(
         candidate: CandidateEndpoint,
     ): Result<AppReleaseManifest> {
@@ -412,25 +502,43 @@ class AppUpdateRepositoryImpl internal constructor(
             asset.name.equals("SHA256SUMS.txt", ignoreCase = true) && asset.downloadUrl.isNotBlank()
         } ?: return null
 
-        val sumsUrl = if (!winningCandidate.cdnPrefix.isNullOrBlank()) {
-            UpdateUrlRouter.applyCdnPrefix(winningCandidate.cdnPrefix, sumsAsset.downloadUrl)
-        } else {
-            sumsAsset.downloadUrl
+        // Always try direct GitHub first for SHA256SUMS.txt even in CDN mode so a compromised mirror
+        // cannot forge both APK and checksum when direct GitHub metadata is reachable.
+        val candidateUrls = buildList {
+            add(sumsAsset.downloadUrl)
+            if (!winningCandidate.cdnPrefix.isNullOrBlank()) {
+                val cdnUrl = UpdateUrlRouter.applyCdnPrefix(
+                    winningCandidate.cdnPrefix,
+                    sumsAsset.downloadUrl,
+                )
+                if (cdnUrl != sumsAsset.downloadUrl) {
+                    add(cdnUrl)
+                }
+            }
         }
 
-        return runCatching {
-            val request = Request.Builder()
-                .url(sumsUrl)
-                .get()
-                .header("Accept", "text/plain, */*")
-                .header("User-Agent", buildUserAgent())
-                .build()
-            manifestClient.newCall(request).awaitResponse().use { response ->
-                if (!response.isSuccessful) return@use null
-                val content = response.body?.string().orEmpty()
-                parseSha256ForAsset(content, targetAsset.name)
+        for (sumsUrl in candidateUrls) {
+            currentCoroutineContext().ensureActive()
+            val hash = try {
+                val request = Request.Builder()
+                    .url(sumsUrl)
+                    .get()
+                    .header("Accept", "text/plain, */*")
+                    .header("User-Agent", buildUserAgent())
+                    .build()
+                manifestClient.newCall(request).awaitResponse().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    val content = response.body?.string().orEmpty()
+                    parseSha256ForAsset(content, targetAsset.name)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
             }
-        }.getOrNull()
+            if (!hash.isNullOrBlank()) return hash
+        }
+        return null
     }
 
     private fun prioritizeLastWorkingCdn(
@@ -470,6 +578,8 @@ class AppUpdateRepositoryImpl internal constructor(
         const val UPDATES_CACHE_DIR: String = "updates"
         const val APK_MIME_TYPE: String = "application/vnd.android.package-archive"
         const val SHA256_MISMATCH_ERROR: String = "APK 校验失败（SHA-256 不匹配），请重试"
+        const val SIZE_MISMATCH_ERROR: String = "APK 大小校验失败，文件可能已损坏，请重试"
+        const val STALE_APK_MAX_AGE_MS: Long = 24L * 60L * 60L * 1000L
 
         private const val MANIFEST_TIMEOUT_SECONDS = 8L
         private const val DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 10L

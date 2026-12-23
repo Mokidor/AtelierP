@@ -440,20 +440,20 @@ object WorkflowDependencyExtractor {
                 ?: obj.validModelString("filename")
                 ?: continue
 
+            if (!ModelDirMapper.isSafeModelFileName(rawName)) continue
+
             val rawUrl = obj.strictString("url")
                 .ifBlank { obj.strictString("downloadUrl") }
                 .takeIf(::isHttpUrl)
 
             val rawDir = obj.strictString("directory")
                 .ifBlank { obj.strictString("dir") }
-            val normalizedSubdir = rawDir
-                .takeIf { it.isNotBlank() }
-                ?.let { dir ->
-                    ModelDirMapper.normalizeSubdir(dir)
-                        ?: dir.trim().replace('\\', '/').trimEnd('/').substringAfterLast('/')
-                }
-                ?: fallbackCategory?.second
-                ?: "checkpoints"
+            val normalizedSubdir = if (rawDir.isNotBlank()) {
+                ModelDirMapper.sanitizeSafeSubdir(rawDir) ?: continue
+            } else {
+                fallbackCategory?.second?.let { ModelDirMapper.sanitizeSafeSubdir(it) }
+                    ?: "checkpoints"
+            }
 
             val resourceType = resourceTypeForSubdir(normalizedSubdir)
                 .ifBlank { fallbackCategory?.first.orEmpty() }
@@ -466,6 +466,7 @@ object WorkflowDependencyExtractor {
                     downloadUrl = rawUrl,
                     suggestedSubdir = normalizedSubdir,
                     resolutionTier = if (rawUrl != null) 1 else null,
+                    isUntrustedEmbeddedUrl = rawUrl != null,
                 ),
             )
         }

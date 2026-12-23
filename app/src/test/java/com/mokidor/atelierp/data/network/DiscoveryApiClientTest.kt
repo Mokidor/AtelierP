@@ -966,4 +966,64 @@ class DiscoveryApiClientTest {
         assertEquals(listOf("ComfyWorkflows"), reqComfyWf.requestUrl?.queryParameterValues("types"))
         assertNull("browsingLevel must NEVER be sent", reqComfyWf.requestUrl?.queryParameter("browsingLevel"))
     }
+
+    @Test
+    fun rejectsOversizedZipBombOversizedMediaAndRedactsInvalidApiKey() = runTest {
+        // 1. P0 #2: Discovery API key with zero-width space throws redacted error NOT leaking key
+        val poisonedKey = "disc_secret_key_\u200B_leakcheck"
+        val authFail = client.fetchImages(
+            site = testSite(),
+            apiKey = poisonedKey,
+            query = DiscoveryQuery(tab = DiscoveryTab.IMAGES),
+        )
+        assertTrue(authFail.isFailure)
+        val authErr = authFail.exceptionOrNull() as? AppError
+        assertNotNull(authErr)
+        assertFalse(
+            "Error must NOT leak discovery API key: ${authErr?.userMessage}",
+            authErr!!.userMessage.contains("disc_secret_key") || authErr.userMessage.contains("leakcheck"),
+        )
+
+        // 2. P1 #5: ZIP archive whose .json entry expands > 10 MB is rejected cleanly without OOM
+        val zipBombBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("bomb.json"))
+                val chunk = ByteArray(64 * 1024) { ' '.code.toByte() }
+                // 11 MB of spaces compresses to ~12 KB in ZIP but exceeds the 10 MB extraction cap
+                repeat(176) { zos.write(chunk) }
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(okio.Buffer().write(zipBombBytes)),
+        )
+        val zipRes = client.downloadWorkflowJson(
+            site = testSite(),
+            apiKey = null,
+            downloadUrl = "$baseUrl/api/download/models/bomb",
+        )
+        assertTrue("Expected ZIP bomb to be rejected", zipRes.isFailure)
+        assertTrue(zipRes.exceptionOrNull() is AppError.ParseError)
+        assertTrue((zipRes.exceptionOrNull() as AppError).userMessage.contains("10 MB"))
+        server.takeRequest()
+
+        // 3. P1 #5: Media download with Content-Length > 50 MB is rejected cleanly before reading body
+        val oversizedHeader = (DiscoveryApiClient.MAX_MEDIA_DOWNLOAD_BYTES + 1024L).toString()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("tiny")
+                .setHeader("Content-Length", oversizedHeader),
+        )
+        val mediaRes = client.downloadMediaBytes(
+            site = testSite(),
+            apiKey = null,
+            url = "$baseUrl/media/huge_video.mp4",
+        )
+        assertTrue("Expected >50 MB media download to be rejected", mediaRes.isFailure)
+        assertTrue((mediaRes.exceptionOrNull() as AppError).userMessage.contains("50 MB"))
+    }
 }

@@ -244,9 +244,10 @@ class ComfyUiApiClient(
                 embeddingsOutcome,
             )
 
-            // Propagate auth errors immediately, or propagate network/gateway errors when nothing succeeded.
-            allOutcomes.firstNotNullOfOrNull { it.error }
-                ?.takeIf { it is AppError.Unauthorized401 || it is AppError.Forbidden403 }
+            // Propagate ANY auth error immediately (even if an earlier endpoint returned 404).
+            allOutcomes
+                .mapNotNull { it.error }
+                .firstOrNull { it is AppError.Unauthorized401 || it is AppError.Forbidden403 }
                 ?.let { throw it }
 
             val anySucceeded = allOutcomes.any { it.succeeded }
@@ -412,13 +413,56 @@ class ComfyUiApiClient(
     suspend fun interrupt(
         server: ComfyServerConfig,
         secret: ServerSecret?,
+        promptId: String? = null,
     ): Result<Unit> = runNetworkCatching {
         val baseUrl = AtelierHttpClientFactory.normalizeBaseUrl(server.baseUrl)
+        val cleanPromptId = promptId?.trim().orEmpty()
+        val payload = if (cleanPromptId.isNotEmpty()) {
+            buildJsonObject {
+                put("prompt_id", cleanPromptId)
+            }.toString()
+        } else {
+            "{}"
+        }
         val request = buildBaseRequest("$baseUrl/api/interrupt", server, secret)
-            .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         executeStringRequest(baseClient, request)
         Unit
+    }
+
+    suspend fun deleteQueuedPrompt(
+        server: ComfyServerConfig,
+        secret: ServerSecret?,
+        promptId: String,
+    ): Result<Unit> = runNetworkCatching {
+        val cleanId = promptId.trim()
+        if (cleanId.isEmpty()) return@runNetworkCatching Unit
+        val baseUrl = AtelierHttpClientFactory.normalizeBaseUrl(server.baseUrl)
+        val payload = buildJsonObject {
+            put("delete", JsonArray(listOf(JsonPrimitive(cleanId))))
+        }.toString()
+        val request = buildBaseRequest("$baseUrl/api/queue", server, secret)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        executeStringRequest(baseClient, request)
+        Unit
+    }
+
+    suspend fun isHistoryCompletedSuccessfully(
+        server: ComfyServerConfig,
+        secret: ServerSecret?,
+        promptId: String,
+    ): Result<Boolean> = runNetworkCatching {
+        val baseUrl = AtelierHttpClientFactory.normalizeBaseUrl(server.baseUrl)
+        val cleanId = promptId.trim()
+        if (cleanId.isEmpty()) return@runNetworkCatching false
+        val encodedPromptId = encodePathSegment(cleanId)
+        val responseText = executeStringRequest(
+            client = baseClient,
+            request = buildGetRequest("$baseUrl/api/history/$encodedPromptId", server, secret),
+        )
+        parseHistoryCompletedSuccess(responseText, cleanId)
     }
 
     suspend fun freeVram(
@@ -835,18 +879,20 @@ class ComfyUiApiClient(
         if (outputsObj != null) {
             for ((_, nodeOutputElem) in outputsObj) {
                 val nodeOutput = nodeOutputElem as? JsonObject ?: continue
-                val imagesArr = nodeOutput["images"] as? JsonArray ?: continue
-                for (imgElem in imagesArr) {
-                    val imgObj = imgElem as? JsonObject ?: continue
-                    val filename = imgObj.stringField("filename")
-                    if (filename.isBlank()) continue
-                    results.add(
-                        ComfyOutputImageRef(
-                            filename = filename,
-                            subfolder = imgObj.stringField("subfolder"),
-                            type = imgObj.stringField("type").ifBlank { "output" },
-                        ),
-                    )
+                for (arrayKey in listOf("images", "gifs")) {
+                    val mediaArr = nodeOutput[arrayKey] as? JsonArray ?: continue
+                    for (imgElem in mediaArr) {
+                        val imgObj = imgElem as? JsonObject ?: continue
+                        val filename = imgObj.stringField("filename")
+                        if (filename.isBlank()) continue
+                        results.add(
+                            ComfyOutputImageRef(
+                                filename = filename,
+                                subfolder = imgObj.stringField("subfolder"),
+                                type = imgObj.stringField("type").ifBlank { "output" },
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -867,6 +913,19 @@ class ComfyUiApiClient(
         }
 
         return results.toList()
+    }
+
+    private fun parseHistoryCompletedSuccess(rawBody: String, promptId: String): Boolean {
+        val root = runCatching { parseJsonObject(rawBody, "生成历史") }.getOrNull() ?: return false
+        if (root.isEmpty()) return false
+        val entry = (root[promptId] as? JsonObject)
+            ?: (if (root.size == 1) root.values.firstOrNull() as? JsonObject else null)
+            ?: return false
+        val statusObj = entry["status"] as? JsonObject ?: return false
+        val statusStr = statusObj.stringField("status_str")
+        if (statusStr.equals("success", ignoreCase = true)) return true
+        val completed = statusObj.booleanField("completed") == true
+        return completed && !statusStr.equals("error", ignoreCase = true)
     }
 
     private fun extractHistoryExecutionError(statusObj: JsonObject?): String {
@@ -999,15 +1058,16 @@ class ComfyUiApiClient(
             .ifBlank { obj.stringField("state") }
             .ifBlank { "queued" }
 
-        val explicitProgress = obj.floatField("progress") ?: obj.floatField("percent")
-        val normalizedProgress = if (explicitProgress != null) {
-            when {
+        val explicitProgress = obj.floatField("progress")
+        val explicitPercent = obj.floatField("percent")
+        val normalizedProgress = when {
+            explicitProgress != null -> when {
                 explicitProgress > 1f -> (explicitProgress / 100f).coerceIn(0f, 1f)
                 explicitProgress < 0f -> 0f
                 else -> explicitProgress
             }
-        } else {
-            parseProgressFromStatus(status)
+            explicitPercent != null -> (explicitPercent / 100f).coerceIn(0f, 1f)
+            else -> parseProgressFromStatus(status)
         }
 
         return RemoteDownloadTask(

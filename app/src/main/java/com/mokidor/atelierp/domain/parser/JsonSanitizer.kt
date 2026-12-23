@@ -124,3 +124,143 @@ object JsonSanitizer {
     private fun isValueDelimiter(ch: Char): Boolean =
         ch == ',' || ch == '}' || ch == ']' || ch.isWhitespace()
 }
+
+/**
+ * Result of capping a prompt row's `workflowApiJson` + `workflowUiJson` pair against
+ * Room / Android `CursorWindow`'s 2 MB UTF-8 byte row limit.
+ */
+data class CappedWorkflowJson(
+    val workflowApiJson: String?,
+    val workflowUiJson: String?,
+    val droppedApi: Boolean = false,
+    val droppedUi: Boolean = false,
+) {
+    val anyDropped: Boolean
+        get() = droppedApi || droppedUi
+
+    val warningNotice: String?
+        get() = when {
+            !anyDropped -> null
+            droppedUi && !droppedApi && workflowApiJson != null ->
+                "${WorkflowStorageGuard.WORKFLOW_TOO_LARGE_NOTICE}（已保留可执行 API 工作流）"
+            else -> WorkflowStorageGuard.WORKFLOW_TOO_LARGE_NOTICE
+        }
+}
+
+/**
+ * Guards persisted workflow JSON columns against exceeding Room / Android `CursorWindow`
+ * 2 MB row size limits (`SQLiteBlobTooBigException`), counting actual UTF-8 byte length across
+ * BOTH `workflowApiJson` and `workflowUiJson` combined.
+ */
+object WorkflowStorageGuard {
+    const val MAX_COMBINED_WORKFLOW_UTF8_BYTES: Int = 1_200_000
+    const val MAX_STORED_WORKFLOW_CHARS: Int = 512_000
+    const val WORKFLOW_TOO_LARGE_NOTICE: String = "工作流过大，未保存"
+
+    /**
+     * Computes exact UTF-8 encoded byte length in O(N) without allocating a `ByteArray`.
+     */
+    fun utf8ByteLength(text: String): Int {
+        var total = 0
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            val c = text[i].code
+            when {
+                c < 0x80 -> {
+                    total += 1
+                    i += 1
+                }
+                c < 0x800 -> {
+                    total += 2
+                    i += 1
+                }
+                c in 0xD800..0xDBFF && i + 1 < len && text[i + 1].code in 0xDC00..0xDFFF -> {
+                    total += 4
+                    i += 2
+                }
+                else -> {
+                    total += 3
+                    i += 1
+                }
+            }
+        }
+        return total
+    }
+
+    /**
+     * Caps a single workflow JSON column against [maxUtf8Bytes] (defaults to
+     * [MAX_COMBINED_WORKFLOW_UTF8_BYTES]). Prefer [capPair] when saving both API and UI columns
+     * into the same Room row.
+     */
+    fun capOrNull(
+        json: String?,
+        maxUtf8Bytes: Int = MAX_COMBINED_WORKFLOW_UTF8_BYTES,
+    ): String? {
+        val trimmed = json?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return if (utf8ByteLength(trimmed) <= maxUtf8Bytes) trimmed else null
+    }
+
+    /**
+     * Caps the combined UTF-8 byte size of [apiJson] + [uiJson] to [maxCombinedUtf8Bytes]
+     * (default `1_200_000` bytes ≈ 1.2 MB).
+     *
+     * When the combined size exceeds the budget, drops the larger column first (preferring to
+     * preserve the executable [apiJson] on a tie). Drops both if neither fits individually.
+     */
+    fun capPair(
+        apiJson: String?,
+        uiJson: String?,
+        maxCombinedUtf8Bytes: Int = MAX_COMBINED_WORKFLOW_UTF8_BYTES,
+    ): CappedWorkflowJson {
+        val cleanApi = apiJson?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanUi = uiJson?.trim()?.takeIf { it.isNotEmpty() }
+
+        val apiBytes = cleanApi?.let(::utf8ByteLength) ?: 0
+        val uiBytes = cleanUi?.let(::utf8ByteLength) ?: 0
+
+        if (apiBytes + uiBytes <= maxCombinedUtf8Bytes) {
+            return CappedWorkflowJson(
+                workflowApiJson = cleanApi,
+                workflowUiJson = cleanUi,
+                droppedApi = false,
+                droppedUi = false,
+            )
+        }
+
+        val dropUiFirst = uiBytes >= apiBytes
+        return if (dropUiFirst) {
+            if (cleanApi != null && apiBytes <= maxCombinedUtf8Bytes) {
+                CappedWorkflowJson(
+                    workflowApiJson = cleanApi,
+                    workflowUiJson = null,
+                    droppedApi = false,
+                    droppedUi = cleanUi != null,
+                )
+            } else {
+                CappedWorkflowJson(
+                    workflowApiJson = null,
+                    workflowUiJson = null,
+                    droppedApi = cleanApi != null,
+                    droppedUi = cleanUi != null,
+                )
+            }
+        } else {
+            if (cleanUi != null && uiBytes <= maxCombinedUtf8Bytes) {
+                CappedWorkflowJson(
+                    workflowApiJson = null,
+                    workflowUiJson = cleanUi,
+                    droppedApi = cleanApi != null,
+                    droppedUi = false,
+                )
+            } else {
+                CappedWorkflowJson(
+                    workflowApiJson = null,
+                    workflowUiJson = null,
+                    droppedApi = cleanApi != null,
+                    droppedUi = cleanUi != null,
+                )
+            }
+        }
+    }
+}

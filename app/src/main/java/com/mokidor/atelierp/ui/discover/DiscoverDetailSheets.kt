@@ -255,6 +255,7 @@ internal fun DiscoveryMediaSurface(
 internal fun ImageDetailBottomSheet(
     item: DiscoveryImageItem,
     globalBlurNsfw: Boolean,
+    hideNsfw: Boolean = false,
     isPerformingAction: Boolean,
     actionProgressMessage: String? = null,
     collectedPromptId: String? = null,
@@ -269,7 +270,9 @@ internal fun ImageDetailBottomSheet(
     onCopiedFeedback: (String) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var localBlur by remember(item.id, globalBlurNsfw) { mutableStateOf(globalBlurNsfw) }
+    var localBlur by remember(item.id, globalBlurNsfw, hideNsfw) {
+        mutableStateOf(if (hideNsfw) true else globalBlurNsfw)
+    }
     val clipboard = LocalClipboardManager.current
     val isVideo = DiscoveryContentFilterMatcher.isVideo(item)
     val hasWorkflow = DiscoveryContentFilterMatcher.hasWorkflow(item)
@@ -343,7 +346,7 @@ internal fun ImageDetailBottomSheet(
                     url = item.url,
                     isVideo = isVideo,
                     isNsfw = item.isNsfw,
-                    shouldBlur = localBlur,
+                    shouldBlur = if (hideNsfw) true else localBlur,
                     contentDescription = "作品预览",
                     mediaType = item.mediaType,
                     contentScale = ContentScale.Fit,
@@ -378,8 +381,8 @@ internal fun ImageDetailBottomSheet(
                     }
                 }
 
-                // Local unblur toggle
-                if (item.isNsfw) {
+                // Local unblur toggle (disabled when hideNsfw safe mode is active)
+                if (item.isNsfw && !hideNsfw) {
                     Surface(
                         onClick = { localBlur = !localBlur },
                         color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.85f),
@@ -928,6 +931,7 @@ private fun dependencyCategoryBadgeColors(canonicalSubdir: String): Pair<Color, 
 internal fun ModelDetailBottomSheet(
     model: DiscoveryModelItem,
     globalBlurNsfw: Boolean,
+    hideNsfw: Boolean = false,
     activeComfyServer: ComfyServerConfig?,
     isPerformingAction: Boolean,
     collectedPromptId: String? = null,
@@ -948,20 +952,27 @@ internal fun ModelDetailBottomSheet(
     val clipboard = LocalClipboardManager.current
     var selectedVersionIdx by remember(model.id) { mutableIntStateOf(0) }
     val version = model.versions.getOrNull(selectedVersionIdx)
-    val initialPreviewIdx = remember(model.id, model.selectedPreview, selectedVersionIdx) {
+    val visiblePreviews = remember(version?.previewImages, hideNsfw) {
+        val raw = version?.previewImages.orEmpty()
+        if (hideNsfw) raw.filterNot { it.isNsfw } else raw
+    }
+    val hiddenNsfwPreviewCount = ((version?.previewImages?.size ?: 0) - visiblePreviews.size).coerceAtLeast(0)
+    val initialPreviewIdx = remember(model.id, model.selectedPreview, selectedVersionIdx, visiblePreviews) {
         val target = if (selectedVersionIdx == 0) model.selectedPreview else null
-        if (target == null || version == null) {
+        if (target == null || visiblePreviews.isEmpty()) {
             0
         } else {
-            version.previewImages.indexOfFirst {
+            visiblePreviews.indexOfFirst {
                 (target.id.isNotBlank() && it.id == target.id) || it.url == target.url
             }.takeIf { it >= 0 } ?: 0
         }
     }
-    var selectedPreviewIdx by remember(model.id, selectedVersionIdx, initialPreviewIdx) {
+    var selectedPreviewIdx by remember(model.id, selectedVersionIdx, initialPreviewIdx, hideNsfw) {
         mutableIntStateOf(initialPreviewIdx)
     }
-    var localBlur by remember(model.id, globalBlurNsfw) { mutableStateOf(globalBlurNsfw) }
+    var localBlur by remember(model.id, globalBlurNsfw, hideNsfw) {
+        mutableStateOf(if (hideNsfw) true else globalBlurNsfw)
+    }
 
     val availableDirs = activeComfyServer?.capabilities?.colabDownloadDirs.orEmpty()
     val primaryFileName = remember(version) {
@@ -1238,8 +1249,9 @@ internal fun ModelDetailBottomSheet(
                     }
                 }
 
-                // Preview gallery & sample prompt collection
-                val selectedPreview = version.previewImages.getOrNull(selectedPreviewIdx)
+                // Preview gallery & sample prompt collection (filtered strictly by hideNsfw)
+                val safePreviewIdx = selectedPreviewIdx.coerceIn(0, (visiblePreviews.size - 1).coerceAtLeast(0))
+                val selectedPreview = visiblePreviews.getOrNull(safePreviewIdx)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1247,11 +1259,11 @@ internal fun ModelDetailBottomSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "示例预览（${version.previewImages.size}）",
+                            text = "示例预览（${visiblePreviews.size}）",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
-                        if (version.previewImages.any { it.isNsfw }) {
+                        if (!hideNsfw && visiblePreviews.any { it.isNsfw }) {
                             TextButton(
                                 onClick = { localBlur = !localBlur },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -1267,13 +1279,19 @@ internal fun ModelDetailBottomSheet(
                                     style = MaterialTheme.typography.labelMedium,
                                 )
                             }
+                        } else if (hideNsfw && hiddenNsfwPreviewCount > 0) {
+                            Text(
+                                text = "已隐藏 $hiddenNsfwPreviewCount 张 NSFW 预览",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
 
-                    if (version.previewImages.isNotEmpty()) {
+                    if (visiblePreviews.isNotEmpty()) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            itemsIndexed(version.previewImages) { idx, preview ->
-                                val isSelected = idx == selectedPreviewIdx
+                            itemsIndexed(visiblePreviews) { idx, preview ->
+                                val isSelected = idx == safePreviewIdx
                                 Box(
                                     modifier = Modifier
                                         .size(width = 112.dp, height = 148.dp)
@@ -1293,7 +1311,7 @@ internal fun ModelDetailBottomSheet(
                                         url = preview.url,
                                         isVideo = preview.isVideo,
                                         isNsfw = preview.isNsfw,
-                                        shouldBlur = localBlur,
+                                        shouldBlur = if (hideNsfw) true else localBlur,
                                         contentDescription = "示例 ${idx + 1}",
                                         mediaType = preview.mediaType,
                                         showBlurLabel = false,
@@ -1486,6 +1504,7 @@ internal fun ModelDetailBottomSheet(
 internal fun WorkflowDetailBottomSheet(
     model: DiscoveryModelItem,
     globalBlurNsfw: Boolean,
+    hideNsfw: Boolean = false,
     activeComfyServer: ComfyServerConfig?,
     isPerformingAction: Boolean,
     actionProgressMessage: String? = null,
@@ -1509,9 +1528,18 @@ internal fun WorkflowDetailBottomSheet(
     var selectedVersionIdx by remember(model.id) { mutableIntStateOf(0) }
     val version = model.versions.getOrNull(selectedVersionIdx)
     val workflowFileInfo = remember(model) { WorkflowFileClassifier.inspect(model) }
-    val coverPreview = (if (selectedVersionIdx == 0) model.selectedPreview else null)
-        ?: version?.previewImages?.firstOrNull()
-        ?: model.versions.firstOrNull()?.previewImages?.firstOrNull()
+    val coverPreview = remember(model, version, selectedVersionIdx, hideNsfw) {
+        val candidates = buildList {
+            if (selectedVersionIdx == 0) model.selectedPreview?.let(::add)
+            version?.previewImages?.let(::addAll)
+            model.versions.firstOrNull()?.previewImages?.let(::addAll)
+        }
+        if (hideNsfw) {
+            if (model.nsfw) null else candidates.firstOrNull { !it.isNsfw }
+        } else {
+            candidates.firstOrNull()
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1533,7 +1561,7 @@ internal fun WorkflowDetailBottomSheet(
                     url = coverPreview.url,
                     isVideo = coverPreview.isVideo,
                     isNsfw = coverPreview.isNsfw || model.nsfw,
-                    shouldBlur = globalBlurNsfw,
+                    shouldBlur = if (hideNsfw) true else globalBlurNsfw,
                     contentDescription = model.name,
                     mediaType = coverPreview.mediaType,
                     modifier = Modifier

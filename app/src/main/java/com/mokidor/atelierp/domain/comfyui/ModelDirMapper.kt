@@ -298,6 +298,115 @@ object ModelDirMapper {
         return matchAvailableDir(rule.dirAliases, availableDirs, expectedCanonicalDir = rule.canonicalDir)
     }
 
+    val CANONICAL_SUBDIRS: Set<String> = setOf(
+        "checkpoints",
+        "diffusion_models",
+        "text_encoders",
+        "clip",
+        "vae",
+        "loras",
+        "controlnet",
+        "upscale_models",
+        "clip_vision",
+        "embeddings",
+    )
+
+    val ALLOWED_MODEL_EXTENSIONS: Set<String> = setOf(
+        "safetensors",
+        "ckpt",
+        "gguf",
+        "pt",
+        "pth",
+        "bin",
+        "sft",
+        "onnx",
+    )
+
+    private val NORMALIZE_REGEX = Regex("""[^a-z0-9]""")
+
+    /**
+     * Returns `true` only when [raw] is a single safe directory token (no path separators,
+     * traversal segments, colons, or control characters) whose lowercase name is in [CANONICAL_SUBDIRS].
+     */
+    fun isSafeSubdirToken(raw: String): Boolean {
+        if (raw.any { it.isISOControl() }) return false
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed == "." || trimmed == ".." || trimmed.contains("..")) return false
+        if (trimmed.any { ch -> ch == '/' || ch == '\\' || ch == ':' }) {
+            return false
+        }
+        return trimmed.lowercase() in CANONICAL_SUBDIRS
+    }
+
+    /**
+     * Validates and normalizes [raw] into a safe ComfyUI model subdirectory.
+     *
+     * Never returns `..` or raw untrusted paths: rejects traversal segments, colons, control
+     * characters, and non-canonical directories. When [availableDirs] is non-empty, requires a
+     * match against sanitized entries in [availableDirs].
+     */
+    fun sanitizeSafeSubdir(
+        raw: String?,
+        availableDirs: List<String> = emptyList(),
+    ): String? {
+        if (raw == null || raw.any { it.isISOControl() }) return null
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val canonical = extractSafeCanonicalSubdir(trimmed) ?: return null
+
+        if (availableDirs.isEmpty()) {
+            return canonical
+        }
+
+        val safeAvailable = availableDirs
+            .filterNot { it.any(Char::isISOControl) }
+            .map { it.trim() }
+            .filter { entry -> extractSafeCanonicalSubdir(entry) != null }
+        if (safeAvailable.isEmpty()) return null
+
+        val rule = findRule(canonical)
+        val aliases = rule?.dirAliases ?: listOf(canonical)
+        return matchAvailableDir(aliases, safeAvailable, expectedCanonicalDir = rule?.canonicalDir)
+    }
+
+    /**
+     * Returns `true` only when [raw] is a safe bare model filename (no `/`, `\`, `..`, `:`, or
+     * control characters) with an extension in [ALLOWED_MODEL_EXTENSIONS].
+     */
+    fun isSafeModelFileName(raw: String?): Boolean {
+        if (raw == null || raw.any { it.isISOControl() }) return false
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed == "." || trimmed == ".." || trimmed.contains("..")) return false
+        if (trimmed.any { ch -> ch == '/' || ch == '\\' || ch == ':' }) {
+            return false
+        }
+        val lastDot = trimmed.lastIndexOf('.')
+        if (lastDot <= 0 || lastDot == trimmed.lastIndex) return false
+        val ext = trimmed.substring(lastDot + 1).lowercase()
+        return ext in ALLOWED_MODEL_EXTENSIONS
+    }
+
+    private fun extractSafeCanonicalSubdir(raw: String): String? {
+        if (raw.any { it.isISOControl() }) return null
+        val trimmed = raw.trim().trimEnd('/', '\\')
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { ch -> ch == ':' }) return null
+        val segments = trimmed.split('/', '\\')
+        if (segments.any { seg -> seg.isEmpty() || seg == "." || seg == ".." || seg.contains("..") }) {
+            return null
+        }
+        val leaf = when (segments.size) {
+            1 -> segments[0]
+            2 -> if (segments[0].equals("models", ignoreCase = true)) segments[1] else return null
+            else -> return null
+        }
+        val normalized = normalizeSubdir(leaf)?.takeIf { it in CANONICAL_SUBDIRS }
+        if (normalized != null) return normalized
+        return leaf.lowercase().takeIf { it in CANONICAL_SUBDIRS }
+    }
+
     private fun isVaeMetadata(fileName: String, modelName: String): Boolean {
         val base = fileName.replace('\\', '/').substringAfterLast('/').trim().lowercase()
         if (base in aeExactBasenames) return true
@@ -352,9 +461,11 @@ object ModelDirMapper {
         // Pass 2: normalized token match (ignoring underscores, hyphens, spaces).
         for (alias in aliases) {
             val aliasNorm = normalizeToken(alias)
+            if (aliasNorm.isEmpty()) continue
             cleanDirs.firstOrNull { dir ->
                 val leaf = dir.trim().trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
-                normalizeToken(leaf) == aliasNorm
+                val leafNorm = normalizeToken(leaf)
+                leafNorm.isNotEmpty() && leafNorm == aliasNorm
             }?.let { return it }
         }
 
@@ -365,6 +476,7 @@ object ModelDirMapper {
             cleanDirs.firstOrNull { dir ->
                 val leaf = dir.trim().trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
                 val leafNorm = normalizeToken(leaf)
+                if (leafNorm.isEmpty()) return@firstOrNull false
                 if (expectedCanonicalDir != null) {
                     val exactOwner = rules.firstOrNull { leafNorm in it.typeKeywords }?.canonicalDir
                     if (exactOwner != null && exactOwner != expectedCanonicalDir) {
@@ -400,5 +512,5 @@ object ModelDirMapper {
     }
 
     private fun normalizeToken(raw: String): String =
-        raw.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+        raw.lowercase().replace(NORMALIZE_REGEX, "")
 }

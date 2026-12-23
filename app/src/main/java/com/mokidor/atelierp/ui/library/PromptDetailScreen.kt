@@ -248,6 +248,8 @@ fun PromptDetailScreen(
     val hiddenNsfwImageCount = detailViewData?.hiddenNsfwImageCount ?: 0
     val prompt = promptWithImages?.prompt
 
+    val isNsfwHidden = hideNsfw && prompt?.isNsfw == true
+
     val hasWorkflowOrResources = prompt != null && (
         !prompt.workflowApiJson.isNullOrBlank() ||
             !prompt.workflowUiJson.isNullOrBlank() ||
@@ -257,12 +259,13 @@ fun PromptDetailScreen(
     LaunchedEffect(
         prompt?.id,
         hasWorkflowOrResources,
+        isNsfwHidden,
         prompt?.workflowApiJson,
         prompt?.workflowUiJson,
         activeComfyServer?.id,
     ) {
         val current = prompt ?: return@LaunchedEffect
-        if (hasWorkflowOrResources) {
+        if (hasWorkflowOrResources && !isNsfwHidden) {
             viewModel.inspectPromptDependencies(current)
         }
     }
@@ -283,34 +286,42 @@ fun PromptDetailScreen(
                     }
                 },
                 title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    if (isNsfwHidden) {
                         Text(
-                            text = prompt?.title?.ifBlank { "提示词详情" } ?: "提示词详情",
+                            text = "隐私内容已隐藏",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (prompt?.isNsfw == true) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MaterialTheme.colorScheme.errorContainer,
-                            ) {
-                                Text(
-                                    text = "NSFW",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = prompt?.title?.ifBlank { "提示词详情" } ?: "提示词详情",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (prompt?.isNsfw == true) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                ) {
+                                    Text(
+                                        text = "NSFW",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                         }
                     }
                 },
                 actions = {
-                    if (prompt != null) {
+                    if (prompt != null && !isNsfwHidden) {
                         IconButton(onClick = { onEditPrompt(prompt.id) }) {
                             Icon(
                                 imageVector = Icons.Rounded.Edit,
@@ -446,6 +457,15 @@ fun PromptDetailScreen(
                             }
                         }
                     }
+                } else if (isNsfwHidden) {
+                    NsfwHiddenPromptShield(
+                        onDisableHideNsfw = { viewModel.setHideNsfw(false) },
+                        onNavigateBack = onNavigateBack,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                            .padding(24.dp),
+                    )
                 } else {
                     val activeDependencyState = if (dependencySyncState.promptId == prompt.id) {
                         dependencySyncState
@@ -527,7 +547,7 @@ fun PromptDetailScreen(
         }
     }
 
-    if (showDeleteConfirm && prompt != null) {
+    if (showDeleteConfirm && prompt != null && !isNsfwHidden) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("确认删除提示词？") },
@@ -557,7 +577,7 @@ fun PromptDetailScreen(
         )
     }
 
-    if (showClearWorkflowConfirm && prompt != null) {
+    if (showClearWorkflowConfirm && prompt != null && !isNsfwHidden) {
         ClearWorkflowConfirmDialog(
             onDismiss = { showClearWorkflowConfirm = false },
             onConfirm = { clearResources ->
@@ -571,7 +591,7 @@ fun PromptDetailScreen(
     }
 
     pendingManualUrlItem?.let { item ->
-        if (prompt != null) {
+        if (prompt != null && !isNsfwHidden) {
             ManualDependencyUrlDialog(
                 item = item,
                 onDismiss = { pendingManualUrlItem = null },
@@ -589,7 +609,7 @@ fun PromptDetailScreen(
     }
 
     pendingRemoveResource?.let { target ->
-        if (prompt != null) {
+        if (prompt != null && !isNsfwHidden) {
             val label = target.fileName.ifBlank { target.name.ifBlank { "该依赖项" } }
             AlertDialog(
                 onDismissRequest = { pendingRemoveResource = null },
@@ -620,32 +640,34 @@ fun PromptDetailScreen(
     }
 
     pendingDeleteThumbnailImage?.let { targetImage ->
-        AlertDialog(
-            onDismissRequest = { pendingDeleteThumbnailImage = null },
-            title = { Text("删除这张图片？") },
-            text = { Text("图片将从当前提示词的本地图库中永久移除，封面图与 NSFW 状态会自动更新。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingDeleteThumbnailImage = null
-                        viewModel.deleteImage(targetImage)
-                    },
-                ) {
-                    Text(
-                        text = "确认删除",
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteThumbnailImage = null }) {
-                    Text("取消")
-                }
-            },
-        )
+        if (!isNsfwHidden) {
+            AlertDialog(
+                onDismissRequest = { pendingDeleteThumbnailImage = null },
+                title = { Text("删除这张图片？") },
+                text = { Text("图片将从当前提示词的本地图库中永久移除，封面图与 NSFW 状态会自动更新。") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingDeleteThumbnailImage = null
+                            viewModel.deleteImage(targetImage)
+                        },
+                    ) {
+                        Text(
+                            text = "确认删除",
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteThumbnailImage = null }) {
+                        Text("取消")
+                    }
+                },
+            )
+        }
     }
 
-    if (showWorkflowPreviewDialog && prompt != null) {
+    if (showWorkflowPreviewDialog && prompt != null && !isNsfwHidden) {
         WorkflowJsonPreviewDialog(
             promptTitle = prompt.title,
             promptId = prompt.id,
@@ -2709,13 +2731,96 @@ private fun DetailSectionCard(
     }
 }
 
+@Composable
+private fun NsfwHiddenPromptShield(
+    onDisableHideNsfw: () -> Unit,
+    onNavigateBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier,
+        contentAlignment = Alignment.Center,
+    ) {
+        Card(
+            shape = MaterialTheme.shapes.large,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(60.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = "此条目已标记为 NSFW，当前已隐藏",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "全局 NSFW 隐藏模式已开启，标题、提示词正文、工作流、依赖清单与图库内容均已隐藏保护。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onDisableHideNsfw,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("关闭 NSFW 隐藏模式查看")
+                    }
+                    OutlinedButton(
+                        onClick = onNavigateBack,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("返回")
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun writeShareableJsonFile(
     context: Context,
     fileName: String,
     jsonContent: String,
 ): Result<Uri> = runCatching {
     val shareDir = File(context.cacheDir, "share_cache").apply { mkdirs() }
-    val safeName = if (fileName.endsWith(".json", ignoreCase = true)) fileName else "$fileName.json"
+    pruneShareCacheDir(shareDir)
+    val leafName = fileName.substringAfterLast('/').substringAfterLast('\\')
+    val safeName = if (leafName.endsWith(".json", ignoreCase = true)) leafName else "$leafName.json"
     val outFile = File(shareDir, safeName)
     outFile.writeText(jsonContent, StandardCharsets.UTF_8)
     val authority = "${context.packageName}.fileprovider"

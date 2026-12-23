@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -118,6 +119,16 @@ fun LightboxScreen(
     }
     val loadState by promptFlow.collectAsStateWithLifecycle(initialValue = LightboxLoadState.Loading)
 
+    var hasNavigatedBack by remember { mutableStateOf(false) }
+    val navigateBackOnce: () -> Unit = remember(onNavigateBack) {
+        {
+            if (!hasNavigatedBack) {
+                hasNavigatedBack = true
+                onNavigateBack()
+            }
+        }
+    }
+
     LaunchedEffect(libraryUiState.userMessage) {
         val msg = libraryUiState.userMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
@@ -151,7 +162,7 @@ fun LightboxScreen(
 
                 if (promptWithImages == null || images.isEmpty()) {
                     LaunchedEffect(promptWithImages, images.isEmpty()) {
-                        onNavigateBack()
+                        navigateBackOnce()
                     }
                 } else {
                     LightboxPagerViewer(
@@ -161,7 +172,7 @@ fun LightboxScreen(
                         coverImageId = promptWithImages.coverImage?.id,
                         initialIndex = initialIndex,
                         snackbarHostState = snackbarHostState,
-                        onNavigateBack = onNavigateBack,
+                        onNavigateBack = navigateBackOnce,
                         onSetCover = { image ->
                             viewModel.setCoverImage(promptId, image.id)
                         },
@@ -200,7 +211,7 @@ fun LightboxScreen(
                             val isLastImage = images.size <= 1
                             viewModel.deleteImage(image) {
                                 if (isLastImage) {
-                                    onNavigateBack()
+                                    navigateBackOnce()
                                 }
                             }
                         },
@@ -296,6 +307,7 @@ private fun LightboxPagerViewer(
                         ),
                     )
                     .statusBarsPadding()
+                    .displayCutoutPadding()
                     .padding(horizontal = 8.dp, vertical = 8.dp),
             ) {
                 Row(
@@ -639,6 +651,33 @@ private fun clampPanOffset(
     )
 }
 
+internal fun pruneShareCacheDir(
+    shareDir: File,
+    nowMillis: Long = System.currentTimeMillis(),
+    maxAgeMillis: Long = 24L * 60L * 60L * 1000L,
+    maxFilesToKeep: Int = 10,
+) {
+    runCatching {
+        val files = shareDir.listFiles()?.filter { it.isFile } ?: return
+        val cutoff = nowMillis - maxAgeMillis
+        val survivors = mutableListOf<File>()
+        for (file in files) {
+            if (file.lastModified() < cutoff) {
+                file.delete()
+            } else {
+                survivors.add(file)
+            }
+        }
+        val keepBeforeWrite = (maxFilesToKeep - 1).coerceAtLeast(0)
+        if (survivors.size > keepBeforeWrite) {
+            survivors
+                .sortedByDescending { it.lastModified() }
+                .drop(keepBeforeWrite)
+                .forEach { it.delete() }
+        }
+    }
+}
+
 private fun resolveShareableUri(context: Context, sourceFile: File): Result<Uri> = runCatching {
     require(sourceFile.isFile) { "本地图片文件不存在，无法分享" }
     val authority = "${context.packageName}.fileprovider"
@@ -647,6 +686,7 @@ private fun resolveShareableUri(context: Context, sourceFile: File): Result<Uri>
     } catch (_: IllegalArgumentException) {
         // Fallback into configured <cache-path name="share_cache" path="share_cache/" />
         val shareDir = File(context.cacheDir, "share_cache").apply { mkdirs() }
+        pruneShareCacheDir(shareDir)
         val ext = sourceFile.extension.ifBlank { "png" }
         val targetFile = File(shareDir, "share_${System.currentTimeMillis()}.$ext")
         sourceFile.copyTo(targetFile, overwrite = true)

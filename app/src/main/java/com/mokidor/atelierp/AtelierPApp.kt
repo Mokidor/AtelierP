@@ -45,7 +45,7 @@ class AtelierPApp : Application(), SingletonImageLoader.Factory {
             }
             .diskCache {
                 DiskCache.Builder()
-                    .directory(File(filesDir, COIL_DISK_CACHE_DIR).toOkioPath())
+                    .directory(File(cacheDir, COIL_DISK_CACHE_DIR).toOkioPath())
                     .maxSizeBytes(DISK_CACHE_MAX_BYTES)
                     .build()
             }

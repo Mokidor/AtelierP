@@ -43,5 +43,5 @@ fun WorkflowTemplate.toEntity(): WorkflowTemplateEntity = WorkflowTemplateEntity
     apiPromptJson = apiPromptJson,
     createdAt = createdAt,
     updatedAt = updatedAt,
-    contentFingerprint = contentFingerprint?.trim()?.takeIf { it.isNotEmpty() },
+    contentFingerprint = contentFingerprint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
 )

@@ -13,9 +13,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release tag name (used for workflow_dispatch)'
+        description: 'Release tag name (required for workflow_dispatch when create_release is true)'
         type: string
-        default: 'v1.2.0'
+        default: ''
 
 permissions:
   contents: read
@@ -102,8 +102,19 @@ jobs:
           SECRET_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          IS_TAG_RELEASE=false
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            IS_TAG_RELEASE=true
+          else
+            if [ -z "${INPUT_RELEASE_TAG}" ]; then
+              echo "Error: workflow_dispatch with create_release=true requires an explicit non-empty release_tag input."
+              exit 1
+            fi
+          fi
+
           if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
             if [ -z "${SECRET_KEYSTORE_PASSWORD}" ] || [ -z "${SECRET_KEY_ALIAS}" ] || [ -z "${SECRET_KEY_PASSWORD}" ]; then
               echo "ANDROID_KEYSTORE_BASE64 is set, but KEYSTORE_PASSWORD, KEY_ALIAS, or KEY_PASSWORD is missing."
@@ -119,6 +130,9 @@ jobs:
               echo "SIGNING_MODE=maintainer"
             } >> "$GITHUB_ENV"
             echo "Using maintainer signing keystore from GitHub Secrets."
+          elif [ "${IS_TAG_RELEASE}" = "true" ]; then
+            echo "Error: Official tag release (${GITHUB_REF_NAME}) requires all 4 signing secrets (ANDROID_KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD). Refusing ephemeral keystore fallback."
+            exit 1
           else
             KEYSTORE_PATH="${RUNNER_TEMP}/atelierp-ephemeral-release.p12"
             EPHEMERAL_PASS="$(openssl rand -hex 24)"
@@ -140,7 +154,7 @@ jobs:
               echo "KEY_PASSWORD=${EPHEMERAL_PASS}"
               echo "SIGNING_MODE=ephemeral"
             } >> "$GITHUB_ENV"
-            echo "ANDROID_KEYSTORE_BASE64 not configured; generated ephemeral PKCS12 release keystore."
+            echo "ANDROID_KEYSTORE_BASE64 not configured for workflow_dispatch; generated ephemeral PKCS12 release keystore."
           fi
 
       - name: Run unit tests and assemble signed release APKs
@@ -192,7 +206,11 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="${INPUT_RELEASE_TAG:-v1.2.0}"
+            TAG="${INPUT_RELEASE_TAG}"
+            if [ -z "${TAG}" ]; then
+              echo "Error: release_tag input must be explicitly specified for workflow_dispatch releases."
+              exit 1
+            fi
           fi
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
 
@@ -291,6 +309,13 @@ jobs:
             app/build/outputs/apk/release/*-release.apk
             app/build/outputs/apk/release/SHA256SUMS.txt
             app/build/outputs/apk/release/release-manifest.json
+          if-no-files-found: error
+
+      - name: Upload R8 ProGuard mapping artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: atelierp-release-r8-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
           if-no-files-found: error
 
       - name: Publish GitHub Release

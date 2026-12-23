@@ -352,6 +352,7 @@ fun DiscoverScreen(
         ImageDetailBottomSheet(
             item = selectedImage,
             globalBlurNsfw = uiState.blurNsfw,
+            hideNsfw = uiState.hideNsfw,
             isPerformingAction = uiState.isPerformingAction,
             actionProgressMessage = uiState.actionProgressMessage,
             collectedPromptId = collectedId,
@@ -413,6 +414,7 @@ fun DiscoverScreen(
             WorkflowDetailBottomSheet(
                 model = selectedModel,
                 globalBlurNsfw = uiState.blurNsfw,
+                hideNsfw = uiState.hideNsfw,
                 activeComfyServer = uiState.activeComfyServer,
                 isPerformingAction = uiState.isPerformingAction,
                 actionProgressMessage = uiState.actionProgressMessage,
@@ -458,6 +460,7 @@ fun DiscoverScreen(
             ModelDetailBottomSheet(
                 model = selectedModel,
                 globalBlurNsfw = uiState.blurNsfw,
+                hideNsfw = uiState.hideNsfw,
                 activeComfyServer = uiState.activeComfyServer,
                 isPerformingAction = uiState.isPerformingAction,
                 collectedPromptId = collectedId,
@@ -1958,6 +1961,7 @@ private fun ModelGridFeed(
                 model = model,
                 isWorkflowTab = isWorkflowTab,
                 blurNsfw = blurNsfw,
+                hideNsfw = uiState.hideNsfw,
                 collectedPromptId = collectedPromptId,
                 importedRemoteWorkflow = importedRemoteWorkflow,
                 onClick = { onClickModel(model) },
@@ -1994,6 +1998,7 @@ private fun ModelFeedCard(
     model: DiscoveryModelItem,
     isWorkflowTab: Boolean,
     blurNsfw: Boolean,
+    hideNsfw: Boolean,
     collectedPromptId: String?,
     importedRemoteWorkflow: ComfyRemoteWorkflowInfo?,
     onClick: () -> Unit,
@@ -2009,7 +2014,12 @@ private fun ModelFeedCard(
     var quickMenuExpanded by remember { mutableStateOf(false) }
 
     val firstVersion = model.versions.firstOrNull()
-    val cover = model.selectedPreview ?: firstVersion?.previewImages?.firstOrNull()
+    val cover = if (hideNsfw) {
+        model.selectedPreview?.takeUnless { it.isNsfw }
+            ?: firstVersion?.previewImages?.firstOrNull { !it.isNsfw }
+    } else {
+        model.selectedPreview ?: firstVersion?.previewImages?.firstOrNull()
+    }
     val effectiveNsfw = model.nsfw || (cover?.isNsfw == true)
     val isWorkflowItem = isWorkflowTab ||
         model.type.equals("Workflows", ignoreCase = true) ||

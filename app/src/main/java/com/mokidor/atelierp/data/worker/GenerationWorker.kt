@@ -69,31 +69,31 @@ class GenerationWorker(
         val deps = GenerationWorkerDependencies.instance
             ?: return Result.retry()
 
-        val server = deps.serverRepository.getServerById(serverId)
-        if (server == null) {
-            val msg = "未找到对应的 ComfyUI 服务器配置，无法拉取生成结果。"
-            deps.generationOrchestrator.onWorkerFailed(comfyPromptId, msg)
-            GenerationNotificationHelper.showError(
-                context = applicationContext,
-                promptTitle = promptTitle,
-                errorMessage = msg,
-                promptId = promptId,
-                comfyPromptId = comfyPromptId,
-            )
-            return Result.failure(workDataOf(KEY_ERROR_MESSAGE to msg))
-        }
-
-        GenerationNotificationHelper.ensureChannel(applicationContext)
-        updateProgressStatus(
-            deps = deps,
-            comfyPromptId = comfyPromptId,
-            promptId = promptId,
-            promptTitle = promptTitle,
-            status = GenerationJobStatus.QUEUED,
-            statusText = applicationContext.getString(R.string.notification_generation_queued),
-        )
-
         return try {
+            val server = deps.serverRepository.getServerById(serverId)
+            if (server == null) {
+                val msg = "未找到对应的 ComfyUI 服务器配置，无法拉取生成结果。"
+                deps.generationOrchestrator.onWorkerFailed(comfyPromptId, msg)
+                GenerationNotificationHelper.showError(
+                    context = applicationContext,
+                    promptTitle = promptTitle,
+                    errorMessage = msg,
+                    promptId = promptId,
+                    comfyPromptId = comfyPromptId,
+                )
+                return Result.failure(workDataOf(KEY_ERROR_MESSAGE to msg))
+            }
+
+            GenerationNotificationHelper.ensureChannel(applicationContext)
+            updateProgressStatus(
+                deps = deps,
+                comfyPromptId = comfyPromptId,
+                promptId = promptId,
+                promptTitle = promptTitle,
+                status = GenerationJobStatus.QUEUED,
+                statusText = applicationContext.getString(R.string.notification_generation_queued),
+            )
+
             val pollOutcome = pollUntilOutputsReady(
                 deps = deps,
                 server = server,
@@ -138,6 +138,8 @@ class GenerationWorker(
                     )
                 }
 
+                PollOutcome.RetryLater -> Result.retry()
+
                 PollOutcome.Interrupted -> {
                     deps.generationOrchestrator.onWorkerInterrupted(comfyPromptId)
                     GenerationNotificationHelper.showInterrupted(
@@ -164,6 +166,8 @@ class GenerationWorker(
         } catch (ce: CancellationException) {
             GenerationNotificationHelper.cancelProgress(applicationContext)
             throw ce
+        } catch (_: TransientDownloadRetryException) {
+            Result.retry()
         } catch (t: Throwable) {
             val message = UserErrorMapper.toUserMessage(t)
             deps.generationOrchestrator.onWorkerFailed(comfyPromptId, message)
@@ -178,8 +182,11 @@ class GenerationWorker(
         }
     }
 
+    private class TransientDownloadRetryException(cause: Throwable) : Exception(cause)
+
     private sealed class PollOutcome {
         data class OutputsReady(val images: List<ComfyOutputImageRef>) : PollOutcome()
+        data object RetryLater : PollOutcome()
         data object Interrupted : PollOutcome()
         data class Failed(val message: String) : PollOutcome()
     }
@@ -199,11 +206,8 @@ class GenerationWorker(
 
         while (System.currentTimeMillis() < deadlineMs) {
             currentCoroutineContext().ensureActive()
-            if (isStopped) {
-                return PollOutcome.Interrupted
-            }
 
-            // Respect interruption/error already observed via live WebSocket for this prompt.
+            // Respect interruption/error already observed via live WebSocket or user interrupt for this prompt.
             val currentState = deps.generationOrchestrator.activeJobState.value
             if (currentState.comfyPromptId == comfyPromptId) {
                 if (currentState.status == GenerationJobStatus.INTERRUPTED) {
@@ -212,6 +216,11 @@ class GenerationWorker(
                 if (currentState.status == GenerationJobStatus.FAILED && !currentState.errorMessage.isNullOrBlank()) {
                     return PollOutcome.Failed(currentState.errorMessage)
                 }
+            }
+
+            // Differentiate WorkManager system stop (e.g. 10-min budget / OS constraint) from explicit user interrupt.
+            if (isStopped) {
+                return PollOutcome.RetryLater
             }
 
             val historyResult = deps.comfyUiRepository.fetchHistoryImages(server, comfyPromptId)
@@ -286,6 +295,14 @@ class GenerationWorker(
                                 if (finalImages.isNotEmpty()) {
                                     return PollOutcome.OutputsReady(finalImages)
                                 }
+                                // Workflows with non-image outputs (audio/text/no SaveImage) still succeed cleanly.
+                                val completedSuccess = runCatching {
+                                    deps.comfyUiRepository.isHistoryCompletedSuccessfully(server, comfyPromptId)
+                                        .getOrDefault(false)
+                                }.getOrDefault(false)
+                                if (completedSuccess) {
+                                    return PollOutcome.OutputsReady(emptyList())
+                                }
                                 val latestState = deps.generationOrchestrator.activeJobState.value
                                 return if (latestState.comfyPromptId == comfyPromptId &&
                                     latestState.status == GenerationJobStatus.FAILED &&
@@ -333,6 +350,8 @@ class GenerationWorker(
         outputs: List<ComfyOutputImageRef>,
         markOutputNsfw: Boolean,
     ): List<String> {
+        if (outputs.isEmpty()) return emptyList()
+
         updateProgressStatus(
             deps = deps,
             comfyPromptId = comfyPromptId,
@@ -355,7 +374,13 @@ class GenerationWorker(
             if (existing != null) {
                 savedPaths.add(existing.localPath)
             } else {
-                val bytes = deps.comfyUiRepository.downloadImageBytes(server, imgRef).getOrThrow()
+                val downloadResult = deps.comfyUiRepository.downloadImageBytes(server, imgRef)
+                val bytes = downloadResult.getOrElse { err ->
+                    if (!isTerminalError(err) && runAttemptCount < MAX_DOWNLOAD_RETRY_ATTEMPTS) {
+                        throw TransientDownloadRetryException(err)
+                    }
+                    throw err
+                }
                 val stored = deps.localImageStore.saveGeneratedImage(
                     bytes = bytes,
                     fileNameHint = imgRef.filename,
@@ -497,6 +522,7 @@ class GenerationWorker(
         private const val MAX_POLL_DELAY_MS = 4_000L
         private const val ABSENT_CONFIRMATION_POLLS = 2
         private const val MAX_CONSECUTIVE_NETWORK_ERRORS = 12
+        private const val MAX_DOWNLOAD_RETRY_ATTEMPTS = 3
         private const val MAX_POLL_DURATION_MS = 45L * 60L * 1_000L
 
         internal fun buildComfySourceRef(

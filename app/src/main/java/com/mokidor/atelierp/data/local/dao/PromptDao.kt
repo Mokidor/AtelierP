@@ -87,7 +87,7 @@ interface PromptDao {
     @Query(
         """
         SELECT * FROM prompts
-        WHERE canonicalSourceKey = :canonicalSourceKey COLLATE NOCASE
+        WHERE canonicalSourceKey = :canonicalSourceKey
         ORDER BY updatedAt DESC, createdAt DESC
         """,
     )
@@ -96,7 +96,7 @@ interface PromptDao {
     @Query(
         """
         SELECT * FROM prompts
-        WHERE workflowFingerprint = :workflowFingerprint COLLATE NOCASE
+        WHERE workflowFingerprint = :workflowFingerprint
         ORDER BY updatedAt DESC, createdAt DESC
         """,
     )

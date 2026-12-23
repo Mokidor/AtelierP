@@ -46,6 +46,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
@@ -102,6 +103,7 @@ data class StudioUiState(
 
     val boundPromptId: String? = null,
     val boundPromptTitle: String? = null,
+    val boundPromptIsNsfw: Boolean = false,
     val boundPromptImages: List<PromptImage> = emptyList(),
     val availablePrompts: List<PromptWithImages> = emptyList(),
 
@@ -155,7 +157,7 @@ data class StudioUiState(
     val batchSize: Int = 1,
     val writeBackSeed: Boolean = false,
     val markOutputNsfw: Boolean = false,
-    val hideNsfw: Boolean = false,
+    val hideNsfw: Boolean = true,
 
     val jobState: GenerationJobState = GenerationJobState(),
     val isSubmitting: Boolean = false,
@@ -236,9 +238,11 @@ class StudioViewModel(
     private fun observeHideNsfw() {
         val store = discoveryFilterStore ?: return
         viewModelScope.launch {
-            store.hideNsfw.collect { hide ->
-                _uiState.update { it.copy(hideNsfw = hide) }
-            }
+            store.hideNsfw
+                .catch { emit(true) }
+                .collect { hide ->
+                    _uiState.update { it.copy(hideNsfw = hide) }
+                }
         }
     }
 
@@ -330,6 +334,7 @@ class StudioViewModel(
                             state.copy(
                                 boundPromptId = null,
                                 boundPromptTitle = null,
+                                boundPromptIsNsfw = false,
                                 boundPromptImages = emptyList(),
                                 hasOriginalPromptWorkflow = false,
                                 matchedLoraCount = 0,
@@ -343,6 +348,7 @@ class StudioViewModel(
                             val base = state.copy(
                                 boundPromptId = updatedEntry.id,
                                 boundPromptTitle = updatedEntry.title,
+                                boundPromptIsNsfw = updatedEntry.isNsfw,
                                 boundPromptImages = promptWithImages.images,
                                 hasOriginalPromptWorkflow = !updatedEntry.workflowApiJson.isNullOrBlank(),
                             )
@@ -515,6 +521,7 @@ class StudioViewModel(
                 val updated = state.copy(
                     boundPromptId = entry.id,
                     boundPromptTitle = entry.title,
+                    boundPromptIsNsfw = entry.isNsfw,
                     boundPromptImages = loaded.images,
                     mode = targetMode,
                     unetName = inferred.unetName,
@@ -574,6 +581,7 @@ class StudioViewModel(
                 val base = state.copy(
                     boundPromptId = loaded.prompt.id,
                     boundPromptTitle = loaded.prompt.title,
+                    boundPromptIsNsfw = loaded.prompt.isNsfw,
                     boundPromptImages = loaded.images,
                     dependencySummary = if (promptChanged || !promptHasInspectableDependencies(loaded.prompt)) {
                         null
@@ -601,6 +609,7 @@ class StudioViewModel(
             it.copy(
                 boundPromptId = null,
                 boundPromptTitle = null,
+                boundPromptIsNsfw = false,
                 boundPromptImages = emptyList(),
                 hasOriginalPromptWorkflow = false,
                 matchedLoraCount = 0,
@@ -1209,9 +1218,9 @@ class StudioViewModel(
             return
         }
         val trimmedJson = apiPromptJson.trim()
-        val validation = validateWorkflowOrTemplate(trimmedJson)
-        if (validation.isFailure) {
-            onResult(Result.failure(validation.exceptionOrNull()!!))
+        val validationError = validateWorkflowOrTemplate(trimmedJson).exceptionOrNull()
+        if (validationError != null) {
+            onResult(Result.failure(validationError))
             return
         }
 
@@ -1503,11 +1512,12 @@ class StudioViewModel(
                     isNsfw = resolvedMarkNsfw,
                 )
                 val savedResult = runCatching { promptRepository.upsertPrompt(autoEntry) }
-                if (savedResult.isFailure) {
+                val saveError = savedResult.exceptionOrNull()
+                if (saveError != null) {
                     _uiState.update {
                         it.copy(
                             isSubmitting = false,
-                            workbenchError = "无法创建关联提示词条目：${UserErrorMapper.toUserMessage(savedResult.exceptionOrNull()!!)}",
+                            workbenchError = "无法创建关联提示词条目：${UserErrorMapper.toUserMessage(saveError)}",
                         )
                     }
                     return@launch
@@ -1519,6 +1529,7 @@ class StudioViewModel(
                     it.copy(
                         boundPromptId = saved.id,
                         boundPromptTitle = saved.title,
+                        boundPromptIsNsfw = saved.isNsfw,
                     )
                 }
                 saved.id

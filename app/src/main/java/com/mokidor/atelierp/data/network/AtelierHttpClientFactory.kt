@@ -117,8 +117,36 @@ object AtelierHttpClientFactory {
             .build()
 
     /**
+     * Validates a custom HTTP header name as RFC-safe ASCII token without echoing untrusted values.
+     */
+    fun validateHeaderNameOrThrow(rawName: String): String {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty() || !isSafeHeaderToken(trimmed)) {
+            throw AppError.Unknown(
+                "自定义认证头名称包含非法字符，请仅使用标准 ASCII 字符（如 X-API-Key）。",
+            )
+        }
+        return trimmed
+    }
+
+    /**
+     * Validates an HTTP authentication header value as printable ASCII (`0x20..0x7E` or `\t`)
+     * before passing it to OkHttp so invalid characters (e.g. `\u200B` zero-width space or
+     * full-width characters) fail with a redacted Chinese error that NEVER exposes the secret.
+     */
+    fun validateHeaderValueOrThrow(headerLabel: String, rawValue: String): String {
+        val cleaned = sanitizeHeaderValue(rawValue).trim()
+        if (!isPrintableAsciiHeaderValue(cleaned)) {
+            throw AppError.Unknown(
+                "认证头「$headerLabel」包含非法字符（如不可见空格或全角字符），请重新检查并粘贴纯 ASCII 密钥",
+            )
+        }
+        return cleaned
+    }
+
+    /**
      * Applies authentication headers to a ComfyUI server request for all 5 [AuthType] modes.
-     * Never logs secret values.
+     * Never logs or echoes secret values in errors.
      */
     fun applyServerAuth(
         requestBuilder: Request.Builder,
@@ -129,16 +157,18 @@ object AtelierHttpClientFactory {
             AuthType.NONE -> Unit
 
             AuthType.BEARER -> {
-                val token = secret?.token?.trim().orEmpty()
-                if (token.isNotEmpty()) {
-                    requestBuilder.header("Authorization", "Bearer $token")
+                val rawToken = secret?.token?.trim().orEmpty()
+                if (rawToken.isNotEmpty()) {
+                    val safeToken = validateHeaderValueOrThrow("Authorization", rawToken)
+                    requestBuilder.header("Authorization", "Bearer $safeToken")
                 }
             }
 
             AuthType.X_API_KEY -> {
-                val token = secret?.token?.trim().orEmpty()
-                if (token.isNotEmpty()) {
-                    requestBuilder.header("X-API-Key", token)
+                val rawToken = secret?.token?.trim().orEmpty()
+                if (rawToken.isNotEmpty()) {
+                    val safeToken = validateHeaderValueOrThrow("X-API-Key", rawToken)
+                    requestBuilder.header("X-API-Key", safeToken)
                 }
             }
 
@@ -154,12 +184,14 @@ object AtelierHttpClientFactory {
             }
 
             AuthType.CUSTOM_HEADER -> {
-                val headerName = server.customHeaderName.trim()
+                val rawHeaderName = server.customHeaderName.trim()
                     .ifBlank { secret?.headerName?.trim().orEmpty() }
-                val headerValue = secret?.headerValue?.trim().orEmpty()
+                val rawHeaderValue = secret?.headerValue?.trim().orEmpty()
                     .ifBlank { secret?.token?.trim().orEmpty() }
-                if (headerName.isNotEmpty() && headerValue.isNotEmpty() && isSafeHeaderToken(headerName)) {
-                    requestBuilder.header(headerName, sanitizeHeaderValue(headerValue))
+                if (rawHeaderName.isNotEmpty() && rawHeaderValue.isNotEmpty()) {
+                    val safeName = validateHeaderNameOrThrow(rawHeaderName)
+                    val safeValue = validateHeaderValueOrThrow(safeName, rawHeaderValue)
+                    requestBuilder.header(safeName, safeValue)
                 }
             }
         }
@@ -168,15 +200,16 @@ object AtelierHttpClientFactory {
 
     /**
      * Applies optional Bearer API key authentication to a discovery site request.
-     * Never logs the API key.
+     * Never logs or echoes the API key.
      */
     fun applyDiscoveryAuth(
         requestBuilder: Request.Builder,
         apiKey: String?,
     ): Request.Builder {
-        val trimmed = apiKey?.trim().orEmpty()
-        if (trimmed.isNotEmpty()) {
-            requestBuilder.header("Authorization", "Bearer ${sanitizeHeaderValue(trimmed)}")
+        val rawKey = apiKey?.trim().orEmpty()
+        if (rawKey.isNotEmpty()) {
+            val safeKey = validateHeaderValueOrThrow("Authorization", rawKey)
+            requestBuilder.header("Authorization", "Bearer $safeKey")
         }
         return requestBuilder
     }
@@ -231,6 +264,9 @@ object AtelierHttpClientFactory {
 
     private fun isSafeHeaderToken(name: String): Boolean =
         name.all { ch -> ch in '!'..'~' && ch != ':' }
+
+    private fun isPrintableAsciiHeaderValue(value: String): Boolean =
+        value.all { ch -> ch == '\t' || ch in '\u0020'..'\u007E' }
 
     private fun sanitizeHeaderValue(value: String): String =
         value.replace("\r", "").replace("\n", "")

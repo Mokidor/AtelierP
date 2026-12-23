@@ -25,6 +25,7 @@ import com.mokidor.atelierp.domain.repository.ServerRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -33,7 +34,7 @@ import java.util.UUID
 data class SettingsUiState(
     val servers: List<ComfyServerConfig> = emptyList(),
     val discoverySites: List<DiscoverySiteConfig> = emptyList(),
-    val hideNsfw: Boolean = false,
+    val hideNsfw: Boolean = true,
     val testingServerId: String? = null,
     val probeResults: Map<String, String> = emptyMap(),
     val probeSuccess: Map<String, Boolean> = emptyMap(),
@@ -54,7 +55,7 @@ class SettingsViewModel(
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
-    private val _hideNsfw = MutableStateFlow(false)
+    private val _hideNsfw = MutableStateFlow(true)
     val hideNsfw: StateFlow<Boolean> = _hideNsfw.asStateFlow()
 
     private val _dependencySettings = MutableStateFlow(DependencySyncSettings())
@@ -73,10 +74,12 @@ class SettingsViewModel(
         }
         discoveryFilterStore?.let { store ->
             viewModelScope.launch {
-                store.hideNsfw.collect { enabled ->
-                    _hideNsfw.value = enabled
-                    _uiState.update { it.copy(hideNsfw = enabled) }
-                }
+                store.hideNsfw
+                    .catch { emit(true) }
+                    .collect { enabled ->
+                        _hideNsfw.value = enabled
+                        _uiState.update { it.copy(hideNsfw = enabled) }
+                    }
             }
         }
         dependencySettingsStore?.let { store ->

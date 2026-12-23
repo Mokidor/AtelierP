@@ -387,6 +387,215 @@ class AppUpdateRepositoryImplTest {
     }
 
     @Test
+    fun `downloadAndVerifyApk rejects truncated APK on byte-size mismatch and cleans up corrupt file`() = runTest {
+        val truncatedBytes = "short-payload".toByteArray()
+        val rawApkUrl = server.url("/direct/app-arm64-v8a-release.apk").toString()
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/vnd.android.package-archive")
+                .setBody(Buffer().write(truncatedBytes)),
+        )
+
+        val cacheDir = File(tempDir, "cache")
+        val repository = AppUpdateRepositoryImpl(
+            cacheDir = cacheDir,
+            httpClient = OkHttpClient(),
+            proxyStatusProvider = fakeProxy(hasProxy = true),
+            preferencesStore = prefsStore,
+            currentVersionName = "1.0.0",
+            downloadCandidatesProvider = { rawUrl, proxyDetected, settings ->
+                UpdateUrlRouter.buildDownloadCandidates(
+                    rawDownloadUrl = rawUrl,
+                    proxyDetected = proxyDetected,
+                    settings = settings.copy(networkMode = UpdateNetworkMode.DIRECT),
+                )
+            },
+        )
+
+        val release = AppReleaseManifest(tagName = "v1.2.1", versionName = "1.2.1")
+        val asset = AppUpdateAsset(
+            name = "app-arm64-v8a-release.apk",
+            downloadUrl = rawApkUrl,
+            sizeBytes = truncatedBytes.size.toLong() + 1024L,
+            sha256 = null,
+        )
+
+        val states = repository.downloadAndVerifyApk(release, asset).toList()
+        assertTrue(states.any { it is AppUpdateDownloadState.Verifying })
+        val finalState = states.last()
+        assertTrue(finalState is AppUpdateDownloadState.Error, "Expected Error on size mismatch, got $finalState")
+        val err = finalState as AppUpdateDownloadState.Error
+        assertTrue(err.message.startsWith(AppUpdateRepositoryImpl.SIZE_MISMATCH_ERROR))
+
+        val updatesDir = File(cacheDir, AppUpdateRepositoryImpl.UPDATES_CACHE_DIR)
+        assertFalse(File(updatesDir, "app-arm64-v8a-release.apk").exists())
+        assertFalse(File(updatesDir, "app-arm64-v8a-release.apk.part").exists())
+    }
+
+    @Test
+    fun `downloadAndVerifyApk preserves Flow exception transparency when downstream collector throws`() = runTest {
+        val apkBytes = ByteArray(128 * 1024) { (it % 199).toByte() }
+        val rawApkUrl = server.url("/direct/app-arm64-v8a-release.apk").toString()
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/vnd.android.package-archive")
+                .setBody(Buffer().write(apkBytes)),
+        )
+
+        val cacheDir = File(tempDir, "cache")
+        val repository = AppUpdateRepositoryImpl(
+            cacheDir = cacheDir,
+            httpClient = OkHttpClient(),
+            proxyStatusProvider = fakeProxy(hasProxy = true),
+            preferencesStore = prefsStore,
+            currentVersionName = "1.0.0",
+            downloadCandidatesProvider = { rawUrl, proxyDetected, settings ->
+                UpdateUrlRouter.buildDownloadCandidates(
+                    rawDownloadUrl = rawUrl,
+                    proxyDetected = proxyDetected,
+                    settings = settings.copy(networkMode = UpdateNetworkMode.DIRECT),
+                )
+            },
+        )
+
+        val release = AppReleaseManifest(tagName = "v1.2.1", versionName = "1.2.1")
+        val asset = AppUpdateAsset(
+            name = "app-arm64-v8a-release.apk",
+            downloadUrl = rawApkUrl,
+            sizeBytes = apkBytes.size.toLong(),
+            sha256 = sha256Hex(apkBytes),
+        )
+
+        class DownstreamCollectorException : RuntimeException("downstream collector boom")
+
+        val emittedBeforeThrow = mutableListOf<AppUpdateDownloadState>()
+        var caught: Throwable? = null
+        try {
+            repository.downloadAndVerifyApk(release, asset).collect { state ->
+                emittedBeforeThrow.add(state)
+                if (state is AppUpdateDownloadState.Downloading) {
+                    throw DownstreamCollectorException()
+                }
+            }
+        } catch (t: Throwable) {
+            caught = t
+        }
+
+        assertTrue(
+            caught is DownstreamCollectorException,
+            "Expected DownstreamCollectorException to propagate transparently, got $caught",
+        )
+        assertFalse(emittedBeforeThrow.any { it is AppUpdateDownloadState.Error })
+
+        val updatesDir = File(cacheDir, AppUpdateRepositoryImpl.UPDATES_CACHE_DIR)
+        assertFalse(File(updatesDir, "app-arm64-v8a-release.apk.part").exists())
+    }
+
+    @Test
+    fun `checkForUpdate tries direct SHA256SUMS before CDN mirror even in CDN mode and cleanupStaleApks removes old files`() = runTest {
+        val directHash = sha256Hex("authentic-apk".toByteArray())
+        val mirrorForgedHash = sha256Hex("forged-apk".toByteArray())
+        val mirrorPrefix = server.url("/cdn-mirror/").toString()
+        val directSumsUrl = server.url("/direct/SHA256SUMS.txt").toString()
+
+        val manifestJson = """
+            {
+              "tagName": "v1.2.1",
+              "versionName": "1.2.1",
+              "releaseNotes": "Security update",
+              "assets": [
+                {
+                  "name": "app-arm64-v8a-release.apk",
+                  "size": 1234,
+                  "downloadUrl": "${server.url("/direct/app-arm64-v8a-release.apk")}"
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "size": 120,
+                  "downloadUrl": "$directSumsUrl"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val requestedPaths = mutableListOf<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                requestedPaths.add(path)
+                return when {
+                    path.startsWith("/cdn-mirror/") && path.contains("release-manifest.json") -> MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "application/json")
+                        .setBody(manifestJson)
+                    path == "/direct/SHA256SUMS.txt" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("$directHash  app-arm64-v8a-release.apk\n")
+                    path.startsWith("/cdn-mirror/") && path.contains("SHA256SUMS.txt") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("$mirrorForgedHash  app-arm64-v8a-release.apk\n")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val nowMs = 1_800_000_000_000L
+        val cacheDir = File(tempDir, "cache")
+        val repository = AppUpdateRepositoryImpl(
+            cacheDir = cacheDir,
+            httpClient = OkHttpClient(),
+            proxyStatusProvider = fakeProxy(hasProxy = false),
+            preferencesStore = prefsStore,
+            currentVersionName = "1.2.1",
+            supportedAbisProvider = { listOf("arm64-v8a") },
+            manifestCandidatesProvider = { proxyDetected, settings ->
+                UpdateUrlRouter.buildManifestCandidates(
+                    proxyDetected = proxyDetected,
+                    settings = settings,
+                    releaseApiUrl = server.url("/direct-api").toString(),
+                    manifestAssetUrl = "https://github.com/Mokidor/AtelierP/releases/latest/download/release-manifest.json",
+                    defaultCdnPrefixes = listOf(mirrorPrefix),
+                )
+            },
+            clockMs = { nowMs },
+        )
+
+        val result = repository.checkForUpdate(forceManual = true).getOrThrow()
+        assertEquals(directHash, result.matchedAsset?.sha256)
+        assertTrue(requestedPaths.contains("/direct/SHA256SUMS.txt"))
+
+        // Verify cleanupStaleApks removes >24h APKs, current-version APKs, and .part files while preserving fresh newer APKs
+        val updatesDir = File(cacheDir, AppUpdateRepositoryImpl.UPDATES_CACHE_DIR).apply { mkdirs() }
+        val staleApk = File(updatesDir, "app-old-1.0.0.apk").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            setLastModified(nowMs - AppUpdateRepositoryImpl.STALE_APK_MAX_AGE_MS - 1_000L)
+        }
+        val currentVersionApk = File(updatesDir, "atelierp-v1.2.1-arm64.apk").apply {
+            writeBytes(byteArrayOf(4, 5, 6))
+            setLastModified(nowMs - 60_000L)
+        }
+        val abandonedPart = File(updatesDir, "app-arm64-v8a-release.apk.part").apply {
+            writeBytes(byteArrayOf(7, 8, 9))
+            setLastModified(nowMs - 10_000L)
+        }
+        val freshNewerApk = File(updatesDir, "app-v1.3.0-arm64-v8a-release.apk").apply {
+            writeBytes(byteArrayOf(10, 11, 12))
+            setLastModified(nowMs - 60_000L)
+        }
+
+        repository.cleanupStaleApks()
+
+        assertFalse(staleApk.exists())
+        assertFalse(currentVersionApk.exists())
+        assertFalse(abandonedPart.exists())
+        assertTrue(freshNewerApk.exists())
+    }
+
+    @Test
     fun `preferences store persists settings and ProxyDetector evaluates signals accurately`() = runTest {
         assertEquals(AppUpdateSettings(), prefsStore.settings.first())
 

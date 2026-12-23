@@ -48,6 +48,7 @@ class ModelSyncWorker(
 
         val discoverySiteId = inputData.getString(KEY_DISCOVERY_SITE_ID)?.trim().orEmpty()
         val forceTriggerDownloads = inputData.getBoolean(KEY_FORCE_TRIGGER_DOWNLOADS, true)
+        val autoTrigger = inputData.getBoolean(KEY_AUTO_TRIGGER, true)
 
         val discoverySite = if (discoverySiteId.isNotEmpty()) {
             try {
@@ -62,11 +63,21 @@ class ModelSyncWorker(
         }
 
         return try {
-            val summary = deps.dependencySyncGateway.syncPromptDependencies(
-                promptId = promptId,
-                discoverySite = discoverySite,
-                forceTriggerDownloads = forceTriggerDownloads,
-            )
+            val gateway = deps.dependencySyncGateway
+            val summary = if (gateway is ComfyModelSyncEngine) {
+                gateway.syncPromptDependencies(
+                    promptId = promptId,
+                    discoverySite = discoverySite,
+                    forceTriggerDownloads = forceTriggerDownloads,
+                    autoTrigger = autoTrigger,
+                )
+            } else {
+                gateway.syncPromptDependencies(
+                    promptId = promptId,
+                    discoverySite = discoverySite,
+                    forceTriggerDownloads = forceTriggerDownloads,
+                )
+            }
             Result.success(
                 workDataOf(
                     KEY_PROMPT_ID to promptId,
@@ -88,6 +99,7 @@ class ModelSyncWorker(
         const val KEY_PROMPT_ID = "promptId"
         const val KEY_DISCOVERY_SITE_ID = "discoverySiteId"
         const val KEY_FORCE_TRIGGER_DOWNLOADS = "forceTriggerDownloads"
+        const val KEY_AUTO_TRIGGER = "autoTrigger"
 
         const val KEY_INSTALLED_COUNT = "installedCount"
         const val KEY_QUEUED_COUNT = "queuedCount"

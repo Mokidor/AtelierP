@@ -33,6 +33,7 @@ import com.mokidor.atelierp.domain.model.ServerCapabilities
 import com.mokidor.atelierp.domain.model.ServerSecret
 import com.mokidor.atelierp.domain.model.WorkflowTemplate
 import com.mokidor.atelierp.domain.parser.DeduplicationEngine
+import com.mokidor.atelierp.domain.parser.WorkflowStorageGuard
 import com.mokidor.atelierp.domain.repository.LocalImageStore
 import com.mokidor.atelierp.domain.repository.SecretStore
 import com.mokidor.atelierp.domain.repository.StoredImageFile
@@ -40,6 +41,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -820,6 +823,157 @@ class StorageRepositoriesTest {
         assertTrue(v2Json.contains("\"name\": \"index_prompts_workflowFingerprint\""))
         assertTrue(v2Json.contains("\"columnName\": \"contentFingerprint\""))
         assertTrue(v2Json.contains("\"name\": \"index_workflow_templates_contentFingerprint\""))
+
+        // Verify MIGRATION_2_3 idempotently lowercases existing canonicalSourceKey values and matches 3.json
+        val migration23 = AtelierDatabase.MIGRATION_2_3
+        assertEquals(2, migration23.startVersion)
+        assertEquals(3, migration23.endVersion)
+        val executedSql23 = mutableListOf<String>()
+        val recordingDb23 = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java),
+        ) { _, method, args ->
+            if (method.name == "execSQL" && args != null && args.isNotEmpty()) {
+                executedSql23.add(args[0] as String)
+                return@newProxyInstance null
+            }
+            when (method.returnType) {
+                Boolean::class.javaPrimitiveType -> false
+                Int::class.javaPrimitiveType -> 0
+                Long::class.javaPrimitiveType -> 0L
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+
+        migration23.migrate(recordingDb23)
+        assertEquals(
+            listOf(
+                "UPDATE prompts SET canonicalSourceKey = lower(canonicalSourceKey) " +
+                    "WHERE canonicalSourceKey IS NOT NULL AND canonicalSourceKey != lower(canonicalSourceKey)",
+            ),
+            executedSql23,
+        )
+
+        val v3Json = File(schemaDir, "3.json").readText()
+        assertTrue(v3Json.contains("\"version\": 3"))
+        assertTrue(v3Json.contains("\"columnName\": \"canonicalSourceKey\""))
+        assertTrue(v3Json.contains("\"name\": \"index_prompts_canonicalSourceKey\""))
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun promptRepository_capsCombinedWorkflowUtf8BytesAt1_2Mb_emitsWarning_andNormalizesDedupKeysToLowercase() = runTest {
+        var now = 50_000L
+        val dao = InMemoryPromptDao()
+        val imageStore = FakeLocalImageStore()
+        val repo = PromptRepositoryImpl(dao, imageStore, clock = { now += 100; now })
+        val warnings = mutableListOf<String>()
+        val collector = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            repo.storageWarnings.collect { warnings.add(it) }
+        }
+
+        val validSmallApi = """{"1":{"class_type":"VAELoader","inputs":{"vae_name":"ae.safetensors"}}}"""
+        // 450,000 CJK chars is < 512,000 chars, but ~1.35 MB in UTF-8 bytes (> 1.2 MB combined limit!)
+        val oversizedCjkUi = """{"nodes":[{"note":"""" + "测".repeat(450_000) + """"}]}"""
+        assertTrue(oversizedCjkUi.length < 512_000)
+        assertTrue(WorkflowStorageGuard.utf8ByteLength(oversizedCjkUi) > WorkflowStorageGuard.MAX_COMBINED_WORKFLOW_UTF8_BYTES)
+
+        // upsertPrompt drops >1.2MB UTF-8 CJK workflowUiJson while preserving executable API & emitting warning
+        val saved = repo.upsertPrompt(
+            PromptEntry(
+                id = "p-cap",
+                title = "Huge CJK UI Workflow",
+                positivePrompt = "clean portrait",
+                sourceUrl = "https://Mirror.Example/images/AbC_98765",
+                workflowApiJson = validSmallApi,
+                workflowUiJson = oversizedCjkUi,
+            ),
+        )
+        assertEquals(validSmallApi, saved.workflowApiJson)
+        assertNull(saved.workflowUiJson)
+        assertEquals("images:abc_98765", saved.canonicalSourceKey)
+        assertNotNull(saved.workflowFingerprint)
+        assertEquals(saved.workflowFingerprint!!.lowercase(), saved.workflowFingerprint)
+        assertTrue(warnings.any { it.contains(WorkflowStorageGuard.WORKFLOW_TOO_LARGE_NOTICE) })
+
+        // Combined API (~500 KB) + UI (~800 KB) exceeds 1.2 MB combined -> drops larger UI, keeps API, emits warning
+        warnings.clear()
+        val api500Kb = """{"1":{"class_type":"CLIPTextEncode","inputs":{"text":"""" + "a".repeat(500_000) + """"}}}"""
+        val ui800Kb = """{"nodes":[{"note":"""" + "b".repeat(800_000) + """"}]}"""
+        val savedCombined = repo.upsertPrompt(
+            PromptEntry(
+                id = "p-combined",
+                title = "Combined Over Limit",
+                positivePrompt = "landscape",
+                workflowApiJson = api500Kb,
+                workflowUiJson = ui800Kb,
+            ),
+        )
+        assertEquals(api500Kb, savedCombined.workflowApiJson)
+        assertNull(savedCombined.workflowUiJson)
+        assertEquals(1, warnings.size)
+        assertTrue(warnings.first().contains("工作流过大，未保存"))
+
+        // Exact binary index query (no COLLATE NOCASE) matches mixed-case candidate URL cleanly
+        val dupHit = repo.findDuplicate(
+            PromptEntry(
+                id = "cand-mixed-case",
+                title = "Different",
+                positivePrompt = "different",
+                sourceUrl = "https://other-host.example/IMAGES/ABC_98765",
+            ),
+        )
+        assertNotNull(dupHit)
+        assertEquals(DuplicateMatchReason.CANONICAL_SOURCE_KEY, dupHit!!.reason)
+        assertEquals("p-cap", dupHit.existingPrompt.id)
+
+        // overwritePromptEnrichingWorkflow preserves existing valid workflow when incoming workflow exceeds 1.2 MB
+        warnings.clear()
+        val afterOversizedOverwrite = repo.overwritePromptEnrichingWorkflow(
+            existingId = saved.id,
+            incoming = PromptEntry(
+                id = "inc",
+                title = "Huge UI Workflow V2",
+                positivePrompt = "clean portrait",
+                workflowApiJson = oversizedCjkUi,
+                workflowUiJson = oversizedCjkUi,
+            ),
+        )
+        assertEquals(validSmallApi, afterOversizedOverwrite.workflowApiJson)
+        assertNull(afterOversizedOverwrite.workflowUiJson)
+        assertTrue(warnings.any { it.contains("工作流过大，未保存") })
+
+        // updateWorkflowAndResources caps oversized JSON safely to null and emits notice
+        warnings.clear()
+        repo.updateWorkflowAndResources(
+            promptId = saved.id,
+            workflowApiJson = oversizedCjkUi,
+            workflowUiJson = oversizedCjkUi,
+            resources = null,
+        )
+        val afterOversizedUpdate = repo.getPromptWithImages(saved.id)!!.prompt
+        assertNull(afterOversizedUpdate.workflowApiJson)
+        assertNull(afterOversizedUpdate.workflowUiJson)
+        assertNull(afterOversizedUpdate.workflowFingerprint)
+        assertTrue(warnings.any { it == WorkflowStorageGuard.WORKFLOW_TOO_LARGE_NOTICE })
+
+        // clonePrompt also caps any legacy oversized entity row before re-saving
+        dao.upsertPrompt(
+            PromptEntity(
+                id = "p-legacy-huge",
+                title = "Legacy Huge",
+                positivePrompt = "forest",
+                sourceUrl = "https://mirror.example/models/XyZ_12",
+                workflowApiJson = oversizedCjkUi,
+                workflowUiJson = validSmallApi,
+            ),
+        )
+        val cloned = repo.clonePrompt("p-legacy-huge")!!
+        assertNull(cloned.workflowApiJson)
+        assertEquals(validSmallApi, cloned.workflowUiJson)
+        assertEquals("models:xyz_12", cloned.canonicalSourceKey)
+
+        collector.cancel()
     }
 
     // --- Fakes ---
@@ -960,14 +1114,10 @@ class StorageRepositoriesTest {
         override suspend fun getPromptById(promptId: String): PromptEntity? = prompts.value[promptId]
 
         override suspend fun findByCanonicalSourceKey(canonicalSourceKey: String): List<PromptEntity> =
-            prompts.value.values.filter {
-                it.canonicalSourceKey?.equals(canonicalSourceKey, ignoreCase = true) == true
-            }
+            prompts.value.values.filter { it.canonicalSourceKey == canonicalSourceKey }
 
         override suspend fun findByWorkflowFingerprint(workflowFingerprint: String): List<PromptEntity> =
-            prompts.value.values.filter {
-                it.workflowFingerprint?.equals(workflowFingerprint, ignoreCase = true) == true
-            }
+            prompts.value.values.filter { it.workflowFingerprint == workflowFingerprint }
 
         override fun observeAllTagJsonRows(): Flow<List<String>> =
             prompts.map { map -> map.values.map { converters.fromStringList(it.tags) } }
@@ -1097,7 +1247,7 @@ class StorageRepositoriesTest {
         override suspend fun getById(id: String): WorkflowTemplateEntity? = items.value.firstOrNull { it.id == id }
 
         override suspend fun findByContentFingerprint(fingerprint: String): List<WorkflowTemplateEntity> =
-            items.value.filter { it.contentFingerprint?.equals(fingerprint, ignoreCase = true) == true }
+            items.value.filter { it.contentFingerprint == fingerprint }
 
         override suspend fun upsert(entity: WorkflowTemplateEntity) {
             items.value = items.value.filterNot { it.id == entity.id } + entity

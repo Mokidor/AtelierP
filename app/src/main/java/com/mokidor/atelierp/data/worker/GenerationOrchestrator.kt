@@ -215,8 +215,8 @@ class GenerationOrchestrator(
         )
 
         WorkManager.getInstance(context).enqueueUniqueWork(
-            UNIQUE_WORK_NAME,
-            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            "$UNIQUE_WORK_PREFIX$comfyPromptId",
+            ExistingWorkPolicy.KEEP,
             workRequest,
         )
 
@@ -232,7 +232,17 @@ class GenerationOrchestrator(
         val server = serverRepository.getServerById(current.serverId)
             ?: return Result.failure(AppError.Unknown("未找到对应的服务器配置，无法发送中断指令。"))
 
-        val interruptResult = comfyUiRepository.interrupt(server)
+        val targetPromptId = current.comfyPromptId?.trim().orEmpty()
+        val queueStatus = runCatching { comfyUiRepository.fetchQueueStatus(server).getOrNull() }.getOrNull()
+        val isPendingInQueue = targetPromptId.isNotEmpty() &&
+            queueStatus != null &&
+            targetPromptId in queueStatus.pendingPromptIds
+
+        val interruptResult = when {
+            isPendingInQueue -> comfyUiRepository.deleteQueuedPrompt(server, targetPromptId)
+            targetPromptId.isNotEmpty() -> comfyUiRepository.interruptPrompt(server, targetPromptId)
+            else -> comfyUiRepository.interrupt(server)
+        }
         if (interruptResult.isSuccess) {
             cancelWsWatcher()
             if (current.workId.isNotBlank()) {
@@ -532,6 +542,7 @@ class GenerationOrchestrator(
 
     companion object {
         const val UNIQUE_WORK_NAME = "atelierp_generation_queue"
+        const val UNIQUE_WORK_PREFIX = "atelierp_gen_"
         private const val WS_PRECONNECT_WAIT_MS = 350L
     }
 }

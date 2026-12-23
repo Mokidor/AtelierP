@@ -94,41 +94,20 @@ class LocalImageStoreImpl(
     override suspend fun copyFromUriString(uriString: String): StoredImageFile =
         withContext(Dispatchers.IO) {
             val trimmed = uriString.trim()
-            if (trimmed.isEmpty()) {
-                throw IOException("无效的图片 URI。")
-            }
-
-            val uri = Uri.parse(trimmed)
+            val uri = requireContentUri(trimmed)
             val mimeExt = resolveExtensionFromUri(uri)
             val targetDir = ensureSubdir(SUBDIR_IMPORTED)
             val tempFile = File(targetDir, "tmp_${UUID.randomUUID()}.part")
 
-            var headerBytes = ByteArray(0)
             try {
-                openInputStreamForUri(uri).use { input ->
+                val headerBytes = openInputStreamForUri(uri).use { input ->
                     if (input == null) {
                         throw IOException("无法读取所选图片，请确认文件存在且可访问。")
                     }
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(DEFAULT_COPY_BUFFER_SIZE)
-                        var totalRead = 0L
-                        var headerCaptured = false
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            if (!headerCaptured) {
-                                headerBytes = buffer.copyOf(minOf(read, 32))
-                                headerCaptured = true
-                            }
-                            output.write(buffer, 0, read)
-                            totalRead += read
-                        }
-                        output.flush()
-                        if (totalRead <= 0L) {
-                            throw IOException("所选图片内容为空。")
-                        }
-                    }
+                    copyCappedStream(input, tempFile, MAX_IMPORT_IMAGE_BYTES)
                 }
+
+                val (validatedWidth, validatedHeight) = validateImageFileOrThrow(tempFile)
 
                 val sniffedExt = sniffExtension(headerBytes)
                 val finalExt = resolveExtension(sniffedExt.ifBlank { mimeExt }, DEFAULT_EXTENSION)
@@ -137,7 +116,21 @@ class LocalImageStoreImpl(
                     tempFile.copyTo(finalFile, overwrite = true)
                     tempFile.delete()
                 }
-                buildStoredImageFile(finalFile, rawBytes = null)
+                StoredImageFile(
+                    localPath = finalFile.absolutePath,
+                    width = validatedWidth,
+                    height = validatedHeight,
+                    fileSize = finalFile.length(),
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                tempFile.delete()
+                throw e
+            } catch (e: SecurityException) {
+                tempFile.delete()
+                throw e
+            } catch (e: IllegalArgumentException) {
+                tempFile.delete()
+                throw e
             } catch (e: Exception) {
                 tempFile.delete()
                 throw if (e is IOException) e else IOException("导入本地图片失败：${e.message}", e)
@@ -285,16 +278,84 @@ class LocalImageStoreImpl(
             ?: throw IOException("当前系统版本无法写入系统相册，请使用系统分享功能保存图片。")
     }
 
-    private fun openInputStreamForUri(uri: Uri): InputStream? {
-        return when (uri.scheme?.lowercase()) {
-            "content" -> appContext.contentResolver.openInputStream(uri)
-            "file" -> uri.path?.let { File(it) }?.takeIf { it.exists() && it.isFile }?.inputStream()
-            null -> {
-                val file = File(uri.toString())
-                if (file.exists() && file.isFile) file.inputStream() else null
-            }
-            else -> appContext.contentResolver.openInputStream(uri)
+    internal fun requireContentUri(trimmedUri: String): Uri {
+        if (trimmedUri.isEmpty()) {
+            throw SecurityException(CONTENT_ONLY_URI_ERROR)
         }
+        val uri: Uri? = Uri.parse(trimmedUri)
+        val scheme = if (uri != null) {
+            uri.scheme
+        } else {
+            extractUriSchemeFallback(trimmedUri)
+        }
+        if (!scheme.equals("content", ignoreCase = true) ||
+            !trimmedUri.startsWith("content://", ignoreCase = true)
+        ) {
+            throw SecurityException(CONTENT_ONLY_URI_ERROR)
+        }
+        return uri ?: throw IOException("无法解析所选图片 URI。")
+    }
+
+    internal fun copyCappedStream(
+        input: InputStream,
+        outputFile: File,
+        maxBytes: Long = MAX_IMPORT_IMAGE_BYTES,
+    ): ByteArray {
+        var headerBytes = ByteArray(0)
+        FileOutputStream(outputFile).use { output ->
+            val buffer = ByteArray(DEFAULT_COPY_BUFFER_SIZE)
+            var totalRead = 0L
+            var headerCaptured = false
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                totalRead += read
+                if (totalRead > maxBytes) {
+                    throw IOException("所选图片体积超过 50 MB 上限，无法导入。")
+                }
+                if (!headerCaptured) {
+                    headerBytes = buffer.copyOf(minOf(read, 32))
+                    headerCaptured = true
+                }
+                output.write(buffer, 0, read)
+            }
+            output.flush()
+            if (totalRead <= 0L) {
+                throw IOException("所选图片内容为空。")
+            }
+        }
+        return headerBytes
+    }
+
+    internal fun validateImageFileOrThrow(file: File): Pair<Int, Int> {
+        val opts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        runCatching {
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            file.delete()
+            throw IllegalArgumentException(INVALID_IMAGE_ERROR)
+        }
+        return opts.outWidth to opts.outHeight
+    }
+
+    private fun openInputStreamForUri(uri: Uri): InputStream? {
+        if (!uri.scheme.equals("content", ignoreCase = true)) {
+            throw SecurityException(CONTENT_ONLY_URI_ERROR)
+        }
+        return appContext.contentResolver.openInputStream(uri)
+    }
+
+    private fun extractUriSchemeFallback(rawUri: String): String? {
+        val colonIdx = rawUri.indexOf(':')
+        if (colonIdx <= 0) return null
+        val candidate = rawUri.substring(0, colonIdx)
+        val isValidScheme = candidate.all { ch ->
+            ch.isLetterOrDigit() || ch == '+' || ch == '-' || ch == '.'
+        }
+        return if (isValidScheme) candidate else null
     }
 
     private fun resolveExtensionFromUri(uri: Uri): String {
@@ -461,6 +522,9 @@ class LocalImageStoreImpl(
 
     companion object {
         const val GALLERY_DIR_NAME = "gallery"
+        const val MAX_IMPORT_IMAGE_BYTES = 50L * 1024L * 1024L
+        internal const val CONTENT_ONLY_URI_ERROR = "仅允许导入系统内容提供器（content://）图片"
+        internal const val INVALID_IMAGE_ERROR = "不支持的文件格式或损坏的图片"
         private const val SUBDIR_IMPORTED = "imported"
         private const val SUBDIR_GENERATED = "generated"
         private const val EXPORT_ALBUM_NAME = "AtelierP"

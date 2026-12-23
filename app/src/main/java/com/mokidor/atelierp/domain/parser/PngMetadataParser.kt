@@ -2,6 +2,9 @@ package com.mokidor.atelierp.domain.parser
 
 import com.mokidor.atelierp.domain.model.ParsedMetadata
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.zip.Inflater
 
@@ -22,7 +25,14 @@ object PngMetadataParser {
         0x0A, // \n
     )
 
-    private const val MAX_INFLATED_BYTES = 16 * 1024 * 1024 // 16 MiB zip-bomb guard
+    const val MAX_CHUNK_DECOMPRESSED_BYTES: Int = 4 * 1024 * 1024 // 4 MiB per-chunk guard
+    const val MAX_TOTAL_DECOMPRESSED_BYTES: Int = 8 * 1024 * 1024 // 8 MiB file-wide budget
+
+    private data class DecodedTextChunk(
+        val keyword: String,
+        val value: String,
+        val decodedByteCount: Int,
+    )
 
     fun isPng(bytes: ByteArray): Boolean {
         if (bytes.size < PNG_SIGNATURE.size) return false
@@ -56,12 +66,15 @@ object PngMetadataParser {
     }
 
     /**
-     * Extracts all textual metadata chunks (`tEXt`, `iTXt`, `zTXt`) keyed by chunk keyword.
+     * Extracts all textual metadata chunks (`tEXt`, `iTXt`, `zTXt`) keyed by chunk keyword,
+     * enforcing both [MAX_CHUNK_DECOMPRESSED_BYTES] per chunk and [MAX_TOTAL_DECOMPRESSED_BYTES]
+     * across the entire PNG file.
      */
     fun extractTextChunks(bytes: ByteArray): Map<String, String> {
         if (!isPng(bytes)) return emptyMap()
 
         val chunks = LinkedHashMap<String, String>()
+        var remainingBudget = MAX_TOTAL_DECOMPRESSED_BYTES
         var offset = PNG_SIGNATURE.size
 
         while (offset + 12 <= bytes.size) {
@@ -73,17 +86,20 @@ object PngMetadataParser {
             val length = lengthLong.toInt()
             val chunkType = String(bytes, offset + 4, 4, StandardCharsets.US_ASCII)
 
-            when (chunkType) {
-                "tEXt" -> parseTextChunk(bytes, dataStart, length)?.let { (k, v) ->
-                    chunks[k] = v
+            if (chunkType == "IEND") break
+
+            if (remainingBudget > 0 && (chunkType == "tEXt" || chunkType == "iTXt" || chunkType == "zTXt")) {
+                val chunkLimit = minOf(MAX_CHUNK_DECOMPRESSED_BYTES, remainingBudget)
+                val decoded = when (chunkType) {
+                    "tEXt" -> parseTextChunk(bytes, dataStart, length, chunkLimit)
+                    "iTXt" -> parseITXtChunk(bytes, dataStart, length, chunkLimit)
+                    "zTXt" -> parseZTxtChunk(bytes, dataStart, length, chunkLimit)
+                    else -> null
                 }
-                "iTXt" -> parseITXtChunk(bytes, dataStart, length)?.let { (k, v) ->
-                    chunks[k] = v
+                if (decoded != null) {
+                    chunks[decoded.keyword] = decoded.value
+                    remainingBudget = (remainingBudget - decoded.decodedByteCount).coerceAtLeast(0)
                 }
-                "zTXt" -> parseZTxtChunk(bytes, dataStart, length)?.let { (k, v) ->
-                    chunks[k] = v
-                }
-                "IEND" -> break
             }
 
             offset = dataStart + length + 4
@@ -168,23 +184,40 @@ object PngMetadataParser {
         return null
     }
 
-    private fun parseTextChunk(bytes: ByteArray, start: Int, length: Int): Pair<String, String>? {
+    private fun parseTextChunk(
+        bytes: ByteArray,
+        start: Int,
+        length: Int,
+        maxDecodedBytes: Int,
+    ): DecodedTextChunk? {
         val end = start + length
         val nullIdx = findNullByte(bytes, start, end)
         if (nullIdx <= start) return null
-        val keyword = String(bytes, start, nullIdx - start, StandardCharsets.ISO_8859_1)
+        val keywordLen = nullIdx - start
         val textStart = nullIdx + 1
         val textLen = (end - textStart).coerceAtLeast(0)
-        val text = String(bytes, textStart, textLen, StandardCharsets.ISO_8859_1)
-        return keyword to text
+        if (textLen > maxDecodedBytes) return null
+        val keyword = String(bytes, start, keywordLen, StandardCharsets.ISO_8859_1)
+        val text = decodeUtf8OrIso88591(bytes, textStart, textLen)
+        return DecodedTextChunk(
+            keyword = keyword,
+            value = text,
+            decodedByteCount = keywordLen + textLen,
+        )
     }
 
-    private fun parseITXtChunk(bytes: ByteArray, start: Int, length: Int): Pair<String, String>? {
+    private fun parseITXtChunk(
+        bytes: ByteArray,
+        start: Int,
+        length: Int,
+        maxDecodedBytes: Int,
+    ): DecodedTextChunk? {
         val end = start + length
         val keywordEnd = findNullByte(bytes, start, end)
         if (keywordEnd <= start || keywordEnd + 2 >= end) return null
 
-        val keyword = String(bytes, start, keywordEnd - start, StandardCharsets.ISO_8859_1)
+        val keywordLen = keywordEnd - start
+        val keyword = String(bytes, start, keywordLen, StandardCharsets.ISO_8859_1)
         val compressionFlag = bytes[keywordEnd + 1].toInt() and 0xFF
         val compressionMethod = bytes[keywordEnd + 2].toInt() and 0xFF
 
@@ -201,31 +234,64 @@ object PngMetadataParser {
 
         val textBytes = if (compressionFlag == 1) {
             if (compressionMethod != 0) return null
-            inflateZlib(bytes, textStart, textLen) ?: return null
+            inflateZlib(bytes, textStart, textLen, maxDecodedBytes) ?: return null
         } else {
+            if (textLen > maxDecodedBytes) return null
             bytes.copyOfRange(textStart, textStart + textLen)
         }
 
-        return keyword to String(textBytes, StandardCharsets.UTF_8)
+        return DecodedTextChunk(
+            keyword = keyword,
+            value = String(textBytes, StandardCharsets.UTF_8),
+            decodedByteCount = keywordLen + textBytes.size,
+        )
     }
 
-    private fun parseZTxtChunk(bytes: ByteArray, start: Int, length: Int): Pair<String, String>? {
+    private fun parseZTxtChunk(
+        bytes: ByteArray,
+        start: Int,
+        length: Int,
+        maxDecodedBytes: Int,
+    ): DecodedTextChunk? {
         val end = start + length
         val keywordEnd = findNullByte(bytes, start, end)
         if (keywordEnd <= start || keywordEnd + 1 >= end) return null
 
-        val keyword = String(bytes, start, keywordEnd - start, StandardCharsets.ISO_8859_1)
+        val keywordLen = keywordEnd - start
+        val keyword = String(bytes, start, keywordLen, StandardCharsets.ISO_8859_1)
         val compressionMethod = bytes[keywordEnd + 1].toInt() and 0xFF
         if (compressionMethod != 0) return null
 
         val compressedStart = keywordEnd + 2
         val compressedLen = (end - compressedStart).coerceAtLeast(0)
-        val inflated = inflateZlib(bytes, compressedStart, compressedLen) ?: return null
-        return keyword to String(inflated, StandardCharsets.ISO_8859_1)
+        val inflated = inflateZlib(bytes, compressedStart, compressedLen, maxDecodedBytes) ?: return null
+        return DecodedTextChunk(
+            keyword = keyword,
+            value = decodeUtf8OrIso88591(inflated, 0, inflated.size),
+            decodedByteCount = keywordLen + inflated.size,
+        )
     }
 
-    private fun inflateZlib(source: ByteArray, offset: Int, length: Int): ByteArray? {
+    private fun decodeUtf8OrIso88591(bytes: ByteArray, offset: Int, length: Int): String {
+        if (length <= 0) return ""
+        return try {
+            val decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString()
+        } catch (_: CharacterCodingException) {
+            String(bytes, offset, length, StandardCharsets.ISO_8859_1)
+        }
+    }
+
+    private fun inflateZlib(
+        source: ByteArray,
+        offset: Int,
+        length: Int,
+        maxBytes: Int,
+    ): ByteArray? {
         if (length <= 0) return ByteArray(0)
+        if (maxBytes <= 0) return null
         val inflater = Inflater()
         return try {
             inflater.setInput(source, offset, length)
@@ -238,7 +304,7 @@ object PngMetadataParser {
                     if (inflater.needsInput() || inflater.needsDictionary()) break
                 } else {
                     total += count
-                    if (total > MAX_INFLATED_BYTES) return null
+                    if (total > maxBytes) return null
                     output.write(buffer, 0, count)
                 }
             }

@@ -56,8 +56,6 @@ object ComfyWorkflowBuilder {
         ignoreUnknownKeys = false
     }
 
-    private val validSeedPattern = Regex("""^\d{1,20}$""")
-
     /**
      * Builds a ComfyUI `/api/prompt` API workflow for the given [request].
      *
@@ -104,17 +102,20 @@ object ComfyWorkflowBuilder {
     )
 
     /**
-     * Resolves a user seed string into a positive integer string without losing 64-bit precision.
-     * Blank, `-1`, `"random"`, or non-numeric inputs produce a fresh random positive 63-bit seed.
+     * Resolves a user seed string into a valid unsigned 64-bit integer string (`0..18446744073709551615`).
+     * Blank, `-1`, `"random"`, non-numeric, or uint64-overflow inputs produce a fresh random positive 63-bit seed.
      */
     fun resolveSeed(seedInput: String, random: Random = Random.Default): String {
         val trimmed = seedInput.trim()
         if (trimmed.isNotEmpty() &&
             trimmed != "-1" &&
             !trimmed.equals("random", ignoreCase = true) &&
-            validSeedPattern.matches(trimmed)
+            trimmed.all { it in '0'..'9' }
         ) {
-            return trimmed
+            val parsed = trimmed.toULongOrNull()
+            if (parsed != null) {
+                return parsed.toString()
+            }
         }
         return random.nextLong(1L, Long.MAX_VALUE).toString()
     }

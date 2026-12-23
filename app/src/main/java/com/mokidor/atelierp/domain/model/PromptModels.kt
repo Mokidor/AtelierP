@@ -20,6 +20,7 @@ data class PromptResource(
     val downloadUrl: String? = null,
     val suggestedSubdir: String? = null,
     val resolutionTier: Int? = null,
+    val isUntrustedEmbeddedUrl: Boolean = false,
 )
 
 @Serializable

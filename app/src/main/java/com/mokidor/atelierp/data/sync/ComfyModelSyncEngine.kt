@@ -10,6 +10,7 @@ import com.mokidor.atelierp.domain.comfyui.ModelDirMapper
 import com.mokidor.atelierp.domain.model.AppError
 import com.mokidor.atelierp.domain.model.ComfyServerConfig
 import com.mokidor.atelierp.domain.model.DependencyCheckItem
+import com.mokidor.atelierp.domain.model.DependencyInstallStatus
 import com.mokidor.atelierp.domain.model.DependencySyncSettings
 import com.mokidor.atelierp.domain.model.DiscoverySiteConfig
 import com.mokidor.atelierp.domain.model.ModelSyncNotice
@@ -36,6 +37,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Coordinates ComfyUI workflow dependency extraction, 4-tier download URL resolution,
@@ -55,6 +60,11 @@ class ComfyModelSyncEngine(
 
     private val _latestSyncNotice = MutableStateFlow<ModelSyncNotice?>(null)
     override val latestSyncNotice: StateFlow<ModelSyncNotice?> = _latestSyncNotice.asStateFlow()
+
+    private val promptMutexes = ConcurrentHashMap<String, Mutex>()
+
+    private fun promptMutex(promptId: String): Mutex =
+        promptMutexes.computeIfAbsent(promptId) { Mutex() }
 
     override fun clearSyncNotice() {
         _latestSyncNotice.value = null
@@ -117,6 +127,18 @@ class ComfyModelSyncEngine(
         promptId: String,
         discoverySite: DiscoverySiteConfig?,
         forceTriggerDownloads: Boolean,
+    ): ModelSyncSummary = syncPromptDependencies(
+        promptId = promptId,
+        discoverySite = discoverySite,
+        forceTriggerDownloads = forceTriggerDownloads,
+        autoTrigger = false,
+    )
+
+    suspend fun syncPromptDependencies(
+        promptId: String,
+        discoverySite: DiscoverySiteConfig? = null,
+        forceTriggerDownloads: Boolean = true,
+        autoTrigger: Boolean,
     ): ModelSyncSummary {
         val promptWithImages = try {
             promptRepository.getPromptWithImages(promptId)
@@ -149,6 +171,8 @@ class ComfyModelSyncEngine(
 
         val effectiveSite = discoverySite
             ?: safeOrNull { discoverySiteRepository.observeActiveSite().firstOrNull() }
+        val settings = safeOrNull { dependencySettingsStore.settings.first() }
+            ?: DependencySyncSettings()
 
         val resolvedDeps = try {
             urlResolver.resolveAll(mergedDeps, effectiveSite)
@@ -158,14 +182,27 @@ class ComfyModelSyncEngine(
             mergedDeps
         }
 
-        // Persist newly extracted dependencies & resolved download URLs back to the prompt even if ComfyUI is offline.
-        safeOrNull {
-            promptRepository.updateWorkflowAndResources(
-                promptId = prompt.id,
-                workflowApiJson = prompt.workflowApiJson,
-                workflowUiJson = prompt.workflowUiJson,
-                resources = resolvedDeps,
-            )
+        // Persist newly extracted dependencies & resolved download URLs under per-prompt mutex
+        // so concurrent manual URL updates are never overwritten by stale background sync snapshots.
+        val persistedDeps = promptMutex(prompt.id).withLock {
+            val latestPrompt = safeOrNull { promptRepository.getPromptWithImages(prompt.id)?.prompt } ?: prompt
+            val combined = if (latestPrompt.resources == prompt.resources) {
+                resolvedDeps
+            } else {
+                overlayConcurrentResourceUpdates(
+                    resolvedDeps = resolvedDeps,
+                    latestResources = latestPrompt.resources,
+                )
+            }
+            safeOrNull {
+                promptRepository.updateWorkflowAndResources(
+                    promptId = latestPrompt.id,
+                    workflowApiJson = latestPrompt.workflowApiJson,
+                    workflowUiJson = latestPrompt.workflowUiJson,
+                    resources = combined,
+                )
+            }
+            combined
         }
 
         val activeServer = safeOrNull { serverRepository.observeActiveServer().firstOrNull() }
@@ -193,7 +230,7 @@ class ComfyModelSyncEngine(
 
         val activeTasks = fetchActiveDownloadTasksSafely(activeServer)
         val classified = ComfyDependencyComparator.classify(
-            resources = resolvedDeps,
+            resources = persistedDeps,
             serverResources = serverResources,
             activeTasks = activeTasks,
         )
@@ -203,8 +240,9 @@ class ComfyModelSyncEngine(
                 alreadyInstalled = classified.alreadyInstalled,
                 alreadyQueued = classified.alreadyQueued,
                 triggered = emptyList(),
-                unresolved = classified.unresolved + classified.triggered,
+                unresolved = classified.unresolved,
                 skippedReason = MSG_NO_REMOTE_DOWNLOADER,
+                failedToTrigger = classified.triggered,
             )
             publishNotice(promptId, unsupportedSummary, hasWorkflow)
             return unsupportedSummary
@@ -216,6 +254,7 @@ class ComfyModelSyncEngine(
 
         val succeededTriggered = mutableListOf<DependencyCheckItem>()
         val failedToTrigger = mutableListOf<DependencyCheckItem>()
+        val skippedUntrustedAsUnresolved = mutableListOf<DependencyCheckItem>()
         var firstSubmitError: String? = null
 
         for (item in classified.triggered) {
@@ -225,19 +264,48 @@ class ComfyModelSyncEngine(
                 continue
             }
 
-            val targetSubdir = resolveDownloadSubdir(
+            // P0 #1: Never auto-download untrusted embedded workflow URLs to untrusted hosts during background sync.
+            if (autoTrigger &&
+                item.resource.isUntrustedEmbeddedUrl &&
+                !isTrustedDownloadHost(url, settings, effectiveSite)
+            ) {
+                skippedUntrustedAsUnresolved.add(
+                    item.copy(status = DependencyInstallStatus.UNRESOLVED),
+                )
+                continue
+            }
+
+            // P0 #1: Strict subdir allowlist validation before sending to remote downloader.
+            val targetSubdir = resolveSafeDownloadSubdir(
                 item = item,
                 availableDirs = activeServer.capabilities.colabDownloadDirs,
                 promptBaseModel = prompt.baseModel,
             )
-            val downloadFileName = extractLeafFileName(item.resource.fileName)
+            if (targetSubdir == null) {
+                val rawDirHint = item.resource.suggestedSubdir?.takeIf { it.isNotBlank() } ?: item.subdir
+                if (firstSubmitError == null) {
+                    firstSubmitError = "目标目录不合法或未授权：$rawDirHint"
+                }
+                failedToTrigger.add(item)
+                continue
+            }
+
+            // P0 #1: Strict model filename validation before sending to remote downloader.
+            val validatedFileName = validateDownloadFileName(item.resource.fileName)
+            if (validatedFileName.isUnsafe) {
+                if (firstSubmitError == null) {
+                    firstSubmitError = "模型文件名不安全或扩展名受限：${item.resource.fileName}"
+                }
+                failedToTrigger.add(item.copy(subdir = targetSubdir))
+                continue
+            }
 
             val submitResult = try {
                 comfyUiRepository.submitRemoteDownload(
                     server = activeServer,
                     url = url,
                     targetDir = targetSubdir,
-                    filename = downloadFileName,
+                    filename = validatedFileName.leafName,
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -267,7 +335,7 @@ class ComfyModelSyncEngine(
             alreadyInstalled = classified.alreadyInstalled,
             alreadyQueued = classified.alreadyQueued,
             triggered = succeededTriggered,
-            unresolved = classified.unresolved,
+            unresolved = classified.unresolved + skippedUntrustedAsUnresolved,
             skippedReason = if (failedToTrigger.isNotEmpty()) {
                 "${failedToTrigger.size} 个缺失依赖提交下载失败（${firstSubmitError ?: "请检查服务器日志"}）"
             } else {
@@ -300,6 +368,7 @@ class ComfyModelSyncEngine(
                     promptId = cleanPromptId,
                     discoverySite = discoverySite,
                     forceTriggerDownloads = true,
+                    autoTrigger = true,
                 )
             }
         }
@@ -320,24 +389,28 @@ class ComfyModelSyncEngine(
         val activeServer = safeOrNull { serverRepository.observeActiveServer().firstOrNull() }
             ?: return Result.failure(AppError.Unknown("未配置活跃的 ComfyUI 服务器，无法推送下载任务。"))
 
-        val prompt = safeOrNull { promptRepository.getPromptWithImages(promptId)?.prompt }
-        val promptBaseModel = prompt?.baseModel.orEmpty()
+        val initialPrompt = safeOrNull { promptRepository.getPromptWithImages(promptId)?.prompt }
+        val promptBaseModel = initialPrompt?.baseModel.orEmpty()
         val cleanSubdir = targetSubdir.trim().takeIf { it.isNotEmpty() }
             ?: resource.suggestedSubdir?.trim()?.takeIf { it.isNotEmpty() }
-        val effectiveDir = resolveResourceTargetDir(
+        val effectiveDir = resolveSafeResourceTargetDir(
             resource = resource,
             availableDirs = activeServer.capabilities.colabDownloadDirs,
             promptBaseModel = promptBaseModel,
             suggestedSubdirOverride = cleanSubdir,
-        )
+        ) ?: return Result.failure(AppError.Unknown("目标模型目录不合法，仅允许标准 ComfyUI 模型目录。"))
 
-        val downloadFileName = extractLeafFileName(resource.fileName)
+        val validatedFileName = validateDownloadFileName(resource.fileName)
+        if (validatedFileName.isUnsafe) {
+            return Result.failure(AppError.Unknown("模型文件名包含不安全路径或不受支持的扩展名，已拒绝推送。"))
+        }
+
         val submitResult = try {
             comfyUiRepository.submitRemoteDownload(
                 server = activeServer,
                 url = cleanUrl,
                 targetDir = effectiveDir,
-                filename = downloadFileName,
+                filename = validatedFileName.leafName,
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -354,10 +427,12 @@ class ComfyModelSyncEngine(
             downloadUrl = cleanUrl,
             suggestedSubdir = savedSubdir,
             resolutionTier = 1,
+            isUntrustedEmbeddedUrl = false,
         )
 
-        if (prompt != null) {
+        promptMutex(promptId).withLock {
             safeOrNull {
+                val prompt = promptRepository.getPromptWithImages(promptId)?.prompt ?: return@safeOrNull
                 val existingResources = extractMergedDependencies(prompt)
                 var replaced = false
                 val updatedList = existingResources.map { existing ->
@@ -367,6 +442,7 @@ class ComfyModelSyncEngine(
                             downloadUrl = cleanUrl,
                             suggestedSubdir = savedSubdir,
                             resolutionTier = 1,
+                            isUntrustedEmbeddedUrl = false,
                         )
                     } else {
                         existing
@@ -408,11 +484,11 @@ class ComfyModelSyncEngine(
         }.orEmpty()
     }
 
-    private fun resolveDownloadSubdir(
+    private fun resolveSafeDownloadSubdir(
         item: DependencyCheckItem,
         availableDirs: List<String>,
         promptBaseModel: String = "",
-    ): String = resolveResourceTargetDir(
+    ): String? = resolveSafeResourceTargetDir(
         resource = item.resource,
         availableDirs = availableDirs,
         promptBaseModel = promptBaseModel,
@@ -422,21 +498,18 @@ class ComfyModelSyncEngine(
             ?: item.subdir.trim().takeIf { it.isNotEmpty() },
     )
 
-    private fun resolveResourceTargetDir(
+    private fun resolveSafeResourceTargetDir(
         resource: PromptResource,
         availableDirs: List<String>,
         promptBaseModel: String,
         suggestedSubdirOverride: String?,
-    ): String {
+    ): String? {
         val suggested = suggestedSubdirOverride?.trim()?.takeIf { it.isNotEmpty() }
-        // Preserve custom non-standard subdirs (outside ModelDirMapper canonical rules) verbatim.
-        if (suggested != null &&
-            ModelDirMapper.normalizeSubdir(suggested) == null &&
-            availableDirs.none { it.equals(suggested, ignoreCase = true) }
-        ) {
-            return suggested
+        // Reject explicitly unsafe/traversal/non-canonical suggested subdirs immediately without silent fallback.
+        if (suggested != null && ModelDirMapper.sanitizeSafeSubdir(suggested) == null) {
+            return null
         }
-        return ModelDirMapper.resolveTargetDir(
+        val candidate = ModelDirMapper.resolveTargetDir(
             modelType = resource.type,
             availableDirs = availableDirs,
             fileName = resource.fileName,
@@ -444,15 +517,46 @@ class ComfyModelSyncEngine(
             baseModel = promptBaseModel,
             suggestedSubdir = suggested,
         )
+        return ModelDirMapper.sanitizeSafeSubdir(candidate, availableDirs)
     }
 
-    private fun extractLeafFileName(rawFileName: String): String? =
-        rawFileName
-            .trim()
-            .replace('\\', '/')
-            .substringAfterLast('/')
-            .trim()
-            .takeIf { it.isNotEmpty() }
+    private data class ValidatedFileName(
+        val leafName: String?,
+        val isUnsafe: Boolean,
+    )
+
+    private fun validateDownloadFileName(rawFileName: String): ValidatedFileName {
+        val trimmed = rawFileName.trim()
+        if (trimmed.isEmpty()) return ValidatedFileName(leafName = null, isUnsafe = false)
+        if (trimmed.contains("..") || trimmed.any { ch -> ch == ':' || ch.isISOControl() }) {
+            return ValidatedFileName(leafName = null, isUnsafe = true)
+        }
+        val leaf = trimmed.replace('\\', '/').substringAfterLast('/').trim()
+        if (leaf.isEmpty() || !ModelDirMapper.isSafeModelFileName(leaf)) {
+            return ValidatedFileName(leafName = null, isUnsafe = true)
+        }
+        return ValidatedFileName(leafName = leaf, isUnsafe = false)
+    }
+
+    private fun isTrustedDownloadHost(
+        url: String,
+        settings: DependencySyncSettings,
+        discoverySite: DiscoverySiteConfig?,
+    ): Boolean {
+        val parsed = url.trim().toHttpUrlOrNull() ?: return false
+        if (!parsed.scheme.equals("https", ignoreCase = true) &&
+            !parsed.scheme.equals("http", ignoreCase = true)
+        ) {
+            return false
+        }
+        val targetHost = parsed.host.lowercase()
+        val trustedHosts = listOfNotNull(
+            settings.openWeightsHubBaseUrl.trim().toHttpUrlOrNull()?.host?.lowercase(),
+            settings.weightsIndexHubBaseUrl.trim().toHttpUrlOrNull()?.host?.lowercase(),
+            discoverySite?.baseUrl?.trim()?.toHttpUrlOrNull()?.host?.lowercase(),
+        ).toSet()
+        return targetHost in trustedHosts
+    }
 
     private fun enqueueViaWorkManager(
         promptId: String,
@@ -468,6 +572,7 @@ class ComfyModelSyncEngine(
                         ModelSyncWorker.KEY_PROMPT_ID to promptId,
                         ModelSyncWorker.KEY_DISCOVERY_SITE_ID to discoverySiteId,
                         ModelSyncWorker.KEY_FORCE_TRIGGER_DOWNLOADS to true,
+                        ModelSyncWorker.KEY_AUTO_TRIGGER to true,
                     ),
                 )
                 .addTag(ModelSyncWorker.WORK_TAG)
@@ -516,6 +621,37 @@ class ComfyModelSyncEngine(
         val stemB = ComfyDependencyComparator.normalizeStem(b.fileName.ifBlank { b.name })
         return stemA.isNotEmpty() && stemA == stemB &&
             ComfyDependencyComparator.resolveSubdir(a) == ComfyDependencyComparator.resolveSubdir(b)
+    }
+
+    private fun overlayConcurrentResourceUpdates(
+        resolvedDeps: List<PromptResource>,
+        latestResources: List<PromptResource>,
+    ): List<PromptResource> {
+        val merged = resolvedDeps.map { resolved ->
+            val newer = latestResources.firstOrNull { matchesSameResource(it, resolved) }
+            if (newer != null && !newer.downloadUrl.isNullOrBlank()) {
+                val preferNewerUrl = newer.resolutionTier == 1 ||
+                    resolved.downloadUrl.isNullOrBlank() ||
+                    (newer.resolutionTier != null &&
+                        (resolved.resolutionTier == null || newer.resolutionTier < resolved.resolutionTier))
+                if (preferNewerUrl) {
+                    resolved.copy(
+                        downloadUrl = newer.downloadUrl,
+                        suggestedSubdir = newer.suggestedSubdir ?: resolved.suggestedSubdir,
+                        resolutionTier = newer.resolutionTier ?: resolved.resolutionTier,
+                        isUntrustedEmbeddedUrl = newer.isUntrustedEmbeddedUrl,
+                    )
+                } else {
+                    resolved
+                }
+            } else {
+                resolved
+            }
+        }
+        val extraNew = latestResources.filter { latest ->
+            merged.none { matchesSameResource(it, latest) }
+        }
+        return merged + extraNew
     }
 
     private suspend inline fun <T> safeOrNull(crossinline block: suspend () -> T): T? =
