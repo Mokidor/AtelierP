@@ -684,7 +684,7 @@ object ComfyWorkflowBuilder {
         return out.toString()
     }
 
-    private val placeholderTokenRegex = Regex("""\{\{[A-Z_]+}}""")
+    private val placeholderTokenRegex = Regex("""\{\{[A-Z_]+\}\}""")
 
     private fun replaceInlineInsideJsonString(
         rawInner: String,
